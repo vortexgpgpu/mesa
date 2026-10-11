@@ -11,6 +11,7 @@
  *   - launch_grid          : vx_enqueue_launch
  */
 
+#include <assert.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -226,6 +227,60 @@ vp_strict_mode(void)
    return strict;
 }
 
+static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
+   [VP_CPU_NO_DEVICE]     = "no-device",
+   [VP_CPU_NO_KERNEL]     = "no-kernel",
+   [VP_CPU_TOPOLOGY]      = "topology",
+   [VP_CPU_INDEX_TYPE]    = "index-type",
+   [VP_CPU_RESTART]       = "primitive-restart",
+   [VP_CPU_INDIRECT]      = "indirect-count",
+   [VP_CPU_SAMPLES]       = "sample-count",
+   [VP_CPU_QUERY]         = "open-query",
+   [VP_CPU_RENDER_COND]   = "query-render-condition",
+   [VP_CPU_MULTIVIEW_MRT] = "multiview-mrt",
+   [VP_CPU_VERTEX_INPUT]  = "vertex-input",
+   [VP_CPU_INDEX_UPLOAD]  = "index-upload",
+   [VP_CPU_FRAMEBUFFER]   = "framebuffer",
+   [VP_CPU_NO_FS]         = "no-fragment-shader",
+   [VP_CPU_RASTER_UNIT]   = "raster-unit",
+   [VP_CPU_TEXTURE]       = "texture-format",
+   [VP_CPU_MRT_BINDING]   = "mrt-binding",
+   [VP_CPU_DEVICE_ERROR]  = "device-error",
+   [VP_CPU_WORKGROUP]     = "workgroup-size",
+   [VP_CPU_COPY]          = "copy",
+   [VP_CPU_CLEAR]         = "clear",
+   [VP_CPU_BLIT]          = "blit",
+   [VP_CPU_QUERY_RESULT]  = "query-result",
+   [VP_CPU_MESH]          = "mesh-draw",
+};
+
+/* Counts one llvmpipe execution of `op` under `why`. Under STRICT each reason
+ * is also logged once per context: a refusable op is an error and the caller
+ * must drop the work (returns true); a transfer op is a warning and still
+ * runs, so it does not fail a run on its own. */
+static bool
+vp_cpu_work(struct vp_context *vp, const char *op, enum vp_cpu_reason why,
+            bool refusable)
+{
+   vp->cpu_work[why]++;
+   if (!vp_strict_mode())
+      return false;
+   const bool first = !(vp->cpu_reported & (1u << why));
+   vp->cpu_reported |= 1u << why;
+   if (refusable) {
+      if (first)
+         mesa_loge("vortexpipe: %s: Vortex path unavailable (%s), "
+                   "STRICT mode refuses llvmpipe fallback",
+                   op, vp_cpu_reason_name[why]);
+      return true;
+   }
+   if (first)
+      mesa_logw("vortexpipe: %s: runs on llvmpipe (%s)",
+                op, vp_cpu_reason_name[why]);
+   return false;
+}
+static_assert(VP_CPU_REASON_COUNT <= 32, "cpu_reported is a 32-bit mask");
+
 static bool vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
                               const struct vp_desc *descs, uint32_t num_descs,
                               int cbuf, const uint8_t *blob,
@@ -237,6 +292,7 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    struct vp_context *vp  = vp_reg_get(pipe);
    struct vp_cso     *cso = vp->cur_cso;
    bool ran_on_vortex = false;
+   enum vp_cpu_reason why = VP_CPU_DEVICE_ERROR;
 
    /* Vortex's CTA dispatcher executes one workgroup as ONE CTA — the
     * KMU's block_size DCR is sized to address one CTA's threads
@@ -254,6 +310,7 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
     * run), so the shared counter costs nothing in practice and keeps the two
     * paths reading the same state. */
    if (vp->n_open_counting_queries || vp->counting_query_lost) {
+      why = VP_CPU_QUERY;
       goto fallback;
    }
 
@@ -296,6 +353,7 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
                 info->block[0], info->block[1], info->block[2],
                 vps->hw_max_block_size,
                 vps->hw_num_threads, vps->hw_num_warps);
+      why = VP_CPU_WORKGROUP;
       goto fallback;
    }
 
@@ -325,6 +383,10 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    /* Run on Vortex when the kernel compiled. Its constant buffers -- push
     * constants and every bound descriptor set's blob -- travel as a table;
     * vp_scan_descriptors named the descriptors inside them. */
+   if (!vp->dev)
+      why = VP_CPU_NO_DEVICE;
+   else if (!cso || !cso->vxbin)
+      why = VP_CPU_NO_KERNEL;
    if (vp->dev && cso && cso->vxbin) {
       struct vp_cbufs cb;
       memset(&cb, 0, sizeof cb);
@@ -411,18 +473,14 @@ fallback:
     * must be treated as out of date from here on -- a resident buffer that
     * skipped its upload afterwards would serve pre-dispatch bytes. */
    vp_screen_resident_dirty_all(pipe->screen);
-   if (vp_strict_mode()) {
-      /* Refuse the silent llvmpipe fallback: the test harness catches
-       * mesa_loge and fails the test, instead of green-lighting CPU
-       * execution of a Vortex test. The launch becomes a no-op so the
-       * application's validation step sees missing data and fails. */
-      mesa_loge("vortexpipe: launch_grid: Vortex path unavailable, "
-                "STRICT mode refuses llvmpipe fallback");
-   } else {
-      mesa_logw("vortexpipe: launch_grid: falling back to llvmpipe "
-                "(set MESA_VORTEX_STRICT=1 to fail instead)");
-      vp->lp_launch_grid(pipe, info);
-   }
+   /* Under STRICT the launch becomes a no-op, so the application's validation
+    * sees missing data and fails instead of green-lighting CPU execution. */
+   if (vp_cpu_work(vp, "launch_grid", why, true))
+      return;
+   mesa_logw("vortexpipe: launch_grid: falling back to llvmpipe (%s) "
+             "(set MESA_VORTEX_STRICT=1 to fail instead)",
+             vp_cpu_reason_name[why]);
+   vp->lp_launch_grid(pipe, info);
 }
 
 /* Buffer-binding interception -- launch_grid needs lavapipe's
@@ -3586,6 +3644,24 @@ vp_draw_vbo(struct pipe_context *pipe,
       (info->mode == MESA_PRIM_TRIANGLES || tristrip) &&
       draws[0].count > 0;
 
+   enum vp_cpu_reason why = VP_CPU_DEVICE_ERROR;
+   if (!simple) {
+      if (vp->render_cond_query)
+         why = VP_CPU_RENDER_COND;
+      else if (!vp->dev)
+         why = VP_CPU_NO_DEVICE;
+      else if (!vs || !vs->vxbin || !vs->vs_layout.stride)
+         why = VP_CPU_NO_KERNEL;
+      else if (indirect)
+         why = VP_CPU_INDIRECT;
+      else if (info->index_size && !indexed)
+         why = VP_CPU_INDEX_TYPE;
+      else if (!restart_ok)
+         why = VP_CPU_RESTART;
+      else if (info->mode != MESA_PRIM_TRIANGLES && !tristrip)
+         why = VP_CPU_TOPOLOGY;
+   }
+
    if (simple) {
       uint32_t count  = draws[0].count;
       uint32_t stride = vs->vs_layout.stride;
@@ -3605,8 +3681,10 @@ vp_draw_vbo(struct pipe_context *pipe,
        * pattern -- so every other multisample count goes to llvmpipe. The test
        * precedes variant resolution so an unsupported count never compiles a
        * kernel that cannot be launched. */
-      if (vp->fb_samples != 1 && vp->fb_samples != 4)
+      if (vp->fb_samples != 1 && vp->fb_samples != 4) {
+         why = VP_CPU_SAMPLES;
          goto llvmpipe;
+      }
 
       /* An open occlusion or statistics query is counted by llvmpipe's
        * rasterizer as it draws, and a draw that runs on the device never
@@ -3616,16 +3694,20 @@ vp_draw_vbo(struct pipe_context *pipe,
        * llvmpipe then both renders and counts, and the result is exact. This
        * is a refusal, not a limitation of the device -- counting passing
        * samples in the output merger is what would let such a draw stay. */
-      if (vp->n_open_counting_queries || vp->counting_query_lost)
+      if (vp->n_open_counting_queries || vp->counting_query_lost) {
+         why = VP_CPU_QUERY;
          goto llvmpipe;
+      }
 
       /* A multiview pass replays each draw once per view, into its own layer.
        * The replay is done below, around the device draw; the extra colour
        * attachments of an MRT pass are the part that is not layered -- they
        * resolve to layer 0 only -- so that combination still goes to llvmpipe. */
       if ((vp->fb_viewmask & (vp->fb_viewmask - 1u)) != 0u &&
-          vp->fb_nr_cbufs > 1)
+          vp->fb_nr_cbufs > 1) {
+         why = VP_CPU_MULTIVIEW_MRT;
          goto llvmpipe;
+      }
 
       struct vp_fs_variant *fsv = NULL;
       if (fs) {
@@ -3685,6 +3767,7 @@ vp_draw_vbo(struct pipe_context *pipe,
       }
       if (!index_ok) {
          vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
+         why = VP_CPU_INDEX_UPLOAD;
          goto llvmpipe;
       }
 
@@ -3750,6 +3833,18 @@ vp_draw_vbo(struct pipe_context *pipe,
 
       bool hw_path = vin_ok && !sw_raster && gfx_hw && fsv && vp->fb_color_ok &&
                      (vp->fb_color || vp->fb_depth) && vp->fb_width && vp->fb_height;
+      if (!hw_path) {
+         if (!vin_ok)
+            why = VP_CPU_VERTEX_INPUT;
+         else if (!fs)
+            why = VP_CPU_NO_FS;
+         else if (!fsv)
+            why = VP_CPU_NO_KERNEL;
+         else if (sw_raster || !gfx_hw)
+            why = VP_CPU_RASTER_UNIT;
+         else
+            why = VP_CPU_FRAMEBUFFER;
+      }
 
       /* Vortex hardware raster + OM path: the VS is folded into the draw —
        * vp_raster_draw runs it as stage 0, so the whole VS→setup→bin→FF→FS
@@ -3848,6 +3943,7 @@ vp_draw_vbo(struct pipe_context *pipe,
              vp_vx_tex_format(vp->cur_tex->format, NULL) == VX_TEX_FORMAT_A8R8G8B8) {
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
             if (ibuf)  vx_buffer_release(ibuf);
+            why = VP_CPU_TEXTURE;
             goto llvmpipe;
          }
          if (fs_samples && vp->cur_tex) {
@@ -3908,6 +4004,7 @@ vp_draw_vbo(struct pipe_context *pipe,
          if (num_color > 1 && (unsigned)vp->fb_nr_cbufs < num_color) {
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
             if (ibuf)  vx_buffer_release(ibuf);
+            why = VP_CPU_MRT_BINDING;
             goto llvmpipe;
          }
          bool use_mrt = drew && num_color > 1;
@@ -4111,6 +4208,8 @@ vp_draw_vbo(struct pipe_context *pipe,
                                     xverts, count)) {
                vp_dbg("vortexpipe: draw_vbo ran the %u-vertex VS on Vortex "
                       "(llvmpipe raster)", count);
+               vp->draws_cpu++;
+               vp_cpu_work(vp, "draw_vbo", why, false);
                free(xverts);
                vx_buffer_release(vsbuf);
                vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
@@ -4125,13 +4224,9 @@ vp_draw_vbo(struct pipe_context *pipe,
    }
 
 llvmpipe:
-   /* inherit-and-accelerate fallback */
    vp->draws_cpu++;
-   if (vp_strict_mode()) {
-      mesa_loge("vortexpipe: draw_vbo: Vortex path unavailable, "
-                "STRICT mode refuses llvmpipe fallback");
+   if (vp_cpu_work(vp, "draw_vbo", why, true))
       return;
-   }
    /* sync + drop any resident hw renders before llvmpipe draws into the FB. */
    vp_fb_invalidate(pipe, vp);
    vp->lp_draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
@@ -4156,10 +4251,22 @@ vp_context_destroy(struct pipe_context *pipe)
 
    /* Work placement for this context, in one machine-readable line the smoke
     * harness greps: <on device>/<total> for each of dispatch and draw. */
-   if (getenv("VORTEXPIPE_ATTRIB"))
+   const bool attrib = getenv("VORTEXPIPE_ATTRIB") != NULL;
+   if (attrib)
       fprintf(stderr, "vortexpipe-attrib: launches=%u/%u draws=%u/%u\n",
               vp->launches_device, vp->launches_device + vp->launches_cpu,
               vp->draws_device, vp->draws_device + vp->draws_cpu);
+   /* Every llvmpipe execution this context made, by reason, in one line. */
+   if (attrib || (vp_strict_mode() && vp->cpu_reported)) {
+      char line[512];
+      int n = snprintf(line, sizeof line, "vortexpipe-cpu:");
+      for (unsigned r = 0; r < VP_CPU_REASON_COUNT; r++) {
+         if (vp->cpu_work[r] && n > 0 && (size_t)n < sizeof line)
+            n += snprintf(line + n, sizeof line - n, " %s=%u",
+                          vp_cpu_reason_name[r], vp->cpu_work[r]);
+      }
+      fprintf(stderr, "%s\n", line);
+   }
 
    free(vp->counting_queries);
    vp->counting_queries = NULL;
@@ -4282,6 +4389,7 @@ vp_clear_texture(struct pipe_context *pipe, struct pipe_resource *res,
                  unsigned level, const struct pipe_box *box, const void *data)
 {
    struct vp_context *vp = vp_reg_get(pipe);
+   vp_cpu_work(vp, "clear_texture", VP_CPU_CLEAR, false);
    vp->lp_clear_texture(pipe, res, level, box, data);
    vp_dirty_resource(pipe, res);
 }
@@ -4294,6 +4402,7 @@ vp_clear_render_target(struct pipe_context *pipe, struct pipe_surface *dst,
                        bool render_condition_enabled)
 {
    struct vp_context *vp = vp_reg_get(pipe);
+   vp_cpu_work(vp, "clear_render_target", VP_CPU_CLEAR, false);
    vp->lp_clear_render_target(pipe, dst, color, dstx, dsty, width, height,
                               render_condition_enabled);
    vp_dirty_resource(pipe, dst ? dst->texture : NULL);
@@ -4307,6 +4416,7 @@ vp_clear_depth_stencil(struct pipe_context *pipe, struct pipe_surface *dst,
                        bool render_condition_enabled)
 {
    struct vp_context *vp = vp_reg_get(pipe);
+   vp_cpu_work(vp, "clear_depth_stencil", VP_CPU_CLEAR, false);
    vp->lp_clear_depth_stencil(pipe, dst, clear_flags, depth, stencil,
                               dstx, dsty, width, height,
                               render_condition_enabled);
@@ -4321,6 +4431,7 @@ vp_resource_copy_region(struct pipe_context *pipe,
                         const struct pipe_box *src_box)
 {
    struct vp_context *vp = vp_reg_get(pipe);
+   vp_cpu_work(vp, "resource_copy_region", VP_CPU_COPY, false);
    vp->lp_resource_copy_region(pipe, dst, dst_level, dstx, dsty, dstz,
                                src, src_level, src_box);
    vp_dirty_resource(pipe, dst);
@@ -4526,6 +4637,7 @@ vp_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    if (info && vp_blit_device(pipe, vp, info)) {
       return;
    }
+   vp_cpu_work(vp, "blit", VP_CPU_BLIT, false);
    vp->lp_blit(pipe, info);
    vp_dirty_resource(pipe, info ? info->dst.resource : NULL);
 }
@@ -4536,12 +4648,56 @@ vp_clear_buffer(struct pipe_context *pipe, struct pipe_resource *res,
                 int clear_value_size)
 {
    struct vp_context *vp = vp_reg_get(pipe);
+   vp_cpu_work(vp, "clear_buffer", VP_CPU_CLEAR, false);
    vp->lp_clear_buffer(pipe, res, offset, size, clear_value, clear_value_size);
    const uint8_t *base = NULL;
    uint32_t total = 0;
    if (vp_resource_host_range(res, &base, &total)) {
       vp_screen_resident_dirty(pipe->screen, base + offset, size);
    }
+}
+
+/* The render-pass load-op clear: llvmpipe clears the bound attachments. */
+static void
+vp_clear(struct pipe_context *pipe, unsigned buffers,
+         const struct pipe_scissor_state *scissor_state,
+         const union pipe_color_union *color, double depth, unsigned stencil)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   vp_cpu_work(vp, "clear", VP_CPU_CLEAR, false);
+   vp->lp_clear(pipe, buffers, scissor_state, color, depth, stencil);
+   for (unsigned i = 0; i < vp->fb_nr_cbufs && i < GFX_OM_MAX_RT; i++) {
+      if (buffers & (PIPE_CLEAR_COLOR0 << i))
+         vp_dirty_resource(pipe, vp->fb_cbufs[i]);
+   }
+   if (buffers & PIPE_CLEAR_DEPTHSTENCIL)
+      vp_dirty_resource(pipe, vp->fb_depth);
+}
+
+static void
+vp_draw_mesh_tasks(struct pipe_context *pipe, unsigned drawid_offset,
+                   const struct pipe_grid_info *info)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   if (vp_cpu_work(vp, "draw_mesh_tasks", VP_CPU_MESH, true))
+      return;
+   vp_fb_invalidate(pipe, vp);
+   vp_screen_resident_dirty_all(pipe->screen);
+   vp->lp_draw_mesh_tasks(pipe, drawid_offset, info);
+}
+
+static void
+vp_get_query_result_resource(struct pipe_context *pipe, struct pipe_query *q,
+                             enum pipe_query_flags flags,
+                             enum pipe_query_value_type result_type,
+                             int index, struct pipe_resource *resource,
+                             unsigned offset)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   vp_cpu_work(vp, "get_query_result_resource", VP_CPU_QUERY_RESULT, false);
+   vp->lp_get_query_result_resource(pipe, q, flags, result_type, index,
+                                    resource, offset);
+   vp_dirty_resource(pipe, resource);
 }
 
 /* ---- context creation ----------------------------------------------- */
@@ -4612,6 +4768,9 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    vp->lp_clear_depth_stencil  = pipe->clear_depth_stencil;
    vp->lp_resource_copy_region = pipe->resource_copy_region;
    vp->lp_blit                 = pipe->blit;
+   vp->lp_clear                = pipe->clear;
+   vp->lp_draw_mesh_tasks      = pipe->draw_mesh_tasks;
+   vp->lp_get_query_result_resource = pipe->get_query_result_resource;
    pipe->buffer_subdata        = vp_buffer_subdata;
    pipe->texture_subdata       = vp_texture_subdata;
    pipe->buffer_unmap          = vp_transfer_unmap;
@@ -4622,6 +4781,12 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    pipe->clear_depth_stencil   = vp_clear_depth_stencil;
    pipe->resource_copy_region  = vp_resource_copy_region;
    pipe->blit                  = vp_blit;
+   if (vp->lp_clear)
+      pipe->clear              = vp_clear;
+   if (vp->lp_draw_mesh_tasks)
+      pipe->draw_mesh_tasks    = vp_draw_mesh_tasks;
+   if (vp->lp_get_query_result_resource)
+      pipe->get_query_result_resource = vp_get_query_result_resource;
 
    pipe->create_compute_state = vp_create_compute_state;
    pipe->bind_compute_state   = vp_bind_compute_state;
@@ -4664,6 +4829,6 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    pipe->set_vertex_buffers   = vp_set_vertex_buffers;
    pipe->destroy              = vp_context_destroy;
 
-   vp_dbg("vortexpipe: context created -- compute hooks intercepted");
+   vp_dbg("vortexpipe: context created -- hooks installed");
    return pipe;
 }

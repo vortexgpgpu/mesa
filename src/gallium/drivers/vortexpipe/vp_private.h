@@ -439,6 +439,37 @@ struct vp_velems_cso {
    uint32_t instance_divisor[VP_MAX_ATTR];
 };
 
+/* Why a piece of work ran on llvmpipe instead of the device. Counted per
+ * context and named in the STRICT diagnostic, so a failing run says which
+ * capability is missing rather than only that one is. */
+enum vp_cpu_reason {
+   VP_CPU_NO_DEVICE,       /* no Vortex device opened */
+   VP_CPU_NO_KERNEL,       /* shader not translated, or no variant for this key */
+   VP_CPU_TOPOLOGY,        /* points, lines, adjacency, patches */
+   VP_CPU_INDEX_TYPE,      /* 8-bit indices */
+   VP_CPU_RESTART,         /* primitive restart outside indexed strips/fans */
+   VP_CPU_INDIRECT,        /* draw count or stream-output count from a buffer */
+   VP_CPU_SAMPLES,         /* sample count other than 1 or 4 */
+   VP_CPU_QUERY,           /* occlusion/statistics/primitives query open */
+   VP_CPU_RENDER_COND,     /* query-based conditional rendering */
+   VP_CPU_MULTIVIEW_MRT,   /* multiview pass with several colour attachments */
+   VP_CPU_VERTEX_INPUT,    /* vertex buffers the device fetch cannot describe */
+   VP_CPU_INDEX_UPLOAD,    /* index buffer or topology translation failed */
+   VP_CPU_FRAMEBUFFER,     /* attachment format, or no attachment at all */
+   VP_CPU_NO_FS,           /* no fragment shader bound */
+   VP_CPU_RASTER_UNIT,     /* RASTER/OM/TEX unavailable for this draw */
+   VP_CPU_TEXTURE,         /* texture format the device sampler cannot carry */
+   VP_CPU_MRT_BINDING,     /* fewer attachments bound than the FS writes */
+   VP_CPU_DEVICE_ERROR,    /* upload, residency or launch failed */
+   VP_CPU_WORKGROUP,       /* workgroup larger than one CTA */
+   VP_CPU_COPY,            /* resource_copy_region */
+   VP_CPU_CLEAR,           /* any clear entry point */
+   VP_CPU_BLIT,            /* blit or resolve outside the device blit */
+   VP_CPU_QUERY_RESULT,    /* query result written into a buffer */
+   VP_CPU_MESH,            /* mesh/task draw */
+   VP_CPU_REASON_COUNT
+};
+
 /* Per-context vortexpipe state, keyed by the llvmpipe pipe_context *. */
 struct vp_context {
    vx_device_h dev;                       /* borrowed from vp_screen */
@@ -476,6 +507,18 @@ struct vp_context {
                                    struct pipe_resource *src, unsigned src_level,
                                    const struct pipe_box *src_box);
    void (*lp_blit)(struct pipe_context *, const struct pipe_blit_info *);
+   void (*lp_clear)(struct pipe_context *, unsigned buffers,
+                    const struct pipe_scissor_state *,
+                    const union pipe_color_union *, double depth,
+                    unsigned stencil);
+   void (*lp_draw_mesh_tasks)(struct pipe_context *, unsigned drawid_offset,
+                              const struct pipe_grid_info *);
+   void (*lp_get_query_result_resource)(struct pipe_context *,
+                                        struct pipe_query *,
+                                        enum pipe_query_flags,
+                                        enum pipe_query_value_type,
+                                        int index, struct pipe_resource *,
+                                        unsigned offset);
    struct vp_cso *cur_cso;                /* bound compute state */
    struct vp_cso *cur_vs;                 /* bound vertex shader */
    struct vp_cso *cur_fs;                 /* bound fragment shader */
@@ -689,6 +732,8 @@ struct vp_context {
     * through the llvmpipe fallback", so a run can be shown to be real offload. */
    unsigned launches_device, launches_cpu;
    unsigned draws_device, draws_cpu;
+   unsigned cpu_work[VP_CPU_REASON_COUNT];
+   uint32_t cpu_reported;                 /* reasons already logged, by bit */
    /* Viewport transform (screen = ndc*scale + bias) captured from the app's
     * bound VkViewport. The device front end otherwise hardwires a full-fb
     * y-down viewport, so a y-flip (negative-height) or offset/scaled viewport
