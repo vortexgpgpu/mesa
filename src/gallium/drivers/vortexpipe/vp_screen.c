@@ -306,6 +306,153 @@ vp_resource_destroy(struct pipe_screen *screen, struct pipe_resource *pres)
    vps->lp_resource_destroy(screen, pres);
 }
 
+/* ---- device memory registry ---------------------------------------------- */
+
+static void
+vp_mem_add(struct vp_screen *vps, struct pipe_memory_allocation *pmem, uint64_t size)
+{
+   if (!pmem)
+      return;
+   simple_mtx_lock(&vps->mem_lock);
+   if (vps->n_mem == vps->mem_cap) {
+      unsigned cap = vps->mem_cap ? vps->mem_cap * 2 : 32;
+      struct vp_mem_alloc *t = realloc(vps->mem, cap * sizeof *t);
+      if (!t) {
+         simple_mtx_unlock(&vps->mem_lock);
+         return;
+      }
+      vps->mem = t;
+      vps->mem_cap = cap;
+   }
+   vps->mem[vps->n_mem++] = (struct vp_mem_alloc){ .pmem = pmem, .size = size };
+   simple_mtx_unlock(&vps->mem_lock);
+}
+
+/* Forget an allocation's mapping (and, with `remove`, the allocation). Its
+ * resident copy is evicted either way: the host range is about to be reused. */
+static void
+vp_mem_drop(struct vp_screen *vps, struct pipe_memory_allocation *pmem, bool remove)
+{
+   simple_mtx_lock(&vps->mem_lock);
+   for (unsigned i = 0; i < vps->n_mem; i++) {
+      struct vp_mem_alloc *m = &vps->mem[i];
+      if (m->pmem != pmem)
+         continue;
+      const uint8_t *host = m->host;
+      const uint64_t size = m->size;
+      m->host = NULL;
+      if (remove)
+         vps->mem[i] = vps->mem[--vps->n_mem];
+      simple_mtx_unlock(&vps->mem_lock);
+      if (host && vps->dev)
+         vp_resident_evict_range(vps, host, (uint32_t)size);
+      return;
+   }
+   simple_mtx_unlock(&vps->mem_lock);
+}
+
+static struct pipe_memory_allocation *
+vp_allocate_memory(struct pipe_screen *screen, uint64_t size)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   struct pipe_memory_allocation *pmem = vps->lp_allocate_memory(screen, size);
+   vp_mem_add(vps, pmem, size);
+   return pmem;
+}
+
+static struct pipe_memory_allocation *
+vp_allocate_memory_fd(struct pipe_screen *screen, uint64_t size, int *fd, bool dmabuf)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   struct pipe_memory_allocation *pmem =
+      vps->lp_allocate_memory_fd(screen, size, fd, dmabuf);
+   vp_mem_add(vps, pmem, size);
+   return pmem;
+}
+
+static bool
+vp_import_memory_fd(struct pipe_screen *screen, int fd,
+                    struct pipe_memory_allocation **pmem, uint64_t *size, bool dmabuf)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   if (!vps->lp_import_memory_fd(screen, fd, pmem, size, dmabuf))
+      return false;
+   vp_mem_add(vps, *pmem, *size);
+   return true;
+}
+
+static void
+vp_free_memory(struct pipe_screen *screen, struct pipe_memory_allocation *pmem)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   vp_mem_drop(vps, pmem, true);
+   vps->lp_free_memory(screen, pmem);
+}
+
+static void
+vp_free_memory_fd(struct pipe_screen *screen, struct pipe_memory_allocation *pmem)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   vp_mem_drop(vps, pmem, true);
+   vps->lp_free_memory_fd(screen, pmem);
+}
+
+static void *
+vp_map_memory(struct pipe_screen *screen, struct pipe_memory_allocation *pmem)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   void *host = vps->lp_map_memory(screen, pmem);
+   simple_mtx_lock(&vps->mem_lock);
+   for (unsigned i = 0; i < vps->n_mem; i++) {
+      if (vps->mem[i].pmem == pmem) {
+         vps->mem[i].host = host;
+         break;
+      }
+   }
+   simple_mtx_unlock(&vps->mem_lock);
+   return host;
+}
+
+static void
+vp_unmap_memory(struct pipe_screen *screen, struct pipe_memory_allocation *pmem)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   vp_mem_drop(vps, pmem, false);
+   vps->lp_unmap_memory(screen, pmem);
+}
+
+static int
+vp_mem_range_cmp(const void *a, const void *b)
+{
+   const struct vp_mem_range *x = a, *y = b;
+   return (x->host > y->host) - (x->host < y->host);
+}
+
+int
+vp_screen_mem_ranges(struct pipe_screen *screen, struct vp_mem_range *out, unsigned cap)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   simple_mtx_lock(&vps->mem_lock);
+   unsigned n = 0;
+   for (unsigned i = 0; i < vps->n_mem; i++) {
+      const struct vp_mem_alloc *m = &vps->mem[i];
+      if (!m->host || !m->size || m->size > UINT32_MAX)
+         continue;
+      if (out) {
+         if (n == cap) {
+            simple_mtx_unlock(&vps->mem_lock);
+            return -1;
+         }
+         out[n] = (struct vp_mem_range){ .host = m->host, .size = (uint32_t)m->size };
+      }
+      n++;
+   }
+   simple_mtx_unlock(&vps->mem_lock);
+   if (out)
+      qsort(out, n, sizeof *out, vp_mem_range_cmp);
+   return (int)n;
+}
+
 static void
 vp_screen_destroy(struct pipe_screen *screen)
 {
@@ -317,6 +464,14 @@ vp_screen_destroy(struct pipe_screen *screen)
     * alive, and each of those would otherwise re-enter vp_resource_destroy
     * after vps has been freed. */
    screen->resource_destroy = vps->lp_resource_destroy;
+   screen->allocate_memory    = vps->lp_allocate_memory;
+   screen->allocate_memory_fd = vps->lp_allocate_memory_fd;
+   screen->import_memory_fd   = vps->lp_import_memory_fd;
+   screen->free_memory        = vps->lp_free_memory;
+   screen->free_memory_fd     = vps->lp_free_memory_fd;
+   screen->map_memory         = vps->lp_map_memory;
+   screen->unmap_memory       = vps->lp_unmap_memory;
+   free(vps->mem);
    for (unsigned i = 0; i < vps->n_resident; i++) {
       vx_buffer_release(vps->resident[i].buf);
    }
@@ -460,9 +615,8 @@ vp_screen_take_dev_nir(struct pipe_screen *screen, struct nir_shader *finalized)
  * host decodes to A8R8G8B8 on upload, the float formats that upload verbatim and
  * sample through the float texel path, and the depth formats.
  *
- * sRGB is absent on purpose: the host decode converts sRGB to linear at 8-bit
- * output precision, where Vulkan wants the conversion at higher precision ahead
- * of filtering. It belongs on the device's native SRGB8A8 decode, not here. */
+ * sRGB uploads its stored codes and the SW sampler converts them to linear in
+ * float ahead of filtering, the precision Vulkan requires. */
 static bool
 vp_format_sampled(enum pipe_format format)
 {
@@ -477,9 +631,44 @@ vp_format_sampled(enum pipe_format format)
    case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_R8_UNORM:
    case PIPE_FORMAT_R8G8_UNORM:
-   /* 8-bit integer carriers, packed from their bytes (vp_is_int8_rgba) */
+   /* sRGB, linearised by the SW sampler (VX_TEX_FORMAT_SRGB8/SRGB8A8) */
+   case PIPE_FORMAT_R8G8B8A8_SRGB:
+   case PIPE_FORMAT_B8G8R8A8_SRGB:
+   case PIPE_FORMAT_R8G8B8X8_SRGB:
+   case PIPE_FORMAT_B8G8R8X8_SRGB:
+   /* 4-bit channels, host-decoded to A8R8G8B8 without loss */
+   case PIPE_FORMAT_A4R4G4B4_UNORM:
+   /* integer and wider normalized formats, decoded field by field by the SW
+    * sampler (vp_vx_tex_format) */
+   case PIPE_FORMAT_R8_UINT:
+   case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R8G8_SINT:
    case PIPE_FORMAT_R8G8B8A8_UINT:
    case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R32_UINT:
+   case PIPE_FORMAT_R32_SINT:
+   case PIPE_FORMAT_R32G32_UINT:
+   case PIPE_FORMAT_R32G32_SINT:
+   case PIPE_FORMAT_R32G32B32A32_UINT:
+   case PIPE_FORMAT_R32G32B32A32_SINT:
+   case PIPE_FORMAT_R10G10B10A2_UINT:
+   case PIPE_FORMAT_R8_SNORM:
+   case PIPE_FORMAT_R8G8_SNORM:
+   case PIPE_FORMAT_R8G8B8A8_SNORM:
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_R16G16_UNORM:
+   case PIPE_FORMAT_R16G16B16A16_UNORM:
+   case PIPE_FORMAT_R16_SNORM:
+   case PIPE_FORMAT_R16G16_SNORM:
+   case PIPE_FORMAT_R16G16B16A16_SNORM:
    /* float, uploaded verbatim and sampled as floats (vp_vx_tex_format) */
    case PIPE_FORMAT_R16_FLOAT:
    case PIPE_FORMAT_R16G16_FLOAT:
@@ -487,6 +676,8 @@ vp_format_sampled(enum pipe_format format)
    case PIPE_FORMAT_R32_FLOAT:
    case PIPE_FORMAT_R32G32_FLOAT:
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
+   case PIPE_FORMAT_R11G11B10_FLOAT:
+   case PIPE_FORMAT_R9G9B9E5_FLOAT:
    /* depth, including the combined formats whose depth aspect converts to D32F */
    case PIPE_FORMAT_Z16_UNORM:
    case PIPE_FORMAT_Z32_FLOAT:
@@ -498,9 +689,8 @@ vp_format_sampled(enum pipe_format format)
    }
 }
 
-/* Colour attachments. The output merger packs A8R8G8B8 and the pass-end transfer
- * moves four bytes per texel, so a narrower attachment is not merely converted
- * wrongly -- the transfer walks past the end of each row. 32-bit only.
+/* Colour attachments: the formats the output merger can encode, at the texel
+ * width the resident planes and the pass-end transfer carry them.
  *
  * The BGRA orders stay advertised even though the device fragment path cannot
  * produce them: vp_set_framebuffer_state routes a pass that uses one to
@@ -523,6 +713,37 @@ vp_format_render_target(enum pipe_format format)
    case PIPE_FORMAT_R8G8_UNORM:
    case PIPE_FORMAT_R8G8B8A8_SRGB:
    case PIPE_FORMAT_B8G8R8A8_SRGB:
+   /* Wide formats merge in software from the shader's raw output lanes: float
+    * and unorm blend in float, integer formats store their low bits. */
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R32_FLOAT:
+   case PIPE_FORMAT_R32G32_FLOAT:
+   case PIPE_FORMAT_R32G32B32A32_FLOAT:
+   case PIPE_FORMAT_R11G11B10_FLOAT:
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_B5G5R5A1_UNORM:
+   case PIPE_FORMAT_R8_UINT:
+   case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R8G8_SINT:
+   case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R32_UINT:
+   case PIPE_FORMAT_R32_SINT:
+   case PIPE_FORMAT_R32G32_UINT:
+   case PIPE_FORMAT_R32G32_SINT:
+   case PIPE_FORMAT_R32G32B32A32_UINT:
+   case PIPE_FORMAT_R32G32B32A32_SINT:
+   case PIPE_FORMAT_R10G10B10A2_UINT:
       return true;
    default:
       return false;
@@ -566,6 +787,32 @@ vp_format_shader_image(enum pipe_format format)
    case PIPE_FORMAT_R10G10B10A2_UNORM:
    case PIPE_FORMAT_R10G10B10A2_UINT:
    case PIPE_FORMAT_R11G11B10_FLOAT:
+   /* one 8- or 16-bit element per channel */
+   case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_R16G16_UNORM:
+   case PIPE_FORMAT_R16G16B16A16_UNORM:
+   case PIPE_FORMAT_R16_SNORM:
+   case PIPE_FORMAT_R16G16_SNORM:
+   case PIPE_FORMAT_R16G16B16A16_SNORM:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R8_UNORM:
+   case PIPE_FORMAT_R8G8_UNORM:
+   case PIPE_FORMAT_R8_SNORM:
+   case PIPE_FORMAT_R8G8_SNORM:
+   case PIPE_FORMAT_R8G8B8A8_SNORM:
+   case PIPE_FORMAT_R8_UINT:
+   case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R8G8_SINT:
+   case PIPE_FORMAT_R8G8B8A8_SINT:
       return true;
    default:
       return false;
@@ -670,6 +917,14 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
    vps->lp_finalize_nir        = screen->finalize_nir;
    vps->lp_is_format_supported = screen->is_format_supported;
    vps->lp_resource_destroy    = screen->resource_destroy;
+   vps->lp_allocate_memory     = screen->allocate_memory;
+   vps->lp_allocate_memory_fd  = screen->allocate_memory_fd;
+   vps->lp_import_memory_fd    = screen->import_memory_fd;
+   vps->lp_free_memory         = screen->free_memory;
+   vps->lp_free_memory_fd      = screen->free_memory_fd;
+   vps->lp_map_memory          = screen->map_memory;
+   vps->lp_unmap_memory        = screen->unmap_memory;
+   simple_mtx_init(&vps->mem_lock, mtx_plain);
    vp_reg_put(screen, vps);
 
    screen->context_create      = vp_context_create;
@@ -678,6 +933,13 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
    screen->finalize_nir        = vp_finalize_nir;
    screen->is_format_supported = vp_screen_is_format_supported;
    screen->resource_destroy    = vp_resource_destroy;
+   if (vps->lp_allocate_memory)    screen->allocate_memory    = vp_allocate_memory;
+   if (vps->lp_allocate_memory_fd) screen->allocate_memory_fd = vp_allocate_memory_fd;
+   if (vps->lp_import_memory_fd)   screen->import_memory_fd   = vp_import_memory_fd;
+   if (vps->lp_free_memory)        screen->free_memory        = vp_free_memory;
+   if (vps->lp_free_memory_fd)     screen->free_memory_fd     = vp_free_memory_fd;
+   if (vps->lp_map_memory)         screen->map_memory         = vp_map_memory;
+   if (vps->lp_unmap_memory)       screen->unmap_memory       = vp_unmap_memory;
 
    /* Clamp llvmpipe's compute caps to the Vortex hardware cap so well-
     * behaved Vulkan apps that read maxComputeWorkGroupSize /

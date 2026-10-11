@@ -108,6 +108,23 @@ struct vp_screen {
    unsigned              n_tex_mirror;
    unsigned              tex_mirror_cap;
    void (*lp_resource_destroy)(struct pipe_screen *, struct pipe_resource *);
+   /* The device memory lavapipe allocates (VkDeviceMemory) and where it is
+    * mapped: the ranges a buffer device address can point into. A device
+    * shader dereferencing one reaches it through the translation table
+    * vp_launch builds from these (see vp_screen_mem_ranges). */
+   struct vp_mem_alloc  *mem;
+   unsigned              n_mem;
+   unsigned              mem_cap;
+   simple_mtx_t          mem_lock;
+   struct pipe_memory_allocation *(*lp_allocate_memory)(struct pipe_screen *, uint64_t);
+   struct pipe_memory_allocation *(*lp_allocate_memory_fd)(struct pipe_screen *, uint64_t,
+                                                           int *, bool);
+   bool (*lp_import_memory_fd)(struct pipe_screen *, int,
+                               struct pipe_memory_allocation **, uint64_t *, bool);
+   void (*lp_free_memory)(struct pipe_screen *, struct pipe_memory_allocation *);
+   void (*lp_free_memory_fd)(struct pipe_screen *, struct pipe_memory_allocation *);
+   void *(*lp_map_memory)(struct pipe_screen *, struct pipe_memory_allocation *);
+   void (*lp_unmap_memory)(struct pipe_screen *, struct pipe_memory_allocation *);
 };
 
 /* One host allocation's device-resident mirror. `host_base`/`size` describe the
@@ -157,10 +174,37 @@ bool vp_screen_tex_mirror_put(struct pipe_screen *screen,
 bool vp_resource_host_range(struct pipe_resource *pres, const uint8_t **out_base,
                             uint32_t *out_size);
 
+/* VX texel format decoding an image's memory as stored (0 if none), and the one
+ * of the view behind an image descriptor (struct lp_descriptor). */
+uint32_t vp_vx_image_format(enum pipe_format pf);
+uint32_t vp_desc_image_vx_format(const void *desc);
+/* An image descriptor's backing size, and the stamp of its format into the
+ * function-table slot of the device copy (read by typeless image loads). */
+uint32_t vp_desc_image_bytes(const void *desc);
+void vp_desc_image_stamp_format(void *desc);
+
 /* Device address for `bytes` of host memory at `host`, allocating and recording
  * a resident buffer on first use. Returns 0 on failure. `out_buf` receives the
  * device buffer the range lives in (owned by the screen, not the caller) and
  * `out_off` the byte offset of `host` within it. */
+/* One mapped device-memory allocation (see struct vp_screen::mem). */
+struct vp_mem_alloc {
+   struct pipe_memory_allocation *pmem;
+   uint64_t                       size;
+   const uint8_t                 *host;   /* NULL while unmapped */
+};
+
+/* A host range a buffer device address can point into. */
+struct vp_mem_range {
+   const uint8_t *host;
+   uint32_t       size;
+};
+
+/* Snapshot of the mapped device-memory ranges, sorted by host address. Returns
+ * the count, or -1 when `cap` is too small; NULL `out` asks for the count. */
+int vp_screen_mem_ranges(struct pipe_screen *screen, struct vp_mem_range *out,
+                         unsigned cap);
+
 uint64_t vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
                                  uint32_t bytes, vx_buffer_h *out_buf,
                                  uint32_t *out_off, bool *out_dirty);
@@ -216,6 +260,10 @@ struct vp_fs_variant_key {
     * blue channel in the low byte. A mask rather than a flag because the set
     * may mix formats that disagree, and it is still one scalar to compare. */
    uint8_t              bgra_mask;
+   /* One bit per render target: set when the attachment is a wide format
+    * (VX_OM_COLOR_FORMAT_R16F and above), which the variant hands to the merger
+    * as raw output lanes instead of a packed word. */
+   uint8_t              wide_mask;
 };
 
 /* One compiled fragment shader: its image, and the device residency handles
@@ -244,12 +292,14 @@ struct vp_cso {
     * whose embedded SBT shader-record pointers need device relocation. */
    uint32_t trace_cmd_slots;
    struct vp_vs_layout vs_layout;  /* vertex shaders: output record layout */
-   struct vp_desc descs[VP_MAX_DESCS];  /* set-0 descriptors the kernel uses */
+   struct vp_desc descs[VP_MAX_DESCS];  /* descriptors the kernel uses */
    unsigned        num_descs;
    /* compute: the kernel samples textures through bindless handles, so every
-    * dispatch builds a texture heap from the whole set-0 blob and the kernel
+    * dispatch builds a texture heap from each bound set's blob and the kernel
     * links the SW sampler. */
    bool            bindless_tex;
+   /* The kernel dereferences buffer device addresses (global memory). */
+   bool            uses_global;
    /* Fragment TEX-stage-0 texture descriptor location: the (cbuf_index, byte
     * offset) of the sampled image's lp_descriptor within its descriptor-set
     * blob, from the tex instruction's nir_tex_src_texture_handle. Lets the draw
@@ -257,6 +307,11 @@ struct vp_cso {
     * instead of the last-created handle. has_tex_desc=false ⇒ fall back to the
     * captured cur_tex (single-texture shaders / no bindless handle). */
    bool     has_tex_desc;
+   /* The fragment shader samples a texture at all. A shader that does not has
+    * no business with cur_tex, which is only the last texture captured. */
+   bool     fs_uses_tex;
+   /* FS samples more than one texture: the draw builds a bindless heap. */
+   bool     fs_bindless_tex;
    unsigned tex_desc_cbuf;
    unsigned tex_desc_offset;
    /* Residency: the vxbin loaded onto the device once and reused across
@@ -361,6 +416,8 @@ struct vp_tex_view {
    unsigned              target;    /* PIPE_TEXTURE_* of the view */
    unsigned              layers;    /* array layers the view spans */
    uint32_t              swizzle;   /* packed component map r|g<<3|b<<6|a<<9 */
+   unsigned              first_level;
+   unsigned              last_level;
 };
 
 /* Captured vertex-input layout. The VS kernel fetches one thread's
@@ -441,6 +498,7 @@ struct vp_context {
     * not because those attachments are blue-first. */
    bool           fb_color_ok;
    uint8_t        fb_color_bgra_mask;
+   uint8_t        fb_color_wide_mask;   /* attachments merged from raw lanes */
    /* Each attachment's storage format, as the merger encodes it, and its texel
     * width. Anything but A8R8G8B8 forces the software merger -- the
     * fixed-function one has no colour-format register -- and the width is what
@@ -452,23 +510,23 @@ struct vp_context {
    uint32_t       fb_color_bpp[GFX_OM_MAX_RT];      /* bytes per texel */
    /* compute constant buffers, by index -- lavapipe binds the
     * descriptor buffer for descriptor set N at index N+1. */
-   struct pipe_resource *cbuf[8];
-   unsigned              cbuf_off[8];
-   unsigned              cbuf_sz[8];
+   struct pipe_resource *cbuf[GFX_FS_DESC_SLOTS];
+   unsigned              cbuf_off[GFX_FS_DESC_SLOTS];
+   unsigned              cbuf_sz[GFX_FS_DESC_SLOTS];
    /* Fragment-stage constant buffers, by index (0 = push constants,
     * 1 = descriptor set-0 blob, …). The draw path uploads each bound one
     * to device memory + builds the resident FS descriptor table. */
-   struct pipe_resource *fs_cbuf[8];
-   unsigned              fs_cbuf_off[8];
-   unsigned              fs_cbuf_sz[8];
+   struct pipe_resource *fs_cbuf[GFX_FS_DESC_SLOTS];
+   unsigned              fs_cbuf_off[GFX_FS_DESC_SLOTS];
+   unsigned              fs_cbuf_sz[GFX_FS_DESC_SLOTS];
    /* Vertex-stage constant buffers, by index, with the same meaning per index
     * as the fragment set above. The vertex stage overlays its own meanings on
     * arg-block slots 0-4, so it cannot reach these the way compute does; the
     * draw path uploads them and builds a VS descriptor table passed in
-    * VP_ARG_VS_DESC. */
-   struct pipe_resource *vs_cbuf[8];
-   unsigned              vs_cbuf_off[8];
-   unsigned              vs_cbuf_sz[8];
+    * VP_ARG_DESC. */
+   struct pipe_resource *vs_cbuf[GFX_FS_DESC_SLOTS];
+   unsigned              vs_cbuf_off[GFX_FS_DESC_SLOTS];
+   unsigned              vs_cbuf_sz[GFX_FS_DESC_SLOTS];
    /* Raw compute shader buffers bound via set_shader_buffers (distinct from
     * the descriptor-set SSBOs, which live in the set-0 blob at cbuf[1]).
     * lavapipe binds internal buffers here — e.g. the RT trace-ray command
@@ -575,6 +633,10 @@ struct vp_context {
     * its own layer before loading the next. */
    unsigned              rfb_layer;
    bool                  rfb_dirty;
+   /* The depth/stencil resource rzb mirrors, and whether a draw of the pass
+    * wrote depth or stencil, so the pass end carries those back to it. */
+   struct pipe_resource *rfb_zres;
+   bool                  rfb_zdirty;
    /* Extra resident colour buffers for attachments 1.. (RT0 uses rcb).
     * rmrt_res[k] is the framebuffer resource each is synced back to, and
     * rmrt_bpp[k] the texel width it was sized for -- carried for the same
@@ -657,11 +719,15 @@ struct vp_context {
     * cur_sampler_store once a sampler has been seen. */
    struct pipe_resource  *cur_tex;        /* bound FS texture, or NULL */
    unsigned               cur_tex_first_level; /* bound view's baseMipLevel */
+   unsigned               cur_tex_last_level;  /* bound view's last mip level */
    uint32_t               cur_tex_swizzle;     /* bound view's packed component map */
    unsigned               cur_tex_target;      /* bound view's target (PIPE_TEXTURE_*) */
    unsigned               cur_tex_layers;      /* bound view's array-layer count */
    struct vp_sampler_cso *cur_sampler;    /* &cur_sampler_store, or NULL */
    struct vp_sampler_cso  cur_sampler_store;
+   /* The sampler a descriptor-resolved texture names (sampler_index plus the
+    * LOD clamp, bias and border its descriptor carries). */
+   struct vp_sampler_cso cur_sampler_desc;
    uint64_t (*lp_create_texture_handle)(struct pipe_context *,
                                         struct pipe_sampler_view *,
                                         const struct pipe_sampler_state *);

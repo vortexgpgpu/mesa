@@ -152,14 +152,15 @@ vp_create_compute_state(struct pipe_context *pipe,
       /* shared-memory size -> the launch's local-memory allocation. */
       const struct shader_info *si = &cs_nir->info;
       cso->lmem_size = si->shared_size;
-      /* the set-0 descriptors the kernel reaches -> launch relocation. */
+      /* the descriptors the kernel reaches -> launch relocation. */
       vp_scan_descriptors(cs_nir, cso->descs, &cso->num_descs);
       /* raw const-index shader-buffer slots (RT trace-ray command buffer) ->
        * SBT shader-record pointer relocation at launch. */
       cso->trace_cmd_slots = vp_scan_trace_cmd_slots(cs_nir);
       cso->bindless_tex = vp_nir_uses_tex(cs_nir);
-      if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0)) {
-         if (vp_compile_vxbin(ir, VP_STARTUP_FS, cso->bindless_tex,
+      cso->uses_global  = vp_nir_uses_global(cs_nir);
+      if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0)) {
+         if (vp_compile_vxbin(ir, VP_STARTUP_FS, vp_nir_uses_sw_abi(cs_nir),
                               &cso->vxbin, &cso->vxbin_size))
             vp_dbg("vortexpipe: compiled shader -> %zu-byte .vxbin",
                       cso->vxbin_size);
@@ -226,7 +227,8 @@ vp_strict_mode(void)
 }
 
 static bool vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
-                              const struct vp_cso *cso, const uint8_t *blob,
+                              const struct vp_desc *descs, uint32_t num_descs,
+                              int cbuf, const uint8_t *blob,
                               uint32_t bytes, struct vp_tex_heap *heap);
 
 static void
@@ -320,26 +322,29 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       eff_grid = ind_grid;
    }
 
-   /* Run on Vortex when the kernel compiled and we have set 0's
-    * descriptor buffer (constant-buffer index 1) plus the descriptor
-    * table vp_create_compute_state scanned out of the NIR. */
-   if (vp->dev && cso && cso->vxbin && cso->num_descs && vp->cbuf[1]) {
-      /* The device descriptor buffer must span every descriptor the
-       * kernel reaches: the highest offset plus one struct lp_descriptor. */
-      uint32_t desc_bytes = 0;
-      for (uint32_t i = 0; i < cso->num_descs; i++) {
-         uint32_t end = cso->descs[i].offset + VP_DESC_STRIDE;
-         if (end > desc_bytes)
-            desc_bytes = end;
+   /* Run on Vortex when the kernel compiled. Its constant buffers -- push
+    * constants and every bound descriptor set's blob -- travel as a table;
+    * vp_scan_descriptors named the descriptors inside them. */
+   if (vp->dev && cso && cso->vxbin) {
+      struct vp_cbufs cb;
+      memset(&cb, 0, sizeof cb);
+      struct pipe_transfer *cxfer[GFX_FS_DESC_SLOTS] = { NULL };
+      bool cb_ok = true;
+      for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
+         if (!vp->cbuf[i] || !vp->cbuf_sz[i])
+            continue;
+         void *m = pipe_buffer_map(pipe, vp->cbuf[i], PIPE_MAP_READ, &cxfer[i]);
+         if (!m) { cxfer[i] = NULL; cb_ok = false; break; }
+         cb.data[i] = (const uint8_t *)m + vp->cbuf_off[i];
+         cb.size[i] = vp->cbuf_sz[i];
+         if (cso->bindless_tex &&
+             !vp_build_tex_heap(pipe, vp, cso->descs, cso->num_descs, (int)i,
+                                cb.data[i], cb.size[i], &cb.heap[i])) {
+            cb_ok = false;
+            break;
+         }
       }
-      /* A bindless texture array is indexed at run time, so no static bound
-       * exists: upload the whole blob. */
-      if (cso->bindless_tex && vp->cbuf_sz[1] > desc_bytes)
-         desc_bytes = vp->cbuf_sz[1];
-      struct pipe_transfer *xfer = NULL;
-      void *desc_host = pipe_buffer_map(pipe, vp->cbuf[1],
-                                        PIPE_MAP_READ, &xfer);
-      if (desc_host) {
+      if (cb_ok) {
          /* Map any raw shader-buffer slots (e.g. the RT trace-ray command
           * buffer at slot 0) so vp_launch can relocate them into the arg block.
           * The maps stay valid across vp_launch (it vx_queue_finish()es before
@@ -374,26 +379,22 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
          }
          vp->startup_fs_owner = cso;
          vp->startup_fs_is_compute = true;
-         struct vp_tex_heap heap = { 0 };
-         bool heap_ok = !cso->bindless_tex ||
-            vp_build_tex_heap(pipe, vp, cso,
-                              (const uint8_t *)desc_host + vp->cbuf_off[1],
-                              desc_bytes, &heap);
-         ran_on_vortex = heap_ok &&
-                         vp_launch(pipe->screen, vp->dev, cso->vxbin, cso->vxbin_size,
+         ran_on_vortex = vp_launch(pipe->screen, vp->dev, cso->vxbin, cso->vxbin_size,
                                    &cso->vx_module, &cso->vx_kernel,
-                                   (uint8_t *)desc_host + vp->cbuf_off[1],
-                                   desc_bytes, cso->descs, cso->num_descs,
-                                   ssbos, num_ssbos, &heap,
+                                   &cb, cso->descs, cso->num_descs, cso->uses_global,
+                                   ssbos, num_ssbos,
                                    eff_grid, eff_block, info->grid_base,
                                    cso->lmem_size,
                                    vps && vps->has_rtu);
-         free((void *)heap.slot);
-         free((void *)heap.entries);
          for (unsigned s = 0; s < VP_MAX_SSBO; s++)
             if (sxfer[s])
                pipe_buffer_unmap(pipe, sxfer[s]);
-         pipe_buffer_unmap(pipe, xfer);
+      }
+      for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
+         free((void *)cb.heap[i].slot);
+         free((void *)cb.heap[i].entries);
+         if (cxfer[i])
+            pipe_buffer_unmap(pipe, cxfer[i]);
       }
    }
 
@@ -433,7 +434,7 @@ vp_set_constant_buffer(struct pipe_context *pipe, enum pipe_shader_type shader,
                        const struct pipe_constant_buffer *cb)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   if (shader == PIPE_SHADER_COMPUTE && index < 8) {
+   if (shader == PIPE_SHADER_COMPUTE && index < GFX_FS_DESC_SLOTS) {
       vp->cbuf[index]     = cb ? cb->buffer : NULL;
       vp->cbuf_off[index] = cb ? cb->buffer_offset : 0u;
       vp->cbuf_sz[index]  = cb ? cb->buffer_size : 0u;
@@ -441,7 +442,7 @@ vp_set_constant_buffer(struct pipe_context *pipe, enum pipe_shader_type shader,
    /* Capture the fragment stage's constant buffers so the draw path can
     * upload them + build the resident FS descriptor table (push constants at
     * index 0, descriptor set-0 blob at index 1, UBOs at their bound index). */
-   if (shader == PIPE_SHADER_FRAGMENT && index < 8) {
+   if (shader == PIPE_SHADER_FRAGMENT && index < GFX_FS_DESC_SLOTS) {
       vp->fs_cbuf[index]     = cb ? cb->buffer : NULL;
       vp->fs_cbuf_off[index] = cb ? cb->buffer_offset : 0u;
       vp->fs_cbuf_sz[index]  = cb ? cb->buffer_size : 0u;
@@ -449,7 +450,7 @@ vp_set_constant_buffer(struct pipe_context *pipe, enum pipe_shader_type shader,
    /* Same for the vertex stage. Without this the driver has no record of a
     * vertex shader's UBOs or push constants at all, and its load_ubo reads
     * resolve against arg-block slots that carry vertex meanings instead. */
-   if (shader == PIPE_SHADER_VERTEX && index < 8) {
+   if (shader == PIPE_SHADER_VERTEX && index < GFX_FS_DESC_SLOTS) {
       vp->vs_cbuf[index]     = cb ? cb->buffer : NULL;
       vp->vs_cbuf_off[index] = cb ? cb->buffer_offset : 0u;
       vp->vs_cbuf_sz[index]  = cb ? cb->buffer_size : 0u;
@@ -509,7 +510,7 @@ vp_create_vs_state(struct pipe_context *pipe,
          vs_nir = nir_shader_clone(NULL, (struct nir_shader *)state->ir.nir);
    }
 
-   /* The set-0 descriptors the VS reaches, recorded before Gallium takes the
+   /* The descriptors the VS reaches, recorded before Gallium takes the
     * NIR. The draw rewrites each one's pointer to the device copy of the
     * resource; a descriptor missing from this list is left holding the host
     * pointer llvmpipe put there, which the device cannot follow. */
@@ -524,7 +525,7 @@ vp_create_vs_state(struct pipe_context *pipe,
    if (vs_nir) {
       char *ir = NULL;
       if (vp_nir_to_llvm(vs_nir, &ir,
-                         &cso->vs_layout, NULL, 1, 0)) {
+                         &cso->vs_layout, NULL, 1, 0, 0)) {
          /* VS links at a distinct base so it co-resides with the FS
           * (0x80000000) + front end (0x80200000) in one OP_DRAW. */
          if (vp_compile_vxbin(ir, VP_STARTUP_VS, false, &cso->vxbin, &cso->vxbin_size))
@@ -708,13 +709,17 @@ vp_fs_uses_sw_texop(struct nir_shader *nir)
  * site. */
 static struct vp_fs_variant_key
 vp_fs_key_make(const struct vp_sw_routing *routing, unsigned samples,
-               uint8_t bgra_mask)
+               uint8_t bgra_mask, uint8_t wide_mask)
 {
    struct vp_fs_variant_key k;
    memset(&k, 0, sizeof(k));
    k.routing = *routing;
    k.samples = samples ? samples : 1u;
    k.bgra_mask = bgra_mask;
+   k.wide_mask = wide_mask;
+   if (k.wide_mask) {
+      k.routing.sw_om = true;
+   }
    if (k.samples > 1) {
       k.routing.sw_raster = true;
    }
@@ -732,6 +737,7 @@ vp_fs_key_equal(const struct vp_fs_variant_key *a,
 {
    return a->samples == b->samples
        && a->bgra_mask == b->bgra_mask
+       && a->wide_mask == b->wide_mask
        && a->routing.sw_tex == b->routing.sw_tex
        && a->routing.sw_om == b->routing.sw_om
        && a->routing.sw_raster == b->routing.sw_raster;
@@ -751,7 +757,7 @@ vp_fs_variant_compile(struct vp_cso *cso, struct vp_fs_variant *v,
     * also report as a warning. Only the toolchain failing afterwards is an
     * error, and the caller needs the two apart to say which happened. */
    if (!vp_nir_to_llvm(cso->fs_nir, &ir, NULL, &v->key.routing, v->key.samples,
-                       v->key.bgra_mask))
+                       v->key.bgra_mask, v->key.wide_mask))
       return false;
    /* Co-compile the gfx_sw ABI whenever this variant could call it -- a
     * routed-to-SW unit, or any shader that samples a texture (a mipmapped
@@ -759,7 +765,7 @@ vp_fs_variant_compile(struct vp_cso *cso, struct vp_fs_variant *v,
     * descriptor sits at a static offset). Per variant, because it is derived
     * from the routing the variant was built with. */
    const bool uses_sw = v->key.routing.sw_tex || v->key.routing.sw_om ||
-                        cso->has_tex_desc || vp_nir_uses_tex(cso->fs_nir);
+                        cso->has_tex_desc || vp_nir_uses_sw_abi(cso->fs_nir);
    const bool ok = vp_compile_vxbin(ir, VP_STARTUP_FS, uses_sw,
                                     &v->vxbin, &v->vxbin_size);
    vp_free_ir(ir);
@@ -800,10 +806,12 @@ vp_fs_variant_get(struct vp_cso *cso, const struct vp_fs_variant_key *key)
       return NULL;
    }
    vp_dbg("vortexpipe: compiled FS variant %u -> %zu bytes "
-          "(sw_tex=%d sw_om=%d sw_raster=%d samples=%u bgra_mask=0x%x)",
+          "(sw_tex=%d sw_om=%d sw_raster=%d samples=%u bgra_mask=0x%x "
+          "wide_mask=0x%x)",
           cso->num_fs_variants - 1, v->vxbin_size,
           v->key.routing.sw_tex, v->key.routing.sw_om,
-          v->key.routing.sw_raster, v->key.samples, v->key.bgra_mask);
+          v->key.routing.sw_raster, v->key.samples, v->key.bgra_mask,
+          v->key.wide_mask);
    return v;
 }
 
@@ -853,7 +861,7 @@ vp_create_fs_state(struct pipe_context *pipe,
          cso->fs_routing.sw_tex = true;
       cso->fs_writes_depth =
          vp_fs_writes_depth((struct nir_shader *)state->ir.nir);
-      /* The set-0 descriptors the FS reaches (SSBO/UBO/AS) — recorded for
+      /* The descriptors the FS reaches (SSBO/UBO/AS) — recorded for
        * the descriptor-blob relocation the SSBO path needs (follow-up). */
       vp_scan_descriptors((struct nir_shader *)state->ir.nir,
                           cso->descs, &cso->num_descs);
@@ -862,6 +870,9 @@ vp_create_fs_state(struct pipe_context *pipe,
       cso->has_tex_desc = vp_scan_tex_descriptor(
          (struct nir_shader *)state->ir.nir,
          &cso->tex_desc_cbuf, &cso->tex_desc_offset);
+      cso->fs_uses_tex = vp_nir_uses_tex((struct nir_shader *)state->ir.nir);
+      cso->fs_bindless_tex =
+         vp_nir_fs_bindless_tex((struct nir_shader *)state->ir.nir);
       /* The device's own copy of the shader, lowered for a warp rather than for
        * llvmpipe's vector width. Subgroup lowering constant-folds
        * gl_SubgroupSize and sizes ballot/shuffle, so a shader llvmpipe finalized
@@ -888,7 +899,7 @@ vp_create_fs_state(struct pipe_context *pipe,
        * yet, so a pipeline that turns out to render blue-first compiles its
        * variant on its first draw instead. */
       const struct vp_fs_variant_key k0 =
-         vp_fs_key_make(&cso->fs_routing, 1, 0);
+         vp_fs_key_make(&cso->fs_routing, 1, 0, 0);
       if (!vp_fs_variant_get(cso, &k0)) {
          mesa_logw("vortexpipe: FS NIR->LLVM unavailable; "
                    "fragment stage runs on llvmpipe");
@@ -1055,6 +1066,7 @@ vp_create_texture_handle(struct pipe_context *pipe,
    if (view && view->texture) {
       vp->cur_tex = view->texture;
       vp->cur_tex_first_level = view->u.tex.first_level;
+      vp->cur_tex_last_level  = view->u.tex.last_level;
       /* The cube-ness of a cube/cube-array sampler lives on the view, not the
        * resource (lavapipe backs a cube with a 2D-array resource). Capture the
        * view target + layer count so the SW cube-array layer clamp knows the
@@ -1100,6 +1112,8 @@ vp_create_texture_handle(struct pipe_context *pipe,
                .base = base, .res = res, .target = view->target,
                .layers = view->u.tex.last_layer - view->u.tex.first_layer + 1u,
                .swizzle = vp->cur_tex_swizzle,
+               .first_level = view->u.tex.first_level,
+               .last_level = view->u.tex.last_level,
             };
          }
       }
@@ -1163,7 +1177,7 @@ vp_resolve_tex_from_desc(struct pipe_context *pipe, struct vp_context *vp,
    if (!fs || !fs->has_tex_desc)
       return;
    unsigned ci = fs->tex_desc_cbuf;
-   if (ci >= 8 || !vp->fs_cbuf[ci])
+   if (ci >= GFX_FS_DESC_SLOTS || !vp->fs_cbuf[ci])
       return;
    if (fs->tex_desc_offset + sizeof(const void *) > vp->fs_cbuf_sz[ci])
       return;
@@ -1171,14 +1185,31 @@ vp_resolve_tex_from_desc(struct pipe_context *pipe, struct vp_context *vp,
    const uint8_t *blob = pipe_buffer_map(pipe, vp->fs_cbuf[ci], PIPE_MAP_READ, &xfer);
    if (!blob)
       return;
-   const void *base = NULL;
-   memcpy(&base, blob + vp->fs_cbuf_off[ci] + fs->tex_desc_offset, sizeof base);
+   struct lp_descriptor d;
+   const bool whole = fs->tex_desc_offset + sizeof d <= vp->fs_cbuf_sz[ci];
+   memset(&d, 0, sizeof d);
+   memcpy(&d, blob + vp->fs_cbuf_off[ci] + fs->tex_desc_offset,
+          whole ? sizeof d : sizeof(const void *));
    pipe_buffer_unmap(pipe, xfer);
-   const struct vp_tex_view *v = vp_find_view(vp, base);
+   const struct vp_tex_view *v = vp_find_view(vp, d.texture.base);
    if (v) {
       vp->cur_tex        = v->res;
       vp->cur_tex_target = v->target;
       vp->cur_tex_layers = v->layers;
+      vp->cur_tex_first_level = v->first_level;
+      vp->cur_tex_last_level  = v->last_level;
+      /* The view's component mapping and the descriptor's own sampler, not
+       * whichever were created last. */
+      vp->cur_tex_swizzle = v->swizzle;
+      if (whole && d.texture.sampler_index < vp->samplers_cap &&
+          vp->sampler_valid[d.texture.sampler_index]) {
+         vp->cur_sampler_desc = vp->samplers[d.texture.sampler_index];
+         vp_sampler_set_lod(&vp->cur_sampler_desc, d.sampler.min_lod,
+                            d.sampler.max_lod, d.sampler.lod_bias);
+         vp->cur_sampler_desc.mip_enable = (d.sampler.max_lod > 0.5f);
+         vp->cur_sampler_desc.border = vp_vx_border_rgba(d.sampler.border_color);
+         vp->cur_sampler = &vp->cur_sampler_desc;
+      }
    }
 }
 
@@ -1292,8 +1323,48 @@ vp_om_color_format(enum pipe_format format, uint32_t *out_fmt, uint32_t *out_bpp
       *out_fmt = VX_OM_COLOR_FORMAT_RG8;      *out_bpp = 2; *out_bgra = true;
       return true;
    default:
-      return false;
+      break;
    }
+   /* Wide formats: the merger stores them from the shader's raw output lanes in
+    * RGBA order, so none is blue-first. */
+   static const struct { enum pipe_format pf; uint32_t vx; uint32_t bpp; } wide[] = {
+      { PIPE_FORMAT_R16_FLOAT,          VX_OM_COLOR_FORMAT_R16F,       2 },
+      { PIPE_FORMAT_R16G16_FLOAT,       VX_OM_COLOR_FORMAT_RG16F,      4 },
+      { PIPE_FORMAT_R16G16B16A16_FLOAT, VX_OM_COLOR_FORMAT_RGBA16F,    8 },
+      { PIPE_FORMAT_R32_FLOAT,          VX_OM_COLOR_FORMAT_R32F,       4 },
+      { PIPE_FORMAT_R32G32_FLOAT,       VX_OM_COLOR_FORMAT_RG32F,      8 },
+      { PIPE_FORMAT_R32G32B32A32_FLOAT, VX_OM_COLOR_FORMAT_RGBA32F,   16 },
+      { PIPE_FORMAT_R11G11B10_FLOAT,    VX_OM_COLOR_FORMAT_R11G11B10F, 4 },
+      { PIPE_FORMAT_R10G10B10A2_UNORM,  VX_OM_COLOR_FORMAT_RGB10A2,    4 },
+      { PIPE_FORMAT_B5G6R5_UNORM,       VX_OM_COLOR_FORMAT_R5G6B5,     2 },
+      { PIPE_FORMAT_B5G5R5A1_UNORM,     VX_OM_COLOR_FORMAT_A1R5G5B5,   2 },
+      { PIPE_FORMAT_R8_UINT,            VX_OM_COLOR_FORMAT_R8UI,       1 },
+      { PIPE_FORMAT_R8_SINT,            VX_OM_COLOR_FORMAT_R8I,        1 },
+      { PIPE_FORMAT_R8G8_UINT,          VX_OM_COLOR_FORMAT_RG8UI,      2 },
+      { PIPE_FORMAT_R8G8_SINT,          VX_OM_COLOR_FORMAT_RG8I,       2 },
+      { PIPE_FORMAT_R8G8B8A8_UINT,      VX_OM_COLOR_FORMAT_RGBA8UI,    4 },
+      { PIPE_FORMAT_R8G8B8A8_SINT,      VX_OM_COLOR_FORMAT_RGBA8I,     4 },
+      { PIPE_FORMAT_R16_UINT,           VX_OM_COLOR_FORMAT_R16UI,      2 },
+      { PIPE_FORMAT_R16_SINT,           VX_OM_COLOR_FORMAT_R16I,       2 },
+      { PIPE_FORMAT_R16G16_UINT,        VX_OM_COLOR_FORMAT_RG16UI,     4 },
+      { PIPE_FORMAT_R16G16_SINT,        VX_OM_COLOR_FORMAT_RG16I,      4 },
+      { PIPE_FORMAT_R16G16B16A16_UINT,  VX_OM_COLOR_FORMAT_RGBA16UI,   8 },
+      { PIPE_FORMAT_R16G16B16A16_SINT,  VX_OM_COLOR_FORMAT_RGBA16I,    8 },
+      { PIPE_FORMAT_R32_UINT,           VX_OM_COLOR_FORMAT_R32UI,      4 },
+      { PIPE_FORMAT_R32_SINT,           VX_OM_COLOR_FORMAT_R32I,       4 },
+      { PIPE_FORMAT_R32G32_UINT,        VX_OM_COLOR_FORMAT_RG32UI,     8 },
+      { PIPE_FORMAT_R32G32_SINT,        VX_OM_COLOR_FORMAT_RG32I,      8 },
+      { PIPE_FORMAT_R32G32B32A32_UINT,  VX_OM_COLOR_FORMAT_RGBA32UI,  16 },
+      { PIPE_FORMAT_R32G32B32A32_SINT,  VX_OM_COLOR_FORMAT_RGBA32I,   16 },
+      { PIPE_FORMAT_R10G10B10A2_UINT,   VX_OM_COLOR_FORMAT_RGB10A2UI,  4 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(wide); i++) {
+      if (wide[i].pf == format) {
+         *out_fmt = wide[i].vx; *out_bpp = wide[i].bpp; *out_bgra = false;
+         return true;
+      }
+   }
+   return false;
 }
 
 /* Capture colour attachment 0 and the depth/stencil attachment so the
@@ -1446,6 +1517,7 @@ vp_set_framebuffer_state(struct pipe_context *pipe,
     * render pass is unreadable. */
    vp->fb_color_ok        = true;
    vp->fb_color_bgra_mask = 0;
+   vp->fb_color_wide_mask = 0;
    for (unsigned i = 0; i < GFX_OM_MAX_RT; i++) {
       vp->fb_color_format[i] = VX_OM_COLOR_FORMAT_A8R8G8B8;
       vp->fb_color_bpp[i]    = 4;
@@ -1481,6 +1553,9 @@ vp_set_framebuffer_state(struct pipe_context *pipe,
       if (bgra) {
          vp->fb_color_bgra_mask |= (uint8_t)(1u << i);
       }
+      if (vxfmt >= (uint32_t)VX_OM_COLOR_FORMAT_R16F) {
+         vp->fb_color_wide_mask |= (uint8_t)(1u << i);
+      }
    }
    /* A refused framebuffer leaves the pass-through description behind, so a
     * variant keyed on it while the draw is on its way to llvmpipe is at least
@@ -1491,6 +1566,7 @@ vp_set_framebuffer_state(struct pipe_context *pipe,
          vp->fb_color_bpp[i]    = 4;
       }
       vp->fb_color_bgra_mask = 0;
+      vp->fb_color_wide_mask = 0;
    }
    vp->lp_set_framebuffer_state(pipe, fb);
 }
@@ -1746,9 +1822,64 @@ vp_fb_sync_out_multisample(struct vp_context *vp)
    return ok;
 }
 
+/* Write the resident depth/stencil words (depth in bits 23:0, stencil in 31:24)
+ * back to the attachment in its own format -- the inverse of vp_fb_depth_read.
+ * Whatever reads the attachment after the pass (an input attachment, a depth
+ * sampler, a copy) reads the resource, not the device plane. */
+static bool
+vp_fb_depth_write(struct pipe_context *pipe, struct vp_context *vp, const uint32_t *src)
+{
+   struct pipe_resource *res = vp->rfb_zres;
+   const enum pipe_format fmt = res->format;
+   const unsigned w = vp->rfb_w, h = vp->rfb_h;
+   struct pipe_transfer *xfer = NULL;
+   uint8_t *map = pipe_texture_map(pipe, res, 0, vp->rfb_layer, PIPE_MAP_WRITE, 0, 0, w, h,
+                                   &xfer);
+   if (!map)
+      return false;
+   for (unsigned y = 0; y < h; y++) {
+      uint8_t *m = map + (size_t)y * xfer->stride;
+      const uint32_t *s = src + (size_t)y * w;
+      for (unsigned x = 0; x < w; x++) {
+         const uint32_t z = s[x] & 0xffffffu, st = s[x] >> 24;
+         switch (fmt) {
+         case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+            ((uint32_t *)m)[x] = z | (st << 24);
+            break;
+         case PIPE_FORMAT_S8_UINT_Z24_UNORM:
+            ((uint32_t *)m)[x] = st | (z << 8);
+            break;
+         case PIPE_FORMAT_Z32_FLOAT:
+            ((float *)m)[x] = (float)z / (float)0xffffff;
+            break;
+         case PIPE_FORMAT_Z16_UNORM:
+            ((uint16_t *)m)[x] = (uint16_t)(((uint64_t)z * 65535u + 0x7fffffu) / 0xffffffu);
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   pipe_texture_unmap(pipe, xfer);
+   return true;
+}
+
 static void
 vp_fb_sync_out(struct pipe_context *pipe, struct vp_context *vp)
 {
+   /* A multisample depth plane has no single-sample resource to land in; the
+    * attachment keeps its clear, as the colour planes' comment below explains. */
+   if (vp->rfb_zdirty && vp->rzb && vp->rfb_zres && vp->rfb_s <= 1) {
+      const uint32_t zbytes = vp->rfb_w * vp->rfb_h * 4u;
+      uint32_t *z = malloc(zbytes);
+      if (!z || !vp_buffer_readback(vp->dev, vp->rzb, z, zbytes) ||
+          !vp_fb_depth_write(pipe, vp, z)) {
+         mesa_loge("vortexpipe: depth/stencil could not be written back; the "
+                   "attachment keeps its clear");
+      }
+      free(z);
+   }
+   vp->rfb_zdirty = false;
    if (!vp->rfb_dirty || !vp->rcb || !vp->rfb_res)
       return;
    /* A multisample pass's resident plane holds one colour per sample, and the
@@ -1820,6 +1951,7 @@ vp_fb_invalidate(struct pipe_context *pipe, struct vp_context *vp)
    }
    vp->rmrt_nr = 0;
    vp->rfb_res = NULL;
+   vp->rfb_zres = NULL;
    vp->rfb_w = vp->rfb_h = 0;
    vp->rfb_s = 0;
    vp->rfb_bpp = 0;
@@ -1837,7 +1969,7 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
    /* The sample count and the texel width are part of the key: the buffers are
     * sized from both, so a pass that changes either must not reuse buffers
     * sized for the old one. */
-   if (vp->rcb && vp->rfb_res == vp->fb_color &&
+   if (vp->rcb && vp->rfb_res == vp->fb_color && vp->rfb_zres == vp->fb_depth &&
        vp->rfb_w == w && vp->rfb_h == h && vp->rfb_s == vp->fb_samples &&
        vp->rfb_layer == layer &&
        vp->rfb_bpp == vp->fb_color_bpp[0]) {
@@ -1864,8 +1996,14 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
    /* colour init: capture the attachment's current contents (the render pass's
     * loadOp=CLEAR already cleared the resource via llvmpipe). The attachment is
     * single-sample, so every sample of a pixel starts at that pixel's value. */
+   /* A depth-only pass has no colour attachment; the merger still stores the
+    * fragment's colour, so it gets a device-only plane nothing reads back. */
    void *cinit = malloc(cdev_bytes);
-   bool cok = cinit && vp_fb_color_read(pipe, vp, layer, cinit);
+   bool cok = cinit != NULL;
+   if (cok && vp->fb_color)
+      cok = vp_fb_color_read(pipe, vp, layer, cinit);
+   else if (cok)
+      memset(cinit, 0, cdev_bytes);
    if (cok && S > 1)
       vp_fb_expand_samples(cinit, w, h, S);
    if (cok)
@@ -1909,6 +2047,8 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
    vp->rfb_bpp = cbpp;
    vp->rfb_cfmt = vp->fb_color_format[0];
    vp->rfb_dirty = false;
+   vp->rfb_zres = vp->fb_depth;
+   vp->rfb_zdirty = false;
    vp->rfb_resolved = false;
    return true;
 }
@@ -1975,8 +2115,7 @@ vp_fb_ensure_mrt(struct pipe_context *pipe, struct vp_context *vp,
  * value range is not [0,1] (a half channel spans +/-1e3), so decoding them to
  * 8-bit unorm would clamp every texel to 0.0 or 1.0 and destroy the range. Only
  * the formats whose byte layout matches the sampler's decode are listed; any
- * other float format (packed 11_11_10, shared-exponent, 3-channel) keeps the
- * A8R8G8B8 decode. */
+ * other float format (3-channel) keeps the A8R8G8B8 decode. */
 static uint32_t
 vp_vx_tex_format(enum pipe_format pf, uint32_t *bpp)
 {
@@ -2005,6 +2144,22 @@ vp_vx_tex_format(enum pipe_format pf, uint32_t *bpp)
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
       if (bpp) *bpp = 16;
       return VX_TEX_FORMAT_RGBA32F;
+   case PIPE_FORMAT_R11G11B10_FLOAT:
+      if (bpp) *bpp = 4;
+      return VX_TEX_FORMAT_R11G11B10F;
+   case PIPE_FORMAT_R9G9B9E5_FLOAT:
+      if (bpp) *bpp = 4;
+      return VX_TEX_FORMAT_RGB9E5;
+   /* sRGB keeps its codes: the SW sampler linearises them in float ahead of
+    * filtering. The texels upload in the A8R8G8B8 byte order (vp_decode_slice). */
+   case PIPE_FORMAT_R8G8B8A8_SRGB:
+   case PIPE_FORMAT_B8G8R8A8_SRGB:
+      if (bpp) *bpp = 4;
+      return VX_TEX_FORMAT_SRGB8A8;
+   case PIPE_FORMAT_R8G8B8X8_SRGB:
+   case PIPE_FORMAT_B8G8R8X8_SRGB:
+      if (bpp) *bpp = 4;
+      return VX_TEX_FORMAT_SRGB8;
    /* Combined depth/stencil: the depth aspect converts to D32F on upload
     * (vp_decode_slice). A 24-bit unorm is exact in an f32 significand, so the
     * compare keeps full precision, and the SW sampler already decodes D32F.
@@ -2016,20 +2171,117 @@ vp_vx_tex_format(enum pipe_format pf, uint32_t *bpp)
       if (bpp) *bpp = 4;
       return VX_TEX_FORMAT_D32F;
    default:
-      if (bpp) *bpp = 4;
-      return VX_TEX_FORMAT_A8R8G8B8;
+      break;
    }
+   /* Integer and wider-than-8-bit normalized formats upload verbatim and are
+    * decoded field by field by the SW sampler: integers keep their value and the
+    * normalized formats reach float before filtering. */
+   static const struct { enum pipe_format pf; uint32_t vx; uint32_t bpp; } field[] = {
+      { PIPE_FORMAT_R8_UINT,            VX_TEX_FORMAT_R8UI,       1 },
+      { PIPE_FORMAT_R8_SINT,            VX_TEX_FORMAT_R8I,        1 },
+      { PIPE_FORMAT_R8G8_UINT,          VX_TEX_FORMAT_RG8UI,      2 },
+      { PIPE_FORMAT_R8G8_SINT,          VX_TEX_FORMAT_RG8I,       2 },
+      { PIPE_FORMAT_R8G8B8A8_UINT,      VX_TEX_FORMAT_RGBA8UI,    4 },
+      { PIPE_FORMAT_R8G8B8A8_SINT,      VX_TEX_FORMAT_RGBA8I,     4 },
+      { PIPE_FORMAT_R16_UINT,           VX_TEX_FORMAT_R16UI,      2 },
+      { PIPE_FORMAT_R16_SINT,           VX_TEX_FORMAT_R16I,       2 },
+      { PIPE_FORMAT_R16G16_UINT,        VX_TEX_FORMAT_RG16UI,     4 },
+      { PIPE_FORMAT_R16G16_SINT,        VX_TEX_FORMAT_RG16I,      4 },
+      { PIPE_FORMAT_R16G16B16A16_UINT,  VX_TEX_FORMAT_RGBA16UI,   8 },
+      { PIPE_FORMAT_R16G16B16A16_SINT,  VX_TEX_FORMAT_RGBA16I,    8 },
+      { PIPE_FORMAT_R32_UINT,           VX_TEX_FORMAT_R32UI,      4 },
+      { PIPE_FORMAT_R32_SINT,           VX_TEX_FORMAT_R32I,       4 },
+      { PIPE_FORMAT_R32G32_UINT,        VX_TEX_FORMAT_RG32UI,     8 },
+      { PIPE_FORMAT_R32G32_SINT,        VX_TEX_FORMAT_RG32I,      8 },
+      { PIPE_FORMAT_R32G32B32A32_UINT,  VX_TEX_FORMAT_RGBA32UI,  16 },
+      { PIPE_FORMAT_R32G32B32A32_SINT,  VX_TEX_FORMAT_RGBA32I,   16 },
+      { PIPE_FORMAT_R10G10B10A2_UINT,   VX_TEX_FORMAT_RGB10A2UI,  4 },
+      { PIPE_FORMAT_R8_SNORM,           VX_TEX_FORMAT_R8SN,       1 },
+      { PIPE_FORMAT_R8G8_SNORM,         VX_TEX_FORMAT_RG8SN,      2 },
+      { PIPE_FORMAT_R8G8B8A8_SNORM,     VX_TEX_FORMAT_RGBA8SN,    4 },
+      { PIPE_FORMAT_R10G10B10A2_UNORM,  VX_TEX_FORMAT_RGB10A2,    4 },
+      { PIPE_FORMAT_R16_UNORM,          VX_TEX_FORMAT_R16,        2 },
+      { PIPE_FORMAT_R16G16_UNORM,       VX_TEX_FORMAT_RG16,       4 },
+      { PIPE_FORMAT_R16G16B16A16_UNORM, VX_TEX_FORMAT_RGBA16,     8 },
+      { PIPE_FORMAT_R16_SNORM,          VX_TEX_FORMAT_R16SN,      2 },
+      { PIPE_FORMAT_R16G16_SNORM,       VX_TEX_FORMAT_RG16SN,     4 },
+      { PIPE_FORMAT_R16G16B16A16_SNORM, VX_TEX_FORMAT_RGBA16SN,   8 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(field); i++) {
+      if (field[i].pf == pf) {
+         if (bpp) *bpp = field[i].bpp;
+         return field[i].vx;
+      }
+   }
+   if (bpp) *bpp = 4;
+   return VX_TEX_FORMAT_A8R8G8B8;
 }
 
-/* True for the integer colour formats whose texels this driver can carry: one byte
- * per channel in R,G,B,A order, which is the VX A8R8G8B8 byte layout after the
- * pack below. Their values are the bytes themselves, so they must not go through
- * util_format_read_4ub -- a pure-integer format has no 8-unorm unpack (the
- * function pointer is NULL) and normalising an integer texel is meaningless. */
-static bool
-vp_is_int8_rgba(enum pipe_format pf)
+/* The VX texel format that decodes an image's memory as it is stored -- what an
+ * image or input-attachment descriptor points at, verbatim. That excludes every
+ * format the sampled path converts on upload (vp_vx_tex_format falls back to
+ * A8R8G8B8, re-orders sRGB, and turns packed depth/stencil into D32F); those get
+ * a native layout here instead. 0 when no decode matches the storage. */
+uint32_t
+vp_vx_image_format(enum pipe_format pf)
 {
-   return pf == PIPE_FORMAT_R8G8B8A8_SINT || pf == PIPE_FORMAT_R8G8B8A8_UINT;
+   switch (pf) {
+   case PIPE_FORMAT_R8_UNORM:            return VX_TEX_FORMAT_R8;
+   case PIPE_FORMAT_R8G8_UNORM:          return VX_TEX_FORMAT_RG8;
+   case PIPE_FORMAT_R8G8B8A8_UNORM:      return VX_TEX_FORMAT_RGBA8;
+   case PIPE_FORMAT_B8G8R8A8_UNORM:      return VX_TEX_FORMAT_BGRA8;
+   case PIPE_FORMAT_R8G8B8A8_SRGB:       return VX_TEX_FORMAT_SRGBA8;
+   case PIPE_FORMAT_B8G8R8A8_SRGB:       return VX_TEX_FORMAT_SBGRA8;
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+   case PIPE_FORMAT_Z24X8_UNORM:         return VX_TEX_FORMAT_D24;
+   case PIPE_FORMAT_X24S8_UINT:          return VX_TEX_FORMAT_X24S8;
+   case PIPE_FORMAT_S8X24_UINT:          return VX_TEX_FORMAT_S8X24;
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT: return VX_TEX_FORMAT_D32S8;
+   case PIPE_FORMAT_X32_S8X24_UINT:      return VX_TEX_FORMAT_X32S8;
+   case PIPE_FORMAT_S8_UINT:             return VX_TEX_FORMAT_R8UI;
+   default:
+      break;
+   }
+   const uint32_t vx = vp_vx_tex_format(pf, NULL);
+   if (vx == VX_TEX_FORMAT_A8R8G8B8 || vx == VX_TEX_FORMAT_SRGB8 ||
+       vx == VX_TEX_FORMAT_SRGB8A8 || pf == PIPE_FORMAT_S8_UINT_Z24_UNORM)
+      return 0;
+   return vx;
+}
+
+/* The VX texel format of the image view behind an image descriptor, from the
+ * function table lavapipe hangs off it (the view's format is its static state).
+ * 0 for a null descriptor or a format with no native decode. */
+uint32_t
+vp_desc_image_vx_format(const void *desc)
+{
+   const struct lp_descriptor *d = desc;
+   const struct lp_texture_functions *f = d->functions;
+   if (!f || f->state.format == PIPE_FORMAT_NONE)
+      return 0;
+   return vp_vx_image_format(f->state.format);
+}
+
+/* Bytes of an image descriptor's backing from its base: every layer (or slice)
+ * when it has more than one, else every row. */
+uint32_t
+vp_desc_image_bytes(const void *desc)
+{
+   const struct lp_jit_image *img = &((const struct lp_descriptor *)desc)->image;
+   uint32_t span = (uint32_t)img->height * img->row_stride;
+   if (img->depth > 1 && img->img_stride)
+      span = (uint32_t)img->depth * img->img_stride;
+   return img->base_offset + span;
+}
+
+/* Replace the host function-table pointer in a device copy of an image
+ * descriptor with the view's VX texel format: the device cannot call host code,
+ * and a typeless read needs the format the pointer stood for. */
+void
+vp_desc_image_stamp_format(void *desc)
+{
+   const uint64_t fmt = vp_desc_image_vx_format(desc);
+   memcpy((uint8_t *)desc + offsetof(struct lp_descriptor, functions), &fmt, sizeof fmt);
 }
 
 /* True for the depth/stencil formats that pack both aspects into one word. Their
@@ -2046,9 +2298,10 @@ vp_is_packed_zs(enum pipe_format pf)
 
 /* Decode one mapped slice (wl x hl) into the tight device buffer at `dst`: a
  * packed depth/stencil row has its depth aspect converted to D32F, `raw` texels
- * (depth and float) are copied verbatim, integer texels are packed from their
- * bytes, and other colour rows are decoded from the resource format to the
- * VX A8R8G8B8 texel order (rowbuf is wl*4 scratch). */
+ * (depth, float, integer and the field-decoded normalized formats) are copied
+ * verbatim, and other colour rows -- sRGB included, as stored codes -- are decoded
+ * from the resource format to the VX A8R8G8B8 texel order (rowbuf is wl*4
+ * scratch). */
 static void
 vp_decode_slice(uint8_t *dst, const uint8_t *map, unsigned src_stride,
                 uint32_t wl, uint32_t hl, uint32_t bpp, bool raw,
@@ -2065,16 +2318,13 @@ vp_decode_slice(uint8_t *dst, const uint8_t *map, unsigned src_stride,
             const uint32_t v = ((const uint32_t *)m)[x];
             df[x] = (float)((v >> shift) & 0xffffffu) * (1.0f / 16777215.0f);
          }
-      } else if (!raw && vp_is_int8_rgba(fmt)) {
-         uint32_t *d32 = (uint32_t *)(dst + (size_t)y * wl * 4);
-         for (uint32_t x = 0; x < wl; x++) {
-            d32[x] = ((uint32_t)m[x * 4 + 3] << 24) | ((uint32_t)m[x * 4 + 0] << 16)
-                   | ((uint32_t)m[x * 4 + 1] << 8)  |  (uint32_t)m[x * 4 + 2];
-         }
       } else if (raw) {
          memcpy(dst + (size_t)y * wl * bpp, m, (size_t)wl * bpp);
       } else {
-         util_format_read_4ub(fmt, rowbuf, (unsigned)wl * 4, m, src_stride, 0, 0, wl, 1);
+         /* Read sRGB through its linear twin: the sampler wants the stored codes,
+          * and an sRGB unpack would linearise them to 8 bits here. */
+         util_format_read_4ub(util_format_linear(fmt), rowbuf, (unsigned)wl * 4, m,
+                              src_stride, 0, 0, wl, 1);
          uint32_t *d32 = (uint32_t *)(dst + (size_t)y * wl * 4);
          for (uint32_t x = 0; x < wl; x++) {
             uint32_t r = rowbuf[x * 4 + 0], g = rowbuf[x * 4 + 1];
@@ -2131,17 +2381,31 @@ vp_tex_params_init(struct vp_tex_params *tex, struct pipe_resource *res,
    tex->swizzle = swizzle;
 }
 
-/* Sampler-view baseMipLevel: re-base the (view-independent) resident chain so the
- * shader's level 0 is resource level N. Offset the base to level N, make mip_off
- * relative to it (level i -> resource level N+i), and report the base-level dims.
- * Both the SW sampler and the HW TEX DCRs read these, so the two stay consistent. */
+/* Sampler-view level range: re-base the (view-independent) resident chain so the
+ * shader's level 0 is resource level N, and bound the LOD clamp by the view's
+ * last level. Offset the base to level N, make mip_off relative to it (level i ->
+ * resource level N+i), and report the base-level dims. Both the SW sampler and the
+ * HW TEX DCRs read these, so the two stay consistent. */
 static void
-vp_tex_rebase_level(struct vp_tex_params *tex, uint64_t *tex_dev, uint32_t base_lvl)
+vp_tex_rebase_level(struct vp_tex_params *tex, uint64_t *tex_dev, uint32_t base_lvl,
+                    uint32_t last_lvl)
 {
-   if (base_lvl == 0)
-      return;
    if (base_lvl > (uint32_t)VX_TEX_LOD_MAX)
       base_lvl = (uint32_t)VX_TEX_LOD_MAX;
+   /* The level the sampler selects is clamped to the view's last level, not
+    * just to the sampler's maxLod: past it the resident chain repeats the last
+    * level's bytes, which the sampler would read with a smaller level's
+    * dimensions. */
+   uint32_t levels = (last_lvl > base_lvl) ? last_lvl - base_lvl : 0u;
+   if (levels > (uint32_t)VX_TEX_LOD_MAX)
+      levels = (uint32_t)VX_TEX_LOD_MAX;
+   const uint32_t max_q = levels << VX_TEX_LOD_FRAC_BITS;
+   if (tex->max_lod > max_q)
+      tex->max_lod = max_q;
+   if (tex->min_lod > tex->max_lod)
+      tex->min_lod = tex->max_lod;
+   if (base_lvl == 0)
+      return;
    uint32_t base_byte = tex->mip_off[base_lvl];
    *tex_dev += base_byte;
    for (uint32_t i = 0; i <= (uint32_t)VX_TEX_LOD_MAX; ++i) {
@@ -2197,7 +2461,9 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
     * the same test that routes the texture to the SW sampler, so a texture can
     * never be uploaded as decoded ARGB while its descriptor claims another
     * format. */
-   const bool is_raw = (vx_format > (uint32_t)VX_TEX_FORMAT_FF_MAX);
+   const bool is_raw = (vx_format > (uint32_t)VX_TEX_FORMAT_FF_MAX) &&
+                       vx_format != (uint32_t)VX_TEX_FORMAT_SRGB8 &&
+                       vx_format != (uint32_t)VX_TEX_FORMAT_SRGB8A8;
    /* Scratch row for decoding a source-format row to R8G8B8A8 (colour path). */
    uint8_t *rowbuf = is_raw ? NULL : malloc((size_t)w * 4);
 
@@ -2312,10 +2578,10 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
  * garbage. */
 static bool
 vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
-                  const struct vp_cso *cso, const uint8_t *blob, uint32_t bytes,
-                  struct vp_tex_heap *heap)
+                  const struct vp_desc *descs, uint32_t num_descs, int cbuf,
+                  const uint8_t *blob, uint32_t bytes, struct vp_tex_heap *heap)
 {
-   STATIC_ASSERT(sizeof(struct lp_descriptor) <= VP_DESC_STRIDE);
+   STATIC_ASSERT(sizeof(struct lp_descriptor) == VP_DESC_STRIDE);
    uint32_t *slot = NULL;
    gfx_sw_texstate_t *ent = NULL;
    uint32_t n = 0, cap = 0;
@@ -2323,8 +2589,9 @@ vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
    for (uint32_t off = 0; off + sizeof(struct lp_descriptor) <= bytes;
         off += VP_DESC_STRIDE) {
       bool relocated = false;
-      for (uint32_t i = 0; i < cso->num_descs && !relocated; i++)
-         relocated = (cso->descs[i].offset == off);
+      for (uint32_t i = 0; i < num_descs && !relocated; i++)
+         relocated = descs[i].offset == off &&
+                     (cbuf < 0 || descs[i].cbuf_index == (unsigned)cbuf);
       if (relocated)
          continue;
       struct lp_descriptor d;
@@ -2334,7 +2601,8 @@ vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
       if (!v || !v->res->width0 || !v->res->height0)
          continue;
       struct pipe_resource *res = v->res;
-      if (util_format_is_pure_integer(res->format) && !vp_is_int8_rgba(res->format)) {
+      if (util_format_is_pure_integer(res->format) &&
+          vp_vx_tex_format(res->format, NULL) == VX_TEX_FORMAT_A8R8G8B8) {
          mesa_logw("vortexpipe: bindless texture format %s has no device path",
                    util_format_name(res->format));
          goto fail;
@@ -2363,7 +2631,7 @@ vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
          mesa_loge("vortexpipe: bindless texture upload failed");
          goto fail;
       }
-      vp_tex_rebase_level(&tp, &tex_dev, d.texture.first_level);
+      vp_tex_rebase_level(&tp, &tex_dev, d.texture.first_level, d.texture.last_level);
 
       if (n == cap) {
          cap = cap ? cap * 2 : 16;
@@ -2825,24 +3093,27 @@ vp_set_scissor_states(struct pipe_context *pipe, unsigned start_slot,
 }
 
 /* Translate the bound Gallium rasterizer state to the device SETUP_CULL_*
- * face-cull mode. The device culls on the signed-area sign in screen
- * space, where a triangle's winding matches the Vulkan framebuffer area
- * sign: vortexpipe runs the VS output (clip-space gl_Position) through the
- * app's captured viewport transform (vp_set_viewport_states -> the device
- * setup's scale/bias), so the front-end det sign equals the Vulkan area sign
- * — including a y-flip, which the negative sy sign-flips correctly. det>0 is
- * the front (positive-area) winding, det<0 the back; front_ccw selects which
- * of the two Vulkan calls "front".
- * PIPE_FACE_FRONT_AND_BACK (cull everything) is handled by the caller. */
+ * face-cull mode. The device culls by facing, which setup derives from the sign
+ * of the triangle's area in screen space and the front-face winding
+ * (vp_front_face). PIPE_FACE_FRONT_AND_BACK (cull everything) is handled by the
+ * caller. */
 static uint32_t
 vp_cull_mode(const struct vp_rast_cso *r)
 {
    if (!r || r->cull_face == PIPE_FACE_NONE)
       return SETUP_CULL_NONE;
-   bool cull_back = (r->cull_face == PIPE_FACE_BACK);
-   if (!r->front_ccw)
-      cull_back = !cull_back;   /* CW front face swaps the device winding sense */
-   return cull_back ? SETUP_CULL_BACK : SETUP_CULL_FRONT;
+   return (r->cull_face == PIPE_FACE_BACK) ? SETUP_CULL_BACK : SETUP_CULL_FRONT;
+}
+
+/* The device front-face winding. Setup takes the area in y-down screen space,
+ * after the app's viewport transform (so a negative-height viewport already
+ * flips it), and Vulkan's area is the negative of that, so a counter-clockwise
+ * front face is the negative-area winding. A draw without a rasterizer state
+ * (the blitter's) is two-sided and has no use for facing. */
+static uint32_t
+vp_front_face(const struct vp_rast_cso *r)
+{
+   return (!r || r->front_ccw) ? SETUP_FRONT_NEGATIVE : SETUP_FRONT_POSITIVE;
 }
 
 /* A passthrough vertex shader: copies N input attributes straight to
@@ -2863,9 +3134,11 @@ vp_get_passthrough_vs(struct vp_context *vp, struct pipe_context *pipe,
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, opts,
                                                   "vp_passthrough_vs");
 
-   /* attribute/slot 0 is gl_Position; slots 1.. are generic varyings. */
-   unsigned n = 1 + layout->num_varyings;
+   /* One attribute per record slot, re-emitted at the location it holds. */
+   unsigned n = layout->nslots;
    for (unsigned i = 0; i < n; i++) {
+      if (i > 0 && layout->slot_loc[i] < 0)
+         continue;
       nir_variable *iv = nir_variable_create(b.shader, nir_var_shader_in,
                                              glsl_vec4_type(), "vp_in");
       iv->data.location = VERT_ATTRIB_GENERIC0 + i;
@@ -2873,8 +3146,7 @@ vp_get_passthrough_vs(struct vp_context *vp, struct pipe_context *pipe,
 
       nir_variable *ov = nir_variable_create(b.shader, nir_var_shader_out,
                                              glsl_vec4_type(), "vp_out");
-      ov->data.location = (i == 0) ? VARYING_SLOT_POS
-                                   : layout->varying_loc[i - 1];
+      ov->data.location = (i == 0) ? VARYING_SLOT_POS : layout->slot_loc[i];
       ov->data.driver_location = i;
 
       nir_store_var(&b, ov, nir_load_var(&b, iv), 0xf);
@@ -2897,8 +3169,8 @@ vp_get_velems(struct vp_context *vp, struct pipe_context *pipe,
    if (vp->velems)
       return vp->velems;
 
-   unsigned n = 1 + layout->num_varyings;
-   struct pipe_vertex_element ve[1 + VP_VS_MAX_VARYINGS];
+   unsigned n = layout->nslots;
+   struct pipe_vertex_element ve[VP_VS_MAX_SLOTS];
    memset(ve, 0, sizeof ve);
    for (unsigned i = 0; i < n; i++) {
       ve[i].src_offset         = i * 16u;
@@ -3267,6 +3539,21 @@ vp_draw_vbo(struct pipe_context *pipe,
       }
    }
 
+   /* A draw with no vertices or no instances produces nothing on any path. */
+   if (!indirect && (info->instance_count == 0 ||
+                     (num_draws == 1 && draws[0].count == 0)))
+      return;
+
+   /* A multi-draw is its draws in order, each with its own gl_DrawID. */
+   if (!indirect && num_draws > 1) {
+      struct pipe_draw_info di = *info;
+      di.take_index_buffer_ownership = false;
+      for (unsigned i = 0; i < num_draws; i++)
+         vp_draw_vbo(pipe, &di, drawid_offset + (info->increment_draw_id ? i : 0),
+                     NULL, &draws[i], 1);
+      return;
+   }
+
    /* Run on Vortex for a simple direct, non-instanced single draw with a
     * translated VS. Indexed draws are supported on the hardware path: the
     * index buffer is uploaded (widened to u32) and resolved per-vertex in the
@@ -3335,9 +3622,7 @@ vp_draw_vbo(struct pipe_context *pipe,
       /* A multiview pass replays each draw once per view, into its own layer.
        * The replay is done below, around the device draw; the extra colour
        * attachments of an MRT pass are the part that is not layered -- they
-       * resolve to layer 0 only -- so that combination still goes to llvmpipe.
-       * (gl_ViewIndex needs no test of its own: it is an unhandled intrinsic,
-       * so a shader reading it already refuses the device path.) */
+       * resolve to layer 0 only -- so that combination still goes to llvmpipe. */
       if ((vp->fb_viewmask & (vp->fb_viewmask - 1u)) != 0u &&
           vp->fb_nr_cbufs > 1)
          goto llvmpipe;
@@ -3369,7 +3654,8 @@ vp_draw_vbo(struct pipe_context *pipe,
             routing.sw_om = true;
          }
          const struct vp_fs_variant_key key =
-            vp_fs_key_make(&routing, vp->fb_samples, vp->fb_color_bgra_mask);
+            vp_fs_key_make(&routing, vp->fb_samples, vp->fb_color_bgra_mask,
+                           vp->fb_color_wide_mask);
          fsv = vp_fs_variant_get(fs, &key);
       }
 
@@ -3419,7 +3705,7 @@ vp_draw_vbo(struct pipe_context *pipe,
       bool fs_sw_raster = fsv && fsv->key.routing.sw_raster;
       bool gfx_hw = vps && (vps->has_raster || fs_sw_raster)
                         && (vps->has_om     || fs_sw_om);
-      bool tex_needed = vp->cur_tex != NULL;
+      bool tex_needed = fs && fs->fs_uses_tex && vp->cur_tex != NULL;
       /* A sampler on a TEX-less device no longer drops to llvmpipe — the FS was
        * compiled to sample in software (fs_routing.sw_tex), so the device path
        * runs HW raster + (HW/SW) OM + SW TEX. Only skip if the FS was NOT built
@@ -3463,7 +3749,7 @@ vp_draw_vbo(struct pipe_context *pipe,
       bool sc_used = vp->sc_valid && vp->cur_rast && vp->cur_rast->scissor;
 
       bool hw_path = vin_ok && !sw_raster && gfx_hw && fsv && vp->fb_color_ok &&
-                     vp->fb_color && vp->fb_width && vp->fb_height;
+                     (vp->fb_color || vp->fb_depth) && vp->fb_width && vp->fb_height;
 
       /* Vortex hardware raster + OM path: the VS is folded into the draw —
        * vp_raster_draw runs it as stage 0, so the whole VS→setup→bin→FF→FS
@@ -3549,18 +3835,22 @@ vp_draw_vbo(struct pipe_context *pipe,
          uint32_t tw = 0, th = 0;
          /* Select the per-draw sampled texture from the FS descriptor (multi-
           * texture); no-op when the FS has no bindless handle. */
-         vp_resolve_tex_from_desc(pipe, vp, fs);
+         const bool fs_samples = fs && fs->fs_uses_tex;
+         if (fs_samples) {
+            vp_resolve_tex_from_desc(pipe, vp, fs);
+         }
          /* An integer texture this driver cannot carry must leave the device path
           * before the upload: util_format_read_4ub has no 8-unorm unpack for a
           * pure-integer format and would call through a NULL pointer. The test sits
           * after the per-draw resolve so it sees the texture this draw samples. */
-         if (vp->cur_tex && util_format_is_pure_integer(vp->cur_tex->format) &&
-             !vp_is_int8_rgba(vp->cur_tex->format)) {
+         if (fs_samples && vp->cur_tex &&
+             util_format_is_pure_integer(vp->cur_tex->format) &&
+             vp_vx_tex_format(vp->cur_tex->format, NULL) == VX_TEX_FORMAT_A8R8G8B8) {
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
             if (ibuf)  vx_buffer_release(ibuf);
             goto llvmpipe;
          }
-         if (vp->cur_tex) {
+         if (fs_samples && vp->cur_tex) {
             tw = vp->cur_tex->width0;
             th = vp->cur_tex->height0;
             if (tw && th) {
@@ -3599,7 +3889,8 @@ vp_draw_vbo(struct pipe_context *pipe,
              * and report the base-level dims. Both the SW sampler and the HW TEX
              * DCRs read these, so the two paths stay consistent. */
             if (drew)
-               vp_tex_rebase_level(&tex, &tex_dev, vp->cur_tex_first_level);
+               vp_tex_rebase_level(&tex, &tex_dev, vp->cur_tex_first_level,
+                                   vp->cur_tex_last_level);
          }
 
          /* A draw whose FS writes >1 colour output AND targets >1 bound
@@ -3668,6 +3959,16 @@ vp_draw_vbo(struct pipe_context *pipe,
             if (!m) { cbxfer[i] = NULL; continue; }
             fs_consts.data[i] = (const uint8_t *)m + vp->fs_cbuf_off[i];
             fs_consts.size[i] = vp->fs_cbuf_sz[i];
+            /* A shader sampling several textures reaches each through its own
+             * bindless descriptor rather than the single stage-0 one. */
+            if (fs->fs_bindless_tex && drew &&
+                !vp_build_tex_heap(pipe, vp, fs->descs, fs->num_descs, (int)i,
+                                   fs_consts.data[i], fs_consts.size[i],
+                                   &fs_consts.heap[i])) {
+               mesa_loge("vortexpipe: fragment shader textures could not be made "
+                         "resident");
+               drew = false;
+            }
          }
          /* Same gather for the vertex stage, which needs its own table: the VS
           * overlays vertex meanings on the arg-block slots the compute path
@@ -3700,18 +4001,19 @@ vp_draw_vbo(struct pipe_context *pipe,
             vp_fs_variant_make_resident(fs, (int)(fsv - fs->fs_variants));
             vp->startup_fs_owner = fs;
             vp->startup_fs_is_compute = false;
-            /* One replay per view. Every view runs the same draw -- a shader
-             * that varied with the view would be reading gl_ViewIndex, which
-             * refuses the device path -- so only the target layer changes.
-             * Marking the planes dirty before swapping layers is what carries
-             * the finished view back to its own layer: vp_fb_ensure resolves
-             * the current planes whenever the key it is asked for differs. */
+            /* One replay per view, with that view as gl_ViewIndex and as the
+             * target layer. Marking the planes dirty before swapping layers is
+             * what carries the finished view back to its own layer: vp_fb_ensure
+             * resolves the current planes whenever the key it is asked for
+             * differs. */
             for (unsigned v = first_layer; v < 8u; v++) {
                if (vmask && !(vmask & (1u << v))) {
                   continue;
                }
                if (v != first_layer) {
                   vp->rfb_dirty = true;
+                  if ((om.depth_test && om.depth_write) || om.stencil_writemask)
+                     vp->rfb_zdirty = true;
                   drew = vp_fb_ensure(pipe, vp, w, h, v, &om,
                                       &color_dev, &depth_dev);
                   if (!drew) {
@@ -3723,7 +4025,7 @@ vp_draw_vbo(struct pipe_context *pipe,
                                      &vs->vx_module, &vs->vx_kernel,
                                      fsv->vxbin, fsv->vxbin_size,
                                      &fsv->vx_module, &fsv->vx_kernel,
-                                     count, dev_indexed ? 0u : draws[0].start,
+                                     count, indexed ? 0u : draws[0].start,
                                      info->instance_count, info->start_instance,
                                      &vs->vs_layout,
                                      vs->vs_layout.needs_vertex_input ? &vin
@@ -3732,7 +4034,11 @@ vp_draw_vbo(struct pipe_context *pipe,
                                      color_dev, depth_dev, w, h, &om,
                                      tex_used ? tex_dev : 0,
                                      tex_used ? &tex : NULL,
-                                     cull_mode, fs_sw_tex, fs_sw_om,
+                                     cull_mode, vp_front_face(vp->cur_rast),
+                                     vmask ? v : 0u, drawid_offset,
+                                     info->index_size ? draws[0].index_bias
+                                                      : (int32_t)draws[0].start,
+                                     fs_sw_tex, fs_sw_om,
                                      fs_sw_raster,
                                      vp_sx, vp_tx, vp_sy, vp_ty,
                                      vp_min_z, vp_max_z,
@@ -3746,19 +4052,34 @@ vp_draw_vbo(struct pipe_context *pipe,
          }
          for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++)
             if (cbxfer[i]) pipe_buffer_unmap(pipe, cbxfer[i]);
+         for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
+            free((void *)fs_consts.heap[i].slot);
+            free((void *)fs_consts.heap[i].entries);
+         }
          for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++)
             if (vscbxfer[i]) pipe_buffer_unmap(pipe, vscbxfer[i]);
          if (drew) {
             vp->rfb_dirty = true;   /* device colour ahead of the resource */
+            if ((om.depth_test && om.depth_write) || om.stencil_writemask)
+               vp->rfb_zdirty = true;
             vp->draws_device++;
             vp_dbg("vortexpipe: draw_vbo -> Vortex VS+RASTER+OM (one OP_DRAW) "
-                   "(%u verts, %ux%u, depth_test=%d, textured=%d)",
-                   count, w, h, om.depth_test, tex_used);
+                   "(%u verts x %u instances from %u, %ux%u, depth_test=%d, textured=%d)",
+                   count, info->instance_count, info->start_instance, w, h,
+                   om.depth_test, tex_used);
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
             if (ibuf) vx_buffer_release(ibuf);
             return;
          }
          /* hw path failed → fall through to VS-on-Vortex + llvmpipe raster */
+      }
+
+      /* Rasterizing on llvmpipe is a fallback like any other, even with the
+       * vertex stage on the device. */
+      if (vp_strict_mode()) {
+         vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
+         if (ibuf) vx_buffer_release(ibuf);
+         goto llvmpipe;
       }
 
       /* Taking an llvmpipe path: flush any resident hw renders back to the
@@ -4065,12 +4386,144 @@ vp_blit_resolve_resident(struct pipe_context *pipe, struct vp_context *vp,
    vp->rfb_resolved = true;
 }
 
+/* Copy a box between a resource level and a tight staging plane. */
+static bool
+vp_box_rw(struct pipe_context *pipe, struct pipe_resource *res, unsigned level,
+          unsigned layer, unsigned x, unsigned y, unsigned w, unsigned h,
+          unsigned bpp, uint8_t *host, bool write)
+{
+   struct pipe_transfer *xfer = NULL;
+   uint8_t *map = pipe_texture_map(pipe, res, level, layer,
+                                   write ? PIPE_MAP_WRITE : PIPE_MAP_READ,
+                                   x, y, w, h, &xfer);
+   if (!map)
+      return false;
+   for (unsigned r = 0; r < h; r++) {
+      uint8_t *m = map + (size_t)r * xfer->stride;
+      uint8_t *t = host + (size_t)r * w * bpp;
+      if (write)
+         memcpy(m, t, (size_t)w * bpp);
+      else
+         memcpy(t, m, (size_t)w * bpp);
+   }
+   pipe_texture_unmap(pipe, xfer);
+   return true;
+}
+
+/* A colour blit on the device: every destination pixel samples the source level
+ * through the software sampler and is encoded into the destination format by the
+ * merger's encoders. Returns false, having done nothing, for a blit outside that:
+ * depth/stencil, integer, multisample, 3D, scissored, blended, swizzled,
+ * windowed or conditional. */
+static bool
+vp_blit_device(struct pipe_context *pipe, struct vp_context *vp,
+               const struct pipe_blit_info *info)
+{
+   struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
+   if (!vp->dev || !src || !dst || info->scissor_enable ||
+       info->render_condition_enable || info->alpha_blend ||
+       info->swizzle_enable || info->num_window_rectangles ||
+       (info->mask & ~PIPE_MASK_RGBA) ||
+       !(info->mask & PIPE_MASK_RGBA) || src->nr_samples > 1 || dst->nr_samples > 1 ||
+       src->target == PIPE_BUFFER || dst->target == PIPE_BUFFER ||
+       src->target == PIPE_TEXTURE_3D || dst->target == PIPE_TEXTURE_3D ||
+       info->src.box.depth != 1 || info->dst.box.depth != 1 ||
+       util_format_is_pure_integer(info->src.format) ||
+       util_format_is_pure_integer(info->dst.format) ||
+       util_format_is_depth_or_stencil(info->src.format) ||
+       util_format_is_depth_or_stencil(info->dst.format))
+      return false;
+   if (info->filter != PIPE_TEX_FILTER_NEAREST && info->filter != PIPE_TEX_FILTER_LINEAR)
+      return false;
+   /* The resident source is laid out by the resource format; the blit may only
+    * reinterpret it within the same layout (sRGB against UNORM). */
+   if (util_format_linear(info->src.format) != util_format_linear(src->format) ||
+       !pipe->screen->is_format_supported(pipe->screen, info->src.format, src->target,
+                                          0, 0, PIPE_BIND_SAMPLER_VIEW))
+      return false;
+   uint32_t vxfmt, dbpp;
+   bool bgra;
+   if (!vp_om_color_format(info->dst.format, &vxfmt, &dbpp, &bgra) ||
+       util_format_get_blocksize(dst->format) != dbpp)
+      return false;
+
+   /* A resident render target is ahead of its resource; bring it back first. */
+   if (vp->rfb_res == src || vp->rfb_res == dst) {
+      vp_fb_invalidate(pipe, vp);
+   }
+
+   struct vp_sampler_cso smp;
+   memset(&smp, 0, sizeof smp);
+   smp.filter = smp.min_filter = (info->filter == PIPE_TEX_FILTER_LINEAR)
+                               ? VX_TEX_FILTER_BILINEAR : VX_TEX_FILTER_POINT;
+   smp.wrap_u = smp.wrap_v = smp.wrap_w = VX_TEX_WRAP_CLAMP;
+   struct vp_tex_params tp;
+   vp_tex_params_init(&tp, src, src->target, src->array_size ? src->array_size : 1u,
+                      0x688u /* identity swizzle */, &smp);
+   tp.format = vp_vx_tex_format(info->src.format, NULL);
+   uint32_t sbpp = 4;
+   (void)vp_vx_tex_format(src->format, &sbpp);
+   uint64_t tex_dev = 0;
+   if (!vp_tex_ensure(pipe, vp, src, src->width0, src->height0, tp.format, sbpp,
+                      &tex_dev, tp.mip_off, &tp.layer_stride))
+      return false;
+   vp_tex_rebase_level(&tp, &tex_dev, info->src.level, info->src.level);
+   gfx_sw_texstate_t ts;
+   vp_texstate_fill(&ts, tex_dev, &tp);
+
+   /* Destination box in increasing order; a negative extent is a mirrored
+    * mapping, which the source position below absorbs. */
+   int dx0 = info->dst.box.x, dy0 = info->dst.box.y;
+   int dw = info->dst.box.width, dh = info->dst.box.height;
+   if (dw < 0) { dx0 += dw; dw = -dw; }
+   if (dh < 0) { dy0 += dh; dh = -dh; }
+   if (dw == 0 || dh == 0)
+      return true;
+   const float kx = (float)info->src.box.width / (float)info->dst.box.width;
+   const float ky = (float)info->src.box.height / (float)info->dst.box.height;
+
+   blit_arg_t a;
+   memset(&a, 0, sizeof a);
+   a.dst_w = (uint32_t)dw;
+   a.dst_h = (uint32_t)dh;
+   a.dst_pitch = (uint32_t)dw * dbpp;
+   a.dst_format = vxfmt;
+   a.dst_bgra = bgra ? 1u : 0u;
+   a.dst_mask = info->mask & PIPE_MASK_RGBA;
+   a.filter = smp.filter;
+   a.layer = (src->target == PIPE_TEXTURE_2D || src->target == PIPE_TEXTURE_RECT)
+           ? 0u : (uint32_t)info->src.box.z;
+   a.src_x0 = (float)info->src.box.x + (float)(dx0 - info->dst.box.x) * kx;
+   a.src_y0 = (float)info->src.box.y + (float)(dy0 - info->dst.box.y) * ky;
+   a.scale_x = kx;
+   a.scale_y = ky;
+   a.inv_src_w = 1.0f / (float)tp.width;
+   a.inv_src_h = 1.0f / (float)tp.height;
+
+   const uint32_t bytes = (uint32_t)dw * (uint32_t)dh * dbpp;
+   uint8_t *plane = malloc(bytes);
+   bool ok = plane != NULL &&
+      vp_box_rw(pipe, dst, info->dst.level, info->dst.box.z, dx0, dy0, dw, dh,
+                dbpp, plane, false) &&
+      vp_raster_blit(vp->dev, vp->raster_pool, &ts, &a, plane, bytes) &&
+      vp_box_rw(pipe, dst, info->dst.level, info->dst.box.z, dx0, dy0, dw, dh,
+                dbpp, plane, true);
+   free(plane);
+   if (ok) {
+      vp_dirty_resource(pipe, dst);
+   }
+   return ok;
+}
+
 static void
 vp_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
    struct vp_context *vp = vp_reg_get(pipe);
    if (vp_blit_is_resident_resolve(vp, info)) {
       vp_blit_resolve_resident(pipe, vp, info);
+      return;
+   }
+   if (info && vp_blit_device(pipe, vp, info)) {
       return;
    }
    vp->lp_blit(pipe, info);

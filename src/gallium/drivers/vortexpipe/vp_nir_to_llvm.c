@@ -24,6 +24,8 @@
 #include "vp_compile.h"      /* vp_xlen_is_64 */
 #include "vp_private.h"      /* vp_dbg */
 #include "gfx_fs_desc_abi.h" /* GFX_FS_ARG_DESC, GFX_FS_ARG_APERTURE */
+#include "gfx_frontend_abi.h" /* rast_vary_t */
+#include "gallivm/lp_bld_jit_types.h" /* lp_descriptor, lp_jit_image */
 #include "gfx_sw_abi.h"      /* gfx_sw_texstate_t (logdim offset for auto-LOD) */
 #include "VX_types.h"        /* VX_MEM_OM_BASE_ADDR */
 
@@ -86,43 +88,40 @@
 #define VP_TEX_OUT_SLOT         24
 
 /* vortex::graphics::rast_prim_t layout (sw/common/vx_gfx_abi.h, FIXEDPOINT):
- * vec3e_t edges[3] (36B), then rast_attribs_t {z,r,g,b,a,u,v,rhw,w0..w5}, each a
- * rast_attrib_t {x,y,z} of fixed24 (12B). r/g/b/a/u/v/w0..w5 are the twelve
- * generic varying planes (declaration-order [u,v,r,g,b,a,w0..w5]); rhw is the
- * perspective 1/w plane. The w0..w5 planes are appended after rhw, so the
- * z/r/g/b/a/u/v/rhw offsets below are unchanged. At w==1 the premultiplied
- * varying planes equal the raw attributes and rhw is constant, so reading them
- * affinely is exact. The record pitch itself is VP_RAST_PRIM_STRIDE
- * (vp_nir_to_llvm.h), shared with the DCR writer in vp_raster.cpp. */
+ * vec3e_t edges[3] (36B), then the depth plane rast_attribs_t.z {x,y,z} of fixed24.
+ * The varying planes after it belong to the native path; a vortexpipe draw leaves
+ * them unset and interpolates the VS records through rast_vary_t instead. The
+ * record pitch itself is VP_RAST_PRIM_STRIDE (vp_nir_to_llvm.h), shared with the
+ * DCR writer in vp_raster.cpp. */
 #define VP_RAST_ATTR_Z       36
-#define VP_RAST_ATTR_R       48
-#define VP_RAST_ATTR_G       60
-#define VP_RAST_ATTR_B       72
-#define VP_RAST_ATTR_A       84
-#define VP_RAST_ATTR_U       96
-#define VP_RAST_ATTR_V      108
-#define VP_RAST_ATTR_RHW    120
-#define VP_RAST_ATTR_W0     132
-#define VP_RAST_ATTR_W1     144
-#define VP_RAST_ATTR_W2     156
-#define VP_RAST_ATTR_W3     168
-#define VP_RAST_ATTR_W4     180
-#define VP_RAST_ATTR_W5     192
-/* The two per-primitive scalars that sit after the planes (rast_prim_t): the
- * winding EdgeEquation flipped away, which is gl_FrontFacing, and the factor
- * the rhw plane was premultiplied by, which gl_FragCoord.w must undo. */
-/* i32 words of the fragment-shader input record: four 16-byte slots for the
- * declared inputs, plus one for the system values that have no variable of
- * their own (gl_FrontFacing). */
-#define VP_FS_IN_WORDS 20
-
+/* The per-primitive winding EdgeEquation flipped away, which is gl_FrontFacing. */
 #define VP_RAST_PRIM_FACING    204
-#define VP_RAST_PRIM_RHW_SCALE 208
 
-/* Scalar planes available to carry varyings: [u,v,r,g,b,a] plus w0..w5. The
- * VS packs into them in declaration order and the FS reads back the same way,
- * so this bounds the two together. */
-#define VP_RAST_MAX_PLANES   12
+/* VS output record slots, keyed by location so the fragment stage finds an input
+ * without knowing the vertex shader: slot 0 is gl_Position, slot 1+k is
+ * VARYING_SLOT_VAR0+k. Other outputs (point size, clip distances, ...) take slots
+ * past the generics, which no fragment input reads. */
+#define VP_VARY_GENERIC_SLOTS 32u
+
+static inline int
+vp_vary_slot(unsigned location)
+{
+   if (location == VARYING_SLOT_POS)
+      return 0;
+   if (location >= VARYING_SLOT_VAR0 &&
+       location < VARYING_SLOT_VAR0 + VP_VARY_GENERIC_SLOTS)
+      return 1 + (int)(location - VARYING_SLOT_VAR0);
+   return -1;
+}
+
+/* Record slots a varying occupies: its locations, of which the packed value
+ * (glsl_bytes, one deref element after another) never needs more. */
+static inline unsigned
+vp_vary_nslots(const struct glsl_type *type)
+{
+   unsigned n = glsl_count_attribute_slots(type, false);
+   return n ? n : 1u;
+}
 
 /* TEX unit: coordinates are S.23 fixed-point (VX_types.h VX_TEX_FXD_FRAC). */
 #define VP_TEX_FXD_FRAC      23
@@ -145,6 +144,7 @@ struct vp_var {
    const nir_variable *var;
    LLVMValueRef        alloca;     /* function_temp storage, else NULL */
    int                 out_off;    /* shader_out slot offset, else -1 */
+   int                 src_off;    /* FS input: byte offset in the VS record */
 };
 
 struct vp_tr {
@@ -186,6 +186,18 @@ struct vp_tr {
    LLVMValueRef   first_instance; /* i32 base instance (gl_BaseInstance) */
    LLVMValueRef   base_vertex;    /* i32 base vertex (gl_BaseVertex); added to
                                    * gl_VertexIndex only -- see the vid comment */
+   LLVMValueRef   view_index;     /* i32 gl_ViewIndex: VS arg slot / FS wrapper arg */
+   LLVMValueRef   draw_id;        /* i32 gl_DrawID: VS arg slot */
+   /* i64[GFX_FS_DESC_SLOTS] constant-buffer base addresses (push constants at 0,
+    * descriptor set N at N+1): the FS descriptor-table parameter, or the table
+    * at arg[VP_ARG_DESC] for the vertex and compute stages. */
+   LLVMValueRef   cbuf;
+   /* Compute: the buffer-device-address translation table (arg[VP_ARG_BDA]),
+    * and the module's vp_bda_xlate, built on first use. */
+   LLVMValueRef   bda_table;
+   LLVMValueRef   bda_fn;
+   LLVMTypeRef    bda_fn_ty;
+   LLVMValueRef   first_vertex;   /* i32 gl_BaseVertex (firstVertex / vertexOffset) */
    LLVMValueRef   out_base;     /* iptr output-buffer device address */
    unsigned       out_stride;   /* bytes per output vertex record */
    LLVMValueRef   attr_table;   /* iptr addr of the {base,stride}[] table */
@@ -193,6 +205,7 @@ struct vp_tr {
    bool           is_fs;
    unsigned       fs_samples;   /* samples per pixel; 1 = single-sample */
    uint8_t        fs_bgra_mask; /* per-RT: blue-first, not red-first */
+   uint8_t        fs_wide_mask; /* per-RT: merged from raw output lanes */
    LLVMValueRef   fs_in_base;   /* iptr interpolated-varyings area */
    LLVMValueRef   fs_out_base;  /* iptr output-colour area */
    struct vp_var  vars[VP_MAXV];
@@ -204,6 +217,9 @@ struct vp_tr {
    bool           sw_tex;
    bool           sw_om;
    bool           sw_raster;  /* FS is the one-warp-per-tile SW-raster kernel */
+   /* FS samples more than one texture: each op reaches its own SW-sampler
+    * descriptor through its bindless handle, not the stage-0 one. */
+   bool           fs_bindless_tex;
    LLVMValueRef   fs_texstate; /* ptr param (gfx_sw_texstate_t* table) */
    /* fs_main's 5th param: an i32 the body clears on discard/demote. A discarded
     * lane keeps running -- it is still a helper for its quad neighbours' derivatives
@@ -233,6 +249,12 @@ struct vp_tr {
     * of its own. One is reserved past the declared inputs and filled by the
     * wrapper, which is where the primitive record is in scope. */
    unsigned       fs_sysval_off;
+   unsigned       fs_in_words;   /* i32 words of the FS input record */
+   /* The draw's varying sources (GFX_FS_ARG_VARY/VSREC/VSTRIDE), read in the
+    * wrapper's entry block. */
+   LLVMValueRef   fs_vary_base;
+   LLVMValueRef   fs_vsrec_base;
+   LLVMValueRef   fs_vstride;
    bool           ok;
 };
 
@@ -908,6 +930,102 @@ emit_opaque(struct vp_tr *t, LLVMValueRef v)
    return LLVMBuildCall2(t->b, fnty, ia, a, 1, "opaque");
 }
 
+/* vp_bda_xlate(table, addr, is_write): binary-search the sorted ranges of the
+ * translation table for the one holding `addr`; return that memory's device
+ * address for it (marking the range dirty on a write), or `addr` itself when no
+ * range holds it -- a device address the driver formed, not an application's. */
+static void
+emit_bda_fn(struct vp_tr *t)
+{
+   LLVMTypeRef params[3] = { t->ptr, t->i64, t->i32 };
+   t->bda_fn_ty = LLVMFunctionType(t->i64, params, 3, false);
+   t->bda_fn = LLVMAddFunction(t->mod, "vp_bda_xlate", t->bda_fn_ty);
+   LLVMSetLinkage(t->bda_fn, LLVMInternalLinkage);
+   LLVMValueRef tab = LLVMGetParam(t->bda_fn, 0);
+   LLVMValueRef addr = LLVMGetParam(t->bda_fn, 1);
+   LLVMValueRef wr = LLVMGetParam(t->bda_fn, 2);
+
+   LLVMBuilderRef b = LLVMCreateBuilderInContext(t->ctx);
+   LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "entry");
+   LLVMBasicBlockRef loop  = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "loop");
+   LLVMBasicBlockRef body  = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "body");
+   LLVMBasicBlockRef chk   = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "chk");
+   LLVMBasicBlockRef hit   = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "hit");
+   LLVMBasicBlockRef mark  = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "mark");
+   LLVMBasicBlockRef done  = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "done");
+   LLVMBasicBlockRef miss  = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "miss");
+   LLVMTypeRef i8 = LLVMInt8TypeInContext(t->ctx);
+
+   LLVMPositionBuilderAtEnd(b, entry);
+   LLVMValueRef count = LLVMBuildLoad2(b, t->i32, tab, "count");
+   LLVMBuildBr(b, loop);
+
+   LLVMPositionBuilderAtEnd(b, loop);
+   LLVMValueRef lo = LLVMBuildPhi(b, t->i32, "lo");
+   LLVMValueRef hi = LLVMBuildPhi(b, t->i32, "hi");
+   LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, lo, hi, ""), body, miss);
+
+   LLVMPositionBuilderAtEnd(b, body);
+   LLVMValueRef mid = LLVMBuildLShr(b, LLVMBuildAdd(b, lo, hi, ""),
+                                    LLVMConstInt(t->i32, 1, false), "mid");
+   LLVMValueRef eoff = LLVMBuildAdd(b,
+      LLVMBuildMul(b, LLVMBuildZExt(b, mid, t->i64, ""),
+                   LLVMConstInt(t->i64, sizeof(struct vp_bda_range), false), ""),
+      LLVMConstInt(t->i64, sizeof(struct vp_bda_table), false), "eoff");
+   LLVMValueRef e = LLVMBuildGEP2(b, i8, tab, &eoff, 1, "e");
+   LLVMValueRef elo = LLVMBuildLoad2(b, t->i64, e, "elo");
+   LLVMValueRef mid1 = LLVMBuildAdd(b, mid, LLVMConstInt(t->i32, 1, false), "mid1");
+   LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, addr, elo, ""), loop, chk);
+
+   LLVMPositionBuilderAtEnd(b, chk);
+   LLVMValueRef k8 = LLVMConstInt(t->i64, offsetof(struct vp_bda_range, host_hi), false);
+   LLVMValueRef ehi = LLVMBuildLoad2(b, t->i64, LLVMBuildGEP2(b, i8, e, &k8, 1, ""), "ehi");
+   LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntUGE, addr, ehi, ""), loop, hit);
+
+   LLVMPositionBuilderAtEnd(b, hit);
+   LLVMValueRef k16 = LLVMConstInt(t->i64, offsetof(struct vp_bda_range, dev_lo), false);
+   LLVMValueRef dev = LLVMBuildLoad2(b, t->i64, LLVMBuildGEP2(b, i8, e, &k16, 1, ""), "dev");
+   LLVMValueRef res = LLVMBuildAdd(b, dev, LLVMBuildSub(b, addr, elo, ""), "res");
+   LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntNE, wr, LLVMConstInt(t->i32, 0, false), ""),
+                   mark, done);
+
+   LLVMPositionBuilderAtEnd(b, mark);
+   LLVMValueRef k24 = LLVMConstInt(t->i64, offsetof(struct vp_bda_range, dirty), false);
+   LLVMBuildStore(b, LLVMConstInt(t->i32, 1, false), LLVMBuildGEP2(b, i8, e, &k24, 1, ""));
+   LLVMBuildBr(b, done);
+
+   LLVMPositionBuilderAtEnd(b, done);
+   LLVMBuildRet(b, res);
+
+   LLVMPositionBuilderAtEnd(b, miss);
+   LLVMBuildRet(b, addr);
+
+   /* lo/hi: from entry, from body (go left: hi = mid), from chk (go right: lo = mid+1). */
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef lo_in[3] = { zero, lo, mid1 };
+   LLVMValueRef hi_in[3] = { count, mid, hi };
+   LLVMBasicBlockRef from[3] = { entry, body, chk };
+   LLVMAddIncoming(lo, lo_in, from, 3);
+   LLVMAddIncoming(hi, hi_in, from, 3);
+   LLVMDisposeBuilder(b);
+}
+
+/* A global memory address as the device must use it: through the translation
+ * table when the stage has one, unchanged otherwise. */
+static LLVMValueRef
+emit_bda_xlate(struct vp_tr *t, LLVMValueRef addr, bool is_write)
+{
+   if (!t->bda_table)
+      return addr;
+   if (!t->bda_fn)
+      emit_bda_fn(t);
+   LLVMValueRef a64 = LLVMTypeOf(addr) == t->i64 ? addr
+                    : LLVMBuildZExt(t->b, addr, t->i64, "");
+   LLVMValueRef args[3] = { t->bda_table, a64,
+                            LLVMConstInt(t->i32, is_write ? 1 : 0, false) };
+   return LLVMBuildCall2(t->b, t->bda_fn_ty, t->bda_fn, args, 3, "bda");
+}
+
 /* The address a store should actually use. A discarded fragment invocation keeps
  * running so its quad neighbours can still shuffle from it, but it may not commit
  * side effects -- so its stores are steered into a dead per-thread word instead.
@@ -1489,6 +1607,8 @@ emit_deref(struct vp_tr *t, nir_deref_instr *d)
    ssa_set(t, d->def.index, 0, addr);
 }
 
+static void emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in);
+
 /* RTU emit helpers (defined after the TEX emitters, below). */
 static LLVMValueRef emit_vx_rt_get(struct vp_tr *t, unsigned slot, LLVMValueRef status);
 static LLVMValueRef emit_vx_rt_wtrace(struct vp_tr *t, LLVMValueRef scene,
@@ -1652,6 +1772,37 @@ unorm_to_f32bits(struct vp_tr *t, LLVMValueRef word, unsigned bits)
    return LLVMBuildBitCast(t->b, f, t->i32, "");
 }
 
+/* f32 (as i32 bits) -> `bits`-wide signed-normalized field: clamp to [-1,1], scale
+ * by 2^(bits-1)-1 and round to nearest. Returned in the low bits of an i32. */
+static LLVMValueRef
+f32bits_to_snorm(struct vp_tr *t, LLVMValueRef vi, unsigned bits)
+{
+   const double scale = (double)((1u << (bits - 1)) - 1u);
+   LLVMValueRef f   = LLVMBuildBitCast(t->b, vi, t->f32, "");
+   LLVMValueRef lo  = LLVMConstReal(t->f32, -1.0);
+   LLVMValueRef hi  = LLVMConstReal(t->f32, 1.0);
+   f = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOGT, f, lo, ""), f, lo, "");
+   f = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOLT, f, hi, ""), f, hi, "");
+   LLVMValueRef p = emit_funary_intrin(t, "nearbyint",
+      LLVMBuildFMul(t->b, f, LLVMConstReal(t->f32, scale), ""), 32);
+   return LLVMBuildAnd(t->b, LLVMBuildFPToSI(t->b, p, t->i32, ""),
+                       LLVMConstInt(t->i32, (1u << bits) - 1u, false), "");
+}
+
+/* `bits`-wide signed-normalized field (low bits of `word`) -> f32 in [-1,1], as its
+ * i32 bit pattern. The most negative code maps to -1 like the next one up. */
+static LLVMValueRef
+snorm_to_f32bits(struct vp_tr *t, LLVMValueRef word, unsigned bits)
+{
+   LLVMValueRef sh = LLVMConstInt(t->i32, 32u - bits, false);
+   LLVMValueRef v = LLVMBuildAShr(t->b, LLVMBuildShl(t->b, word, sh, ""), sh, "");
+   LLVMValueRef f = LLVMBuildFMul(t->b, LLVMBuildSIToFP(t->b, v, t->f32, ""),
+      LLVMConstReal(t->f32, 1.0 / (double)((1u << (bits - 1)) - 1u)), "");
+   LLVMValueRef m1 = LLVMConstReal(t->f32, -1.0);
+   f = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOLT, f, m1, ""), m1, f, "");
+   return LLVMBuildBitCast(t->b, f, t->i32, "");
+}
+
 /* f32 (as i32 bits) -> unsigned float, 5-bit exponent + `mbits` mantissa, no sign
  * (the packed floats of R11G11B10: R,G use mbits=6, B uses mbits=5). These share
  * the IEEE half's 5-bit exponent, so the value is relayed through a half: fptrunc
@@ -1761,6 +1912,26 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       ssa_set(t, in->def.index, 0,
               t->instance ? t->instance : LLVMConstInt(t->i32, 0, false));
       break;
+   /* gl_ViewIndex: the vertex stage reads its arg slot; the fragment wrapper
+    * copies its own into the system-value slot beside gl_FrontFacing. */
+   case nir_intrinsic_load_view_index:
+      if (t->is_fs) {
+         ssa_set(t, in->def.index, 0,
+                 emit_load_i32(t, LLVMBuildAdd(t->b, t->fs_in_base,
+                    vp_iptr_const(t, t->fs_sysval_off + 4u), "")));
+      } else {
+         ssa_set(t, in->def.index, 0,
+                 t->view_index ? t->view_index : LLVMConstInt(t->i32, 0, false));
+      }
+      break;
+   case nir_intrinsic_load_first_vertex:
+      ssa_set(t, in->def.index, 0,
+              t->first_vertex ? t->first_vertex : LLVMConstInt(t->i32, 0, false));
+      break;
+   case nir_intrinsic_load_draw_id:
+      ssa_set(t, in->def.index, 0,
+              t->draw_id ? t->draw_id : LLVMConstInt(t->i32, 0, false));
+      break;
    case nir_intrinsic_load_base_instance:
       ssa_set(t, in->def.index, 0,
               t->first_instance ? t->first_instance : LLVMConstInt(t->i32, 0, false));
@@ -1780,18 +1951,15 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       break;
    }
    case nir_intrinsic_load_const_buf_base_addr_lvp: {
-      /* Base device address of constant buffer `index` = arg[index]. For the
-       * FS arg is the resident descriptor table: index 1 is the set-0
-       * descriptor blob, which feeds the UBO/SSBO descriptor dereference; a
-       * combined-image-sampler's value only feeds a vx_tex handle source
-       * (emit_tex ignores it). A shader with no table (compute VS placeholder)
-       * keeps it well-formed with 0. */
-      if (!t->arg) {
+      /* Base device address of constant buffer `index` = cbuf[index]: index
+       * N+1 is descriptor set N's blob, which feeds the UBO/SSBO descriptor
+       * dereference. A shader with no table keeps it well-formed with 0. */
+      if (!t->cbuf) {
          ssa_set(t, in->def.index, 0, LLVMConstInt(t->i64, 0, false));
          break;
       }
       LLVMValueRef idx = intr_src(t, in, 0);
-      LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->arg, &idx, 1, "");
+      LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->cbuf, &idx, 1, "");
       LLVMValueRef v   = LLVMBuildLoad2(t->b, t->i64, gep, "bufbase");
       ssa_set(t, in->def.index, 0, v);
       break;
@@ -1815,15 +1983,15 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       LLVMValueRef base;
       if (in->intrinsic == nir_intrinsic_load_ubo &&
           nir_src_is_const(in->src[0])) {
-         /* Constant-buffer index form: base = arg[index] read directly. Push
+         /* Constant-buffer index form: base = cbuf[index] read directly. Push
           * constants (load_ubo(0, off)) take this path (src[0] is the constant
           * 0); the compute acceleration-structure read load_ubo(1, 0) does too
           * (src[0] is the constant cbuf index). A UBO reached through a computed
-          * const_buf_base+binding address (src[0] non-constant, both FS and
-          * compute) is a descriptor dereference — the else branch below. */
-         if (t->arg) {
+          * const_buf_base+binding address (src[0] non-constant) is a descriptor
+          * dereference — the else branch below. */
+         if (t->cbuf) {
             LLVMValueRef idx = intr_src(t, in, 0);
-            LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->arg, &idx, 1, "");
+            LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->cbuf, &idx, 1, "");
             base = LLVMBuildLoad2(t->b, t->i64, gep, "ubobase");
          } else {
             base = LLVMConstInt(t->i64, 0, false);
@@ -1995,7 +2163,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    case nir_intrinsic_global_atomic:
    case nir_intrinsic_global_atomic_swap: {
       LLVMValueRef p = LLVMBuildIntToPtr(t->b,
-         emit_store_addr(t, intr_src(t, in, 0)), t->ptr, "");
+         emit_store_addr(t, emit_bda_xlate(t, intr_src(t, in, 0), true)), t->ptr, "");
       emit_atomic_at(t, in, p, 1,
                      in->intrinsic == nir_intrinsic_global_atomic_swap);
       break;
@@ -2020,9 +2188,9 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
     * constant constant-buffer base) + off directly, mirroring load_ubo(0). */
    case nir_intrinsic_load_push_constant: {
       LLVMValueRef base;
-      if (t->arg) {
+      if (t->cbuf) {
          LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
-         LLVMValueRef gep  = LLVMBuildGEP2(t->b, t->i64, t->arg, &zero, 1, "");
+         LLVMValueRef gep  = LLVMBuildGEP2(t->b, t->i64, t->cbuf, &zero, 1, "");
          base = LLVMBuildLoad2(t->b, t->i64, gep, "pushbase");
       } else {
          base = LLVMConstInt(t->i64, 0, false);
@@ -2038,10 +2206,11 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       }
       break;
    }
-   /* raw global memory: the operand IS the device address. */
+   /* raw global memory: the operand is a buffer device address, translated
+    * onto the device copy when the stage carries a table. */
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_global_constant: {
-      LLVMValueRef addr = intr_src(t, in, 0);
+      LLVMValueRef addr = emit_bda_xlate(t, intr_src(t, in, 0), false);
       unsigned     esz  = in->def.bit_size / 8u;
       for (unsigned c = 0; c < in->def.num_components; c++) {
          LLVMValueRef a = LLVMBuildAdd(t->b, addr,
@@ -2052,7 +2221,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       break;
    }
    case nir_intrinsic_store_global: {
-      LLVMValueRef addr = emit_store_addr(t, intr_src(t, in, 1));
+      LLVMValueRef addr = emit_store_addr(t, emit_bda_xlate(t, intr_src(t, in, 1), true));
       unsigned mask = nir_intrinsic_write_mask(in);
       unsigned nc   = nir_src_num_components(in->src[0]);
       unsigned esz  = nir_src_bit_size(in->src[0]) / 8u;
@@ -2463,13 +2632,39 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          t->fs_live);
       break;
    }
+   /* imageSize: the extent lavapipe recorded in the descriptor's lp_jit_image --
+    * elements for a texel buffer, then width/height, with the layer count of an
+    * array image (depth) as its last component; a cube array counts cubes. */
+   case nir_intrinsic_image_size:
+   case nir_intrinsic_bindless_image_size: {
+      LLVMValueRef desc = intr_src(t, in, 0);
+      LLVMValueRef w = img_desc_u32(t, desc, offsetof(struct lp_jit_image, width));
+      LLVMValueRef hd = img_desc_u32(t, desc, offsetof(struct lp_jit_image, height));
+      LLVMValueRef h = LLVMBuildAnd(t->b, hd, LLVMConstInt(t->i32, 0xffff, false), "imgh");
+      LLVMValueRef d = LLVMBuildLShr(t->b, hd, LLVMConstInt(t->i32, 16, false), "imgd");
+      const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+      const bool array = nir_intrinsic_image_array(in);
+      if (dim == GLSL_SAMPLER_DIM_CUBE && array)
+         d = LLVMBuildUDiv(t->b, d, LLVMConstInt(t->i32, 6, false), "cubes");
+      LLVMValueRef comps[3];
+      unsigned n = 0;
+      comps[n++] = w;
+      if (dim == GLSL_SAMPLER_DIM_1D) {
+         if (array)
+            comps[n++] = d;
+      } else if (dim != GLSL_SAMPLER_DIM_BUF) {
+         comps[n++] = h;
+         if (array || dim == GLSL_SAMPLER_DIM_3D)
+            comps[n++] = d;
+      }
+      for (unsigned c = 0; c < in->def.num_components; c++)
+         ssa_set(t, in->def.index, c, c < n ? comps[c] : LLVMConstInt(t->i32, 1, false));
+      break;
+   }
    /* Storage-image load/store. The image is a bindless descriptor whose device
     * address is src[0]; the pixel address is base + base_offset + x*bpp +
-    * y*row_stride (single-mip 2D; z and multi-level strides are unused by the
-    * RT output/accumulation images). The RT path uses two formats: the
-    * accumulation image is RGBA32F (four 32-bit lanes stored verbatim) and the
-    * tonemapped output image is RGBA8_UNORM (four bytes packed into one word).
-    * Any other format fails loud rather than writing wrong pixels. */
+    * y*row_stride (single-mip 2D). A format outside the table fails loud rather
+    * than writing wrong pixels. */
    case nir_intrinsic_image_load:
    case nir_intrinsic_bindless_image_load:
    case nir_intrinsic_image_store:
@@ -2477,15 +2672,52 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       bool store = (in->intrinsic == nir_intrinsic_image_store ||
                     in->intrinsic == nir_intrinsic_bindless_image_store);
       enum pipe_format fmt = nir_intrinsic_format(in);
+      if (fmt == PIPE_FORMAT_NONE && !store) {
+         emit_image_load_typeless(t, in);
+         break;
+      }
       /* Storage layouts by class: verbatim 32-bit lanes (RAW32: R/RG/RGBA x
-       * FLOAT/UINT/SINT, raw bits copied), one 16-bit half (F16), and single
-       * 32-bit packed words (UNORM8; R10G10B10A2 UNORM/UINT; R11G11B10 float).
-       * Only the format's own channels are touched. Single-mip 2D addressing. */
+       * FLOAT/UINT/SINT, raw bits copied), one 16-bit half (F16), single 32-bit
+       * packed words (UNORM8; R10G10B10A2 UNORM/UINT; R11G11B10 float), and one
+       * 8- or 16-bit element per channel (ELEM). Only the format's own channels
+       * are touched. */
       unsigned bpp, nchan;
       enum { IMG_RAW32, IMG_UNORM8, IMG_F16, IMG_RGB10A2_UNORM,
-             IMG_RGB10A2_UINT, IMG_RG11B10F } cls;
+             IMG_RGB10A2_UINT, IMG_RG11B10F, IMG_ELEM } cls;
+      /* IMG_ELEM: one element per channel, `esz` bytes each, of kind `ek`. */
+      enum { EK_F16, EK_UNORM, EK_SNORM, EK_UINT, EK_SINT } ek = EK_UINT;
+      unsigned esz = 0;
       bool is_float;
+#define IMG_ELEM_FMT(pf, n, sz, kind, flt) \
+      case pf: nchan = n; esz = sz; ek = kind; bpp = (n) * (sz); cls = IMG_ELEM; \
+               is_float = flt; break;
       switch (fmt) {
+      IMG_ELEM_FMT(PIPE_FORMAT_R16G16_FLOAT,       2, 2, EK_F16,   true)
+      IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_FLOAT, 4, 2, EK_F16,   true)
+      IMG_ELEM_FMT(PIPE_FORMAT_R16_UNORM,          1, 2, EK_UNORM, true)
+      IMG_ELEM_FMT(PIPE_FORMAT_R16G16_UNORM,       2, 2, EK_UNORM, true)
+      IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_UNORM, 4, 2, EK_UNORM, true)
+      IMG_ELEM_FMT(PIPE_FORMAT_R16_SNORM,          1, 2, EK_SNORM, true)
+      IMG_ELEM_FMT(PIPE_FORMAT_R16G16_SNORM,       2, 2, EK_SNORM, true)
+      IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_SNORM, 4, 2, EK_SNORM, true)
+      IMG_ELEM_FMT(PIPE_FORMAT_R16_UINT,           1, 2, EK_UINT,  false)
+      IMG_ELEM_FMT(PIPE_FORMAT_R16G16_UINT,        2, 2, EK_UINT,  false)
+      IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_UINT,  4, 2, EK_UINT,  false)
+      IMG_ELEM_FMT(PIPE_FORMAT_R16_SINT,           1, 2, EK_SINT,  false)
+      IMG_ELEM_FMT(PIPE_FORMAT_R16G16_SINT,        2, 2, EK_SINT,  false)
+      IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_SINT,  4, 2, EK_SINT,  false)
+      IMG_ELEM_FMT(PIPE_FORMAT_R8_UNORM,           1, 1, EK_UNORM, true)
+      IMG_ELEM_FMT(PIPE_FORMAT_R8G8_UNORM,         2, 1, EK_UNORM, true)
+      IMG_ELEM_FMT(PIPE_FORMAT_R8_SNORM,           1, 1, EK_SNORM, true)
+      IMG_ELEM_FMT(PIPE_FORMAT_R8G8_SNORM,         2, 1, EK_SNORM, true)
+      IMG_ELEM_FMT(PIPE_FORMAT_R8G8B8A8_SNORM,     4, 1, EK_SNORM, true)
+      IMG_ELEM_FMT(PIPE_FORMAT_R8_UINT,            1, 1, EK_UINT,  false)
+      IMG_ELEM_FMT(PIPE_FORMAT_R8G8_UINT,          2, 1, EK_UINT,  false)
+      IMG_ELEM_FMT(PIPE_FORMAT_R8G8B8A8_UINT,      4, 1, EK_UINT,  false)
+      IMG_ELEM_FMT(PIPE_FORMAT_R8_SINT,            1, 1, EK_SINT,  false)
+      IMG_ELEM_FMT(PIPE_FORMAT_R8G8_SINT,          2, 1, EK_SINT,  false)
+      IMG_ELEM_FMT(PIPE_FORMAT_R8G8B8A8_SINT,      4, 1, EK_SINT,  false)
+#undef IMG_ELEM_FMT
       case PIPE_FORMAT_R32G32B32A32_FLOAT: bpp=16; nchan=4; cls=IMG_RAW32; is_float=true;  break;
       case PIPE_FORMAT_R32G32B32A32_UINT:
       case PIPE_FORMAT_R32G32B32A32_SINT:  bpp=16; nchan=4; cls=IMG_RAW32; is_float=false; break;
@@ -2523,8 +2755,11 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          img_desc_u32(t, desc, VP_JIT_IMG_ROW_STRIDE), t->i64, "");
       LLVMValueRef x = LLVMBuildZExt(t->b, ssa_get(t, in->src[1].ssa->index, 0),
                                      t->i64, "");
-      LLVMValueRef y = LLVMBuildZExt(t->b, ssa_get(t, in->src[1].ssa->index, 1),
-                                     t->i64, "");
+      /* A texel buffer or 1D image has no row: its coordinate's y is undefined. */
+      const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+      LLVMValueRef y = (dim == GLSL_SAMPLER_DIM_BUF || dim == GLSL_SAMPLER_DIM_1D)
+         ? LLVMConstInt(t->i64, 0, false)
+         : LLVMBuildZExt(t->b, ssa_get(t, in->src[1].ssa->index, 1), t->i64, "");
       LLVMValueRef off = LLVMBuildAdd(t->b, boff,
          LLVMBuildAdd(t->b, LLVMBuildMul(t->b, x, LLVMConstInt(t->i64, bpp, false), ""),
                             LLVMBuildMul(t->b, y, row, ""), ""), "");
@@ -2540,6 +2775,32 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
                LLVMValueRef a = LLVMBuildAdd(t->b, addr,
                   LLVMConstInt(t->i64, c * 4u, false), "");
                LLVMBuildStore(t->b, v, LLVMBuildIntToPtr(t->b, a, t->ptr, ""));
+            }
+         } else if (cls == IMG_ELEM) {
+            LLVMTypeRef et = LLVMIntTypeInContext(t->ctx, esz * 8u);
+            for (unsigned c = 0; c < nchan; c++) {
+               LLVMValueRef v = ssa_get(t, in->src[3].ssa->index, c);
+               if (!v) continue;
+               LLVMValueRef e;
+               switch (ek) {
+               case EK_F16:
+                  e = LLVMBuildBitCast(t->b,
+                     LLVMBuildFPTrunc(t->b, LLVMBuildBitCast(t->b, v, t->f32, ""), half, ""),
+                     i16, "");
+                  break;
+               case EK_UNORM:
+                  e = LLVMBuildTrunc(t->b, f32bits_to_unorm(t, v, esz * 8u), et, "");
+                  break;
+               case EK_SNORM:
+                  e = LLVMBuildTrunc(t->b, f32bits_to_snorm(t, v, esz * 8u), et, "");
+                  break;
+               default:
+                  e = LLVMBuildTrunc(t->b, v, et, "");
+                  break;
+               }
+               LLVMValueRef a = LLVMBuildAdd(t->b, addr,
+                  LLVMConstInt(t->i64, c * esz, false), "");
+               LLVMBuildStore(t->b, e, LLVMBuildIntToPtr(t->b, a, t->ptr, ""));
             }
          } else if (cls == IMG_F16) {
             /* one 16-bit half (relay through the same fptrunc as from_float) */
@@ -2595,6 +2856,33 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
                   LLVMBuildIntToPtr(t->b, a, t->ptr, ""), "img");
                break;
             }
+            case IMG_ELEM: {
+               LLVMTypeRef et = LLVMIntTypeInContext(t->ctx, esz * 8u);
+               LLVMValueRef a = LLVMBuildAdd(t->b, addr,
+                  LLVMConstInt(t->i64, c * esz, false), "");
+               LLVMValueRef e = LLVMBuildLoad2(t->b, et,
+                  LLVMBuildIntToPtr(t->b, a, t->ptr, ""), "img");
+               switch (ek) {
+               case EK_F16:
+                  val = LLVMBuildBitCast(t->b,
+                     LLVMBuildFPExt(t->b, LLVMBuildBitCast(t->b, e, half, ""), t->f32, ""),
+                     t->i32, "");
+                  break;
+               case EK_UNORM:
+                  val = unorm_to_f32bits(t, LLVMBuildZExt(t->b, e, t->i32, ""), esz * 8u);
+                  break;
+               case EK_SNORM:
+                  val = snorm_to_f32bits(t, LLVMBuildZExt(t->b, e, t->i32, ""), esz * 8u);
+                  break;
+               case EK_SINT:
+                  val = LLVMBuildSExt(t->b, e, t->i32, "");
+                  break;
+               default:
+                  val = LLVMBuildZExt(t->b, e, t->i32, "");
+                  break;
+               }
+               break;
+            }
             case IMG_F16: {
                LLVMValueRef h = LLVMBuildLoad2(t->b, i16,
                   LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), "img");
@@ -2648,9 +2936,10 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          img_desc_u32(t, desc, VP_JIT_IMG_ROW_STRIDE), t->i64, "");
       LLVMValueRef x = LLVMBuildZExt(t->b, ssa_get(t, in->src[1].ssa->index, 0),
                                      t->i64, "");
-      LLVMValueRef y = (nir_src_num_components(in->src[1]) >= 2)
-         ? LLVMBuildZExt(t->b, ssa_get(t, in->src[1].ssa->index, 1), t->i64, "")
-         : LLVMConstInt(t->i64, 0, false);
+      const enum glsl_sampler_dim adim = nir_intrinsic_image_dim(in);
+      LLVMValueRef y = (adim == GLSL_SAMPLER_DIM_BUF || adim == GLSL_SAMPLER_DIM_1D)
+         ? LLVMConstInt(t->i64, 0, false)
+         : LLVMBuildZExt(t->b, ssa_get(t, in->src[1].ssa->index, 1), t->i64, "");
       LLVMValueRef off = LLVMBuildAdd(t->b, boff,
          LLVMBuildAdd(t->b, LLVMBuildMul(t->b, x, LLVMConstInt(t->i64, 4, false), ""),
                             LLVMBuildMul(t->b, y, row, ""), ""), "");
@@ -2702,23 +2991,6 @@ emit_vx_gfx_get_after(struct vp_tr *t, unsigned slot, LLVMValueRef handle)
                                       /*CanThrow*/ false);
    LLVMValueRef a[1] = { handle };
    return LLVMBuildCall2(t->b, fnty, ia, a, 1, "texw");
-}
-
-/* Software sampler: gfx_tex_sample_sw(&texstate[0], u, v, lod, filter) on the
- * resident descriptor table (fs_main's 3rd param). Same fixed-point u/v/lod
- * convention; `filter` (tap in bit0, mip-linear in bit1) is resolved by the caller.
- * Returns the packed A8R8G8B8 texel. */
-static LLVMValueRef
-emit_tex_sw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef lod,
-            LLVMValueRef filter)
-{
-   LLVMTypeRef params[5] = { t->ptr, t->i32, t->i32, t->i32, t->i32 };
-   LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 5, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_sw");
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_sw", fty);
-   LLVMValueRef a[5] = { t->fs_texstate, u, v, lod, filter };  /* stage 0 = table[0] */
-   return LLVMBuildCall2(t->b, fty, fn, a, 5, "texsw");
 }
 
 /* vx_tex: sample TEX stage 0 (custom-1 funct3=5, R4-type). u/v/lod ride rs1/rs2/rs3
@@ -2830,6 +3102,65 @@ emit_tex_fetch_i32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y,
    LLVMValueRef a[6] = { t->fs_texstate, x, y, lod, layer, out };
    LLVMBuildCall2(t->b, fty, fn, a, 6, "");
    return out;
+}
+
+/* A load from an image whose format the shader does not know -- an input
+ * attachment, or a storage image read without a format. The device copy of its
+ * descriptor carries the view's VX texel format in the function-table slot
+ * (vp_desc_image_stamp_format), and gfx_image_load_sw sizes and decodes the
+ * texel by it: four lanes, floats or the stored integers. */
+static void
+emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
+{
+   if (in->def.bit_size != 32) {
+      mesa_logw("vortexpipe: typeless image load of %u-bit lanes", in->def.bit_size);
+      VP_FAIL(t);
+      return;
+   }
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+   LLVMValueRef desc = intr_src(t, in, 0);
+   LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64,
+      LLVMBuildIntToPtr(t->b, desc, t->ptr, ""), "imgbase");
+   LLVMValueRef boff = LLVMBuildZExt(t->b,
+      img_desc_u32(t, desc, offsetof(struct lp_jit_image, base_offset)), t->i64, "");
+   if (dim == GLSL_SAMPLER_DIM_MS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
+      LLVMValueRef sample = LLVMBuildZExt(t->b, ssa_get(t, in->src[2].ssa->index, 0),
+                                          t->i64, "");
+      LLVMValueRef sstride = LLVMBuildZExt(t->b,
+         img_desc_u32(t, desc, offsetof(struct lp_jit_image, sample_stride)), t->i64, "");
+      boff = LLVMBuildAdd(t->b, boff, LLVMBuildMul(t->b, sample, sstride, ""), "");
+   }
+   LLVMValueRef addr = LLVMBuildAdd(t->b, base, boff, "imgaddr");
+   if (t->iptr != t->i64)
+      addr = LLVMBuildTrunc(t->b, addr, t->iptr, "");
+   LLVMValueRef row = img_desc_u32(t, desc, offsetof(struct lp_jit_image, row_stride));
+   LLVMValueRef istride = img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride));
+   LLVMValueRef fmt = img_desc_u32(t, desc, offsetof(struct lp_descriptor, functions));
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   const unsigned ncoord = in->src[1].ssa->num_components;
+   LLVMValueRef x = ssa_get(t, in->src[1].ssa->index, 0);
+   LLVMValueRef y = (dim == GLSL_SAMPLER_DIM_BUF || dim == GLSL_SAMPLER_DIM_1D || ncoord < 2)
+      ? zero : ssa_get(t, in->src[1].ssa->index, 1);
+   const bool layered = nir_intrinsic_image_array(in) || dim == GLSL_SAMPLER_DIM_3D ||
+                        dim == GLSL_SAMPLER_DIM_SUBPASS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS;
+   LLVMValueRef layer = (layered && ncoord >= 3) ? ssa_get(t, in->src[1].ssa->index, 2)
+                                                 : zero;
+
+   LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->i32,
+                             t->ptr };
+   LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 8, false);
+   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_image_load_sw");
+   if (!fn)
+      fn = LLVMAddFunction(t->mod, "gfx_image_load_sw", fty);
+   LLVMValueRef out = tex_i32_scratch(t);
+   LLVMValueRef a[8] = { LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), row, istride,
+                         x, y, layer, fmt, out };
+   LLVMBuildCall2(t->b, fty, fn, a, 8, "");
+   for (unsigned c = 0; c < in->def.num_components && c < 4; c++) {
+      LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, c, false) };
+      LLVMValueRef p = LLVMBuildGEP2(t->b, LLVMArrayType(t->i32, 4), out, idx, 2, "");
+      ssa_set(t, in->def.index, c, LLVMBuildLoad2(t->b, t->i32, p, "texel"));
+   }
 }
 
 /* texelFetch on a 2D array returning floats: the layer selects the slice, the
@@ -3258,15 +3589,6 @@ emit_tex_resolve_auto_lod(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v,
    *out_lod = lod;
 }
 
-static LLVMValueRef
-emit_tex_sw_resolved(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v,
-                     LLVMValueRef shader_bias)
-{
-   LLVMValueRef lod, filter;
-   emit_tex_resolve_auto_lod(t, u, v, shader_bias, &lod, &filter);
-   return emit_tex_sw(t, u, v, lod, filter);
-}
-
 /* Same sample, delivered as four floats in the scratch slot. */
 static LLVMValueRef
 emit_tex_sw_resolved_f32(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v,
@@ -3349,14 +3671,6 @@ emit_tex_resolve_explicit_lod(struct vp_tr *t, LLVMValueRef lam_bits,
       LLVMConstInt(t->i32, VX_TEX_FILTER_MIP_LINEAR, false),
       LLVMConstInt(t->i32, 0, false), "");
    *out_filter = LLVMBuildOr(t->b, tap, mip_bit, "sw_filter");
-}
-
-static LLVMValueRef
-emit_tex_sw_lod(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef lam_bits)
-{
-   LLVMValueRef lod, filter;
-   emit_tex_resolve_explicit_lod(t, lam_bits, &lod, &filter);
-   return emit_tex_sw(t, u, v, lod, filter);
 }
 
 /* Same sample, delivered as four floats in the scratch slot. */
@@ -3467,35 +3781,23 @@ tex_swizzle_float_consts(struct vp_tr *t, LLVMValueRef *czero, LLVMValueRef *con
    *cone  = LLVMBuildBitCast(t->b, LLVMConstReal(t->f32, 1.0), t->i32, "");
 }
 
-/* Write four stored bytes to an integer sampler's def as the raw values they hold:
- * a signed sampler reinterprets each as int8 (the stored value spans -128..127), an
- * unsigned one takes it as-is. No normalisation -- an isampler/usampler yields the
- * stored integer and the shader's own vec4() cast converts.
+/* Does this sampler yield integers (isampler/usampler) rather than floats? Decides
+ * which carrier a sample travels in and how it is written to the def.
  *
- * Exact only because the integer formats reach the sampler as VX_TEX_FORMAT_A8R8G8B8
- * (vp_vx_tex_format), whose decode preserves every byte. Giving them their own VX
- * format above VX_TEX_FORMAT_FF_MAX would break this silently -- TexDecodeExtended's
- * default arm returns a=0xff, rgb=0. */
-static void
-emit_tex_store_int8_chan(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef byte[4],
-                         bool is_signed)
+ * The BASE type only, never the size bits: lavapipe runs nir_opt_16bit_tex_image with
+ * int/uint in opt_tex_dest_types, so dest_type may arrive narrowed. */
+static bool
+tex_dest_is_int(const nir_tex_instr *tex)
 {
-   LLVMValueRef chan[4];
-   for (unsigned s = 0; s < 4; s++) {
-      /* byte -> int8: (v ^ 0x80) - 0x80 */
-      chan[s] = is_signed
-         ? LLVMBuildSub(t->b,
-              LLVMBuildXor(t->b, byte[s], LLVMConstInt(t->i32, 0x80, false), ""),
-              LLVMConstInt(t->i32, 0x80, false), "sext8")
-         : byte[s];
-   }
-   emit_tex_swizzle_store(t, tex, chan, LLVMConstInt(t->i32, 0, false),
-                          LLVMConstInt(t->i32, 1, false));
+   nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
+   return base == nir_type_int || base == nir_type_uint;
 }
 
-/* Unpack a float[4] scratch slot (emit_tex_fetch_f32) to the def's vec4. The
- * channels are already the sampled values -- no /255 -- so a float-format texel
- * keeps its real magnitude. */
+/* Unpack a four-lane scratch slot (the SW sampler's float-carrier entry points) to
+ * the def's vec4. The lanes are already the sampled values -- no /255 -- so a
+ * float-format texel keeps its real magnitude and an integer one its value, carried
+ * as the lane's bits; only the constant a ZERO/ONE swizzle selects follows the
+ * sampler's result type. */
 static void
 emit_tex_unpack_f32(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef out)
 {
@@ -3508,36 +3810,30 @@ emit_tex_unpack_f32(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef out)
          LLVMBuildLoad2(t->b, t->f32, p, "texel_f"), t->i32, "");
    }
    LLVMValueRef czero, cone;
-   tex_swizzle_float_consts(t, &czero, &cone);
+   if (tex_dest_is_int(tex)) {
+      czero = LLVMConstInt(t->i32, 0, false);
+      cone  = LLVMConstInt(t->i32, 1, false);
+   } else {
+      tex_swizzle_float_consts(t, &czero, &cone);
+   }
    emit_tex_swizzle_store(t, tex, chan, czero, cone);
 }
 
 /* Unpack an int32[4] scratch slot (emit_tex_fetch_i32) to an integer sampler's
- * def. The channels arrive as the raw 0..255 stored bytes. */
+ * def. The channels arrive as the stored integers, sign-extended for a signed
+ * format. */
 static void
-emit_tex_unpack_i32(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef out,
-                    bool is_signed)
+emit_tex_unpack_i32(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef out)
 {
-   LLVMValueRef byte[4];
+   LLVMValueRef chan[4];
    for (unsigned s = 0; s < 4; s++) {
       LLVMValueRef idx[2] = { LLVMConstInt(t->i32, 0, false),
                               LLVMConstInt(t->i32, s, false) };
       LLVMValueRef p = LLVMBuildGEP2(t->b, LLVMArrayType(t->i32, 4), out, idx, 2, "");
-      byte[s] = LLVMBuildLoad2(t->b, t->i32, p, "texel_i");
+      chan[s] = LLVMBuildLoad2(t->b, t->i32, p, "texel_i");
    }
-   emit_tex_store_int8_chan(t, tex, byte, is_signed);
-}
-
-/* Does this sampler yield integers (isampler/usampler) rather than floats? Decides
- * which carrier a sample travels in and how it is written to the def.
- *
- * The BASE type only, never the size bits: lavapipe runs nir_opt_16bit_tex_image with
- * int/uint in opt_tex_dest_types, so dest_type may arrive narrowed. */
-static bool
-tex_dest_is_int(const nir_tex_instr *tex)
-{
-   nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
-   return base == nir_type_int || base == nir_type_uint;
+   emit_tex_swizzle_store(t, tex, chan, LLVMConstInt(t->i32, 0, false),
+                          LLVMConstInt(t->i32, 1, false));
 }
 
 /* Split a packed A8R8G8B8 word into its four source channel bytes (R,G,B,A). */
@@ -3562,36 +3858,6 @@ tex_bytes_to_f32(struct vp_tr *t, LLVMValueRef byte[4], LLVMValueRef out[4])
       out[s] = LLVMBuildFMul(t->b, LLVMBuildUIToFP(t->b, byte[s], t->f32, ""), c1, "");
 }
 
-/* Unpack a packed A8R8G8B8 texel into the tex def's components: floats [0,1] for a
- * float sampler, the raw stored integers for an isampler/usampler. This is the common
- * tail of every packed-texel sampler (2D, array, cube, cube-array, 3D) on both the SW
- * and HW paths, so the sampler's result type is resolved here rather than in each. */
-static void
-emit_tex_unpack(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef texel)
-{
-   LLVMValueRef byte[4];
-   tex_argb_bytes(t, texel, byte);
-
-   /* An integer sampler must yield the stored value, not a normalised colour. Integer
-    * formats sample point-only (Vulkan gates VK_FILTER_LINEAR on a format feature no
-    * integer format advertises), so the packed word holds the four stored bytes
-    * unblended. */
-   if (tex_dest_is_int(tex)) {
-      const bool is_signed =
-         nir_alu_type_get_base_type(tex->dest_type) == nir_type_int;
-      emit_tex_store_int8_chan(t, tex, byte, is_signed);
-      return;
-   }
-
-   LLVMValueRef f[4], chan[4];
-   tex_bytes_to_f32(t, byte, f);
-   for (unsigned s = 0; s < 4; s++)
-      chan[s] = LLVMBuildBitCast(t->b, f[s], t->i32, "");
-   LLVMValueRef czero, cone;
-   tex_swizzle_float_consts(t, &czero, &cone);
-   emit_tex_swizzle_store(t, tex, chan, czero, cone);
-}
-
 /* Expand a packed A8R8G8B8 texel into the float[4] scratch slot, so a packed
  * producer (the HW TEX unit) can feed the same float unpack the float-returning SW
  * sampler feeds. Returns the slot. */
@@ -3611,20 +3877,18 @@ emit_tex_argb_to_f32_scratch(struct vp_tr *t, LLVMValueRef texel)
    return out;
 }
 
-/* The software arm of a 2D sampling op, in whichever carrier the sampler's result
- * type calls for: textureLod samples the explicit lambda, textureBias adds its bias
- * to the quad-gradient LOD, and plain texture() takes the gradient alone. */
+/* The software arm of a 2D sampling op, in the four-lane carrier: textureLod
+ * samples the explicit lambda, textureBias adds its bias to the quad-gradient
+ * LOD, and plain texture() takes the gradient alone. */
 static LLVMValueRef
 emit_tex_sw_arm(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef ux, LLVMValueRef vx,
-                LLVMValueRef lod_bits, LLVMValueRef bias_q8, bool as_f32)
+                LLVMValueRef lod_bits, LLVMValueRef bias_q8)
 {
    if (tex->op == nir_texop_txl)
-      return as_f32 ? emit_tex_sw_lod_f32(t, ux, vx, lod_bits)
-                    : emit_tex_sw_lod(t, ux, vx, lod_bits);
+      return emit_tex_sw_lod_f32(t, ux, vx, lod_bits);
 
    LLVMValueRef bias = (tex->op == nir_texop_txb) ? bias_q8 : NULL;
-   return as_f32 ? emit_tex_sw_resolved_f32(t, ux, vx, bias)
-                 : emit_tex_sw_resolved(t, ux, vx, bias);
+   return emit_tex_sw_resolved_f32(t, ux, vx, bias);
 }
 
 /* sampler2DShadow: gfx_tex_shadow_sw(&texstate[0], x, y, ref_bits, filter) --
@@ -3712,29 +3976,18 @@ static void
 emit_tex_array(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x, LLVMValueRef y,
                LLVMValueRef layer, LLVMValueRef lod)
 {
-   /* A float sampler takes the four-float form: a float-format texel leaves [0,1] and
-    * cannot survive the packed word. An array sample is always software, so unlike the
-    * 2D path there is no second arm to merge. */
-   if (!tex_dest_is_int(tex)) {
-      LLVMTypeRef params[6] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->ptr };
-      LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 6, false);
-      LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_array_f32");
-      if (!fn)
-         fn = LLVMAddFunction(t->mod, "gfx_tex_sample_array_f32", fty);
-      LLVMValueRef out = tex_f32_scratch(t);
-      LLVMValueRef a[6] = { t->fs_texstate, x, y, layer, lod, out };
-      LLVMBuildCall2(t->b, fty, fn, a, 6, "");
-      emit_tex_unpack_f32(t, tex, out);
-      return;
-   }
-
-   LLVMTypeRef params[5] = { t->ptr, t->i32, t->i32, t->i32, t->i32 };
-   LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 5, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_array_sw");
+   /* Four 32-bit lanes: a float-format texel leaves [0,1] and cannot survive the
+    * packed word, and an integer texel rides as its value's bits. An array sample is
+    * always software, so unlike the 2D path there is no second arm to merge. */
+   LLVMTypeRef params[6] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->ptr };
+   LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 6, false);
+   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_array_f32");
    if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_array_sw", fty);
-   LLVMValueRef a[5] = { t->fs_texstate, x, y, layer, lod };
-   emit_tex_unpack(t, tex, LLVMBuildCall2(t->b, fty, fn, a, 5, "texarray"));
+      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_array_f32", fty);
+   LLVMValueRef out = tex_f32_scratch(t);
+   LLVMValueRef a[6] = { t->fs_texstate, x, y, layer, lod, out };
+   LLVMBuildCall2(t->b, fty, fn, a, 6, "");
+   emit_tex_unpack_f32(t, tex, out);
 }
 
 /* samplerCube: gfx_tex_sample_cube_sw(&texstate[0], sc, tc, rc, lod) -- pick the
@@ -3745,28 +3998,17 @@ static void
 emit_tex_cube(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMValueRef tc,
               LLVMValueRef rc, LLVMValueRef lod)
 {
-   /* A float sampler takes the four-float form (see emit_tex_array); a cube sample is
-    * always software, so there is no second arm to merge. */
-   if (!tex_dest_is_int(tex)) {
-      LLVMTypeRef params[6] = { t->ptr, t->f32, t->f32, t->f32, t->i32, t->ptr };
-      LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 6, false);
-      LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_cube_f32");
-      if (!fn)
-         fn = LLVMAddFunction(t->mod, "gfx_tex_sample_cube_f32", fty);
-      LLVMValueRef out = tex_f32_scratch(t);
-      LLVMValueRef a[6] = { t->fs_texstate, sc, tc, rc, lod, out };
-      LLVMBuildCall2(t->b, fty, fn, a, 6, "");
-      emit_tex_unpack_f32(t, tex, out);
-      return;
-   }
-
-   LLVMTypeRef params[5] = { t->ptr, t->f32, t->f32, t->f32, t->i32 };
-   LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 5, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_cube_sw");
+   /* Four 32-bit lanes (see emit_tex_array); a cube sample is always software, so
+    * there is no second arm to merge. */
+   LLVMTypeRef params[6] = { t->ptr, t->f32, t->f32, t->f32, t->i32, t->ptr };
+   LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 6, false);
+   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_cube_f32");
    if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_cube_sw", fty);
-   LLVMValueRef a[5] = { t->fs_texstate, sc, tc, rc, lod };
-   emit_tex_unpack(t, tex, LLVMBuildCall2(t->b, fty, fn, a, 5, "texcube"));
+      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_cube_f32", fty);
+   LLVMValueRef out = tex_f32_scratch(t);
+   LLVMValueRef a[6] = { t->fs_texstate, sc, tc, rc, lod, out };
+   LLVMBuildCall2(t->b, fty, fn, a, 6, "");
+   emit_tex_unpack_f32(t, tex, out);
 }
 
 /* samplerCubeArray: `array_index` selects the cube, (sc,tc,rc) the face; the SW
@@ -3776,28 +4018,17 @@ emit_tex_cube_array(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc,
                     LLVMValueRef tc, LLVMValueRef rc, LLVMValueRef array_index,
                     LLVMValueRef lod)
 {
-   /* A float sampler takes the four-float form (see emit_tex_array); a cube-array
-    * sample is always software, so there is no second arm to merge. */
-   if (!tex_dest_is_int(tex)) {
-      LLVMTypeRef params[7] = { t->ptr, t->f32, t->f32, t->f32, t->i32, t->i32, t->ptr };
-      LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 7, false);
-      LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_cube_array_f32");
-      if (!fn)
-         fn = LLVMAddFunction(t->mod, "gfx_tex_sample_cube_array_f32", fty);
-      LLVMValueRef out = tex_f32_scratch(t);
-      LLVMValueRef a[7] = { t->fs_texstate, sc, tc, rc, array_index, lod, out };
-      LLVMBuildCall2(t->b, fty, fn, a, 7, "");
-      emit_tex_unpack_f32(t, tex, out);
-      return;
-   }
-
-   LLVMTypeRef params[6] = { t->ptr, t->f32, t->f32, t->f32, t->i32, t->i32 };
-   LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 6, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_cube_array_sw");
+   /* Four 32-bit lanes (see emit_tex_array); a cube-array sample is always
+    * software, so there is no second arm to merge. */
+   LLVMTypeRef params[7] = { t->ptr, t->f32, t->f32, t->f32, t->i32, t->i32, t->ptr };
+   LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 7, false);
+   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_cube_array_f32");
    if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_cube_array_sw", fty);
-   LLVMValueRef a[6] = { t->fs_texstate, sc, tc, rc, array_index, lod };
-   emit_tex_unpack(t, tex, LLVMBuildCall2(t->b, fty, fn, a, 6, "texcubearray"));
+      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_cube_array_f32", fty);
+   LLVMValueRef out = tex_f32_scratch(t);
+   LLVMValueRef a[7] = { t->fs_texstate, sc, tc, rc, array_index, lod, out };
+   LLVMBuildCall2(t->b, fty, fn, a, 7, "");
+   emit_tex_unpack_f32(t, tex, out);
 }
 
 /* sampler3D: sample at S.23 (u,v,w). The LOD and the min/mag tap come from the
@@ -3830,28 +4061,16 @@ emit_tex_3d(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef u, LLVMValueRef v,
    /* A float sampler takes the four-float form (see emit_tex_array); a 3D sample is
     * always software, so there is no second arm to merge. The lambda and tap above
     * are shared -- only the final call differs. */
-   if (!tex_dest_is_int(tex)) {
-      LLVMTypeRef params[7] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->ptr };
-      LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 7, false);
-      LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_3d_f32");
-      if (!fn) {
-         fn = LLVMAddFunction(t->mod, "gfx_tex_sample_3d_f32", fty);
-      }
-      LLVMValueRef out = tex_f32_scratch(t);
-      LLVMValueRef a[7] = { t->fs_texstate, u, v, w, lod, sw_filter, out };
-      LLVMBuildCall2(t->b, fty, fn, a, 7, "");
-      emit_tex_unpack_f32(t, tex, out);
-      return;
-   }
-
-   LLVMTypeRef params[6] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32 };
-   LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 6, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_3d_sw");
+   LLVMTypeRef params[7] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->ptr };
+   LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 7, false);
+   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_3d_f32");
    if (!fn) {
-      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_3d_sw", fty);
+      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_3d_f32", fty);
    }
-   LLVMValueRef a[6] = { t->fs_texstate, u, v, w, lod, sw_filter };
-   emit_tex_unpack(t, tex, LLVMBuildCall2(t->b, fty, fn, a, 6, "tex3d"));
+   LLVMValueRef out = tex_f32_scratch(t);
+   LLVMValueRef a[7] = { t->fs_texstate, u, v, w, lod, sw_filter, out };
+   LLVMBuildCall2(t->b, fty, fn, a, 7, "");
+   emit_tex_unpack_f32(t, tex, out);
 }
 
 /* A NIR texture op: a 2D `texture()`/`textureLod()`/`textureBias()` sampling the
@@ -4071,8 +4290,7 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
        * the size bits are not guaranteed. */
       nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
       if (base == nir_type_int || base == nir_type_uint) {
-         emit_tex_unpack_i32(t, tex, emit_tex_fetch_i32(t, x, y, lod, layer),
-                             base == nir_type_int);
+         emit_tex_unpack_i32(t, tex, emit_tex_fetch_i32(t, x, y, lod, layer));
       } else if (tex->is_array) {
          emit_tex_unpack_f32(t, tex, emit_tex_fetch_array_f32(t, x, y, layer, lod));
       } else {
@@ -4202,28 +4420,22 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
     * (t->sw_tex) every sample is software. Explicit-LOD/bias (txl/txb) have no
     * derivatives and take the base level.
     *
-    * The sample is carried as four floats for a float sampler -- a float-format texel
-    * leaves [0,1] and cannot survive the packed 8-bit word -- and as that packed word
-    * for an integer sampler, whose formats are all 8-bit and FF. The carrier follows
-    * the sampler's static result type, so only one form is ever emitted. */
-   const bool as_f32 = !tex_dest_is_int(tex);
-
+    * The sample travels as four 32-bit lanes -- a float-format texel leaves [0,1] and
+    * cannot survive the packed 8-bit word, and an integer texel rides as its value's
+    * bits -- so the HW arm expands its packed word into the same lanes. */
    if (t->sw_tex) {
       /* TEX-less device: software always. The SW arm resolves min/mag + mip itself
        * (a non-mipmapped sampler falls out as magnified -> base level). */
-      LLVMValueRef r = emit_tex_sw_arm(t, tex, ux, vx, lod_bits, bias_q8, as_f32);
-      if (as_f32)
-         emit_tex_unpack_f32(t, tex, r);
-      else
-         emit_tex_unpack(t, tex, r);
+      emit_tex_unpack_f32(t, tex,
+                          emit_tex_sw_arm(t, tex, ux, vx, lod_bits, bias_q8));
       return;
    }
 
    /* Route to the SW sampler when the sampler is mipmapped, the texture is NPOT (the
     * FF vx_tex4 unit is POT-only), or its format is above the FF set (the FF unit has
     * no decoder or texel stride for it); otherwise the fast HW path. All are uniform
-    * descriptor bits, so the branch never diverges (derivatives safe). A float format
-    * always sets the extended-format bit, so the HW unit never sees a wide texel.
+    * descriptor bits, so the branch never diverges (derivatives safe). Every integer
+    * and float format sets the extended-format bit, so the HW unit never sees one.
     *
     * A border wrap is NOT among them: the unit carries a border colour of its own
     * and substitutes the taps that leave the texture. A mipmapped border sampler
@@ -4242,30 +4454,17 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
    LLVMBuildCondBr(t->b, use_sw, bb_sw, bb_hw);
 
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
-   LLVMValueRef texel_sw = emit_tex_sw_arm(t, tex, ux, vx, lod_bits, bias_q8, as_f32);
-   LLVMBasicBlockRef end_sw = LLVMGetInsertBlock(t->b);
+   LLVMValueRef texel_sw = emit_tex_sw_arm(t, tex, ux, vx, lod_bits, bias_q8);
    LLVMBuildBr(t->b, bb_mg);
 
    LLVMPositionBuilderAtEnd(t->b, bb_hw);
-   LLVMValueRef texel_hw = emit_tex_hw(t, ux, vx, LLVMConstInt(t->i32, 0, false));
-   if (as_f32)
-      emit_tex_argb_to_f32_scratch(t, texel_hw);
-   LLVMBasicBlockRef end_hw = LLVMGetInsertBlock(t->b);
+   emit_tex_argb_to_f32_scratch(t, emit_tex_hw(t, ux, vx, LLVMConstInt(t->i32, 0, false)));
    LLVMBuildBr(t->b, bb_mg);
 
+   /* Both arms filled the one scratch slot, so there is nothing to merge: the slot
+    * is the entry block's alloca, which dominates this block whichever arm ran. */
    LLVMPositionBuilderAtEnd(t->b, bb_mg);
-   if (as_f32) {
-      /* Both arms filled the one scratch slot, so there is nothing to merge: the
-       * slot is the entry block's alloca, which dominates this block whichever arm
-       * ran. */
-      emit_tex_unpack_f32(t, tex, texel_sw);
-      return;
-   }
-   LLVMValueRef texel = LLVMBuildPhi(t->b, t->i32, "texel");
-   LLVMValueRef vals[2] = { texel_sw, texel_hw };
-   LLVMBasicBlockRef bbs[2] = { end_sw, end_hw };
-   LLVMAddIncoming(texel, vals, bbs, 2);
-   emit_tex_unpack(t, tex, texel);
+   emit_tex_unpack_f32(t, tex, texel_sw);
 }
 
 /* A texture op. The fragment entry is handed its resident texture descriptor as a
@@ -4280,7 +4479,7 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
 static void
 emit_tex(struct vp_tr *t, nir_tex_instr *tex)
 {
-   if (t->is_fs) {
+   if (t->is_fs && !t->fs_bindless_tex) {
       emit_tex_sample(t, tex);
       return;
    }
@@ -4289,7 +4488,8 @@ emit_tex(struct vp_tr *t, nir_tex_instr *tex)
       if (tex->src[i].src_type == nir_tex_src_texture_handle)
          handle = ssa_get(t, tex->src[i].src.ssa->index, 0);
    if (!handle ||
-       (tex->op != nir_texop_txl && tex->op != nir_texop_txf &&
+       (!t->is_fs &&
+        tex->op != nir_texop_txl && tex->op != nir_texop_txf &&
         tex->op != nir_texop_txs && tex->op != nir_texop_tg4)) {
       mesa_logw("vortexpipe: vp_nir_to_llvm: texture op %d outside a fragment "
                 "shader needs a bindless handle and an explicit LOD", tex->op);
@@ -4489,56 +4689,53 @@ emit_kernel_annotation(struct vp_tr *t, LLVMValueRef fn)
    LLVMSetSection(used_g, "llvm.metadata");
 }
 
-/* Scan the shader's outputs and assign each a 16-byte slot in the
- * per-vertex record: slot 0 is gl_Position, slots 1.. are the
- * generic varyings in declaration order. */
+/* Place the shader's outputs in the per-vertex record by location
+ * (vp_vary_slot): generic varyings at 16*(1+k) plus their component offset, so a
+ * fragment input finds its source from its own location. Outputs no fragment
+ * input can read go past the last generic slot. */
 static void
 vs_scan_outputs(struct vp_tr *t, struct nir_shader *nir,
                 struct vp_vs_layout *out_vs)
 {
-   unsigned next = 16;   /* slot 0 reserved for gl_Position */
-   unsigned vs_scalars = 0;
+   unsigned end = 1;   /* slots in use; slot 0 is gl_Position */
+   nir_foreach_shader_out_variable(var, nir) {
+      const int slot = vp_vary_slot(var->data.location);
+      if (slot > 0) {
+         const unsigned e = (unsigned)slot + vp_vary_nslots(var->type);
+         if (e > end)
+            end = e;
+      }
+   }
+   if (out_vs) {
+      for (unsigned k = 0; k < VP_VS_MAX_SLOTS; k++)
+         out_vs->slot_loc[k] = -1;
+   }
    nir_foreach_shader_out_variable(var, nir) {
       if (t->nvars >= VP_MAXV) { VP_FAIL(t); return; }
-      int off;
-      if (var->data.location == VARYING_SLOT_POS) {
-         off = 0;
-      } else {
-         off = (int)next;
-         next += 16;
-         if (out_vs) {
-            if (out_vs->num_varyings >= VP_VS_MAX_VARYINGS) {
-               mesa_logw("vortexpipe: VS declares more than %u generic "
-                         "varyings; this draw runs on llvmpipe",
-                         VP_VS_MAX_VARYINGS);
-               VP_FAIL(t); return;
-            }
-            out_vs->varying_loc[out_vs->num_varyings]   = var->data.location;
-            out_vs->varying_comps[out_vs->num_varyings] =
-               glsl_get_components(var->type);
-            out_vs->num_varyings++;
-            vs_scalars += glsl_get_components(var->type);
-         }
+      int slot = vp_vary_slot(var->data.location);
+      if (slot < 0) {
+         slot = (int)end;
+         end += vp_vary_nslots(var->type);
+      }
+      if (end > VP_VS_MAX_SLOTS) {
+         mesa_logw("vortexpipe: VS output record needs %u slots, more than %u; "
+                   "this draw runs on llvmpipe", end, VP_VS_MAX_SLOTS);
+         VP_FAIL(t); return;
+      }
+      if (out_vs) {
+         for (unsigned k = 0; k < vp_vary_nslots(var->type); k++)
+            out_vs->slot_loc[slot + k] = (int)(var->data.location + k);
       }
       t->vars[t->nvars].var     = var;
       t->vars[t->nvars].alloca  = NULL;
-      t->vars[t->nvars].out_off = off;
+      t->vars[t->nvars].out_off = 16 * slot + 4 * (int)var->data.location_frac;
       t->nvars++;
    }
-   /* The front end carries varyings in VP_RAST_MAX_PLANES scalar interpolation
-    * planes and drops whatever does not fit, so a shader that writes more than
-    * that loses varyings with no diagnostic and the fragment reads a
-    * fixed-function default in their place. Refuse it here instead: the draw
-    * takes the llvmpipe fallback and produces the right answer slowly. */
-   if (vs_scalars > VP_RAST_MAX_PLANES) {
-      mesa_logw("vortexpipe: VS varyings need %u interpolation planes, "
-                "device carries %u; this draw runs on llvmpipe",
-                vs_scalars, VP_RAST_MAX_PLANES);
-      VP_FAIL(t); return;
-   }
-   t->out_stride = next;   /* 16 * (1 + num_varyings) */
-   if (out_vs)
+   t->out_stride = 16u * end;
+   if (out_vs) {
       out_vs->stride = t->out_stride;
+      out_vs->nslots = end;
+   }
 }
 
 /* Assign each fragment-shader input varying and output a 16-byte slot,
@@ -4548,65 +4745,41 @@ static void
 fs_scan_io(struct vp_tr *t, struct nir_shader *nir)
 {
    unsigned off = 0;
-   unsigned fs_scalars = 0;
    t->fs_pos_off = -1;
    nir_foreach_shader_in_variable(var, nir) {
       if (t->nvars >= VP_MAXV) { VP_FAIL(t); return; }
-      /* A flat varying bypasses the interpolator: its bit pattern is not
-       * necessarily a number -- which is why every integer varying is flat --
-       * and the plane path would premultiply it by 1/w and quantise it to
-       * Q7.24, turning a small integer into zero. Setup carries the provoking
-       * vertex's words verbatim in a side array instead, which the fill below
-       * reads without arithmetic.
-       *
-       * noperspective has no such carry: it needs a plane that is interpolated
-       * but not premultiplied, which is a third path neither side implements.
-       * Refuse it rather than treat it as smooth -- silently mistreating an
-       * interpolation mode is what this whole path exists to stop doing. */
-      if (var->data.interpolation == INTERP_MODE_NOPERSPECTIVE) {
-         mesa_logw("vortexpipe: FS input at location %u uses noperspective "
-                   "interpolation, which the device varying path does not "
-                   "implement; this draw runs on llvmpipe",
-                   var->data.location);
-         VP_FAIL(t); return;
-      }
       /* gl_FragCoord is a system value wearing an input's clothes. It takes a
        * slot in the record like any other input, but the wrapper writes it from
-       * the pixel address and the primitive rather than from an interpolated
-       * plane -- so it must not claim one, or every varying declared after it
-       * reads its neighbour's. */
+       * the pixel address and the primitive rather than interpolating it. */
+      int src_off = -1;
       if (var->data.location == VARYING_SLOT_POS) {
          t->fs_pos_off = (int)off;
       } else {
-         fs_scalars += glsl_get_components(var->type);
+         const int slot = vp_vary_slot(var->data.location);
+         if (slot <= 0) {
+            mesa_logw("vortexpipe: FS input at location %u is not a generic "
+                      "varying, which the device varying path does not carry; "
+                      "this draw runs on llvmpipe", var->data.location);
+            VP_FAIL(t); return;
+         }
+         if (glsl_type_contains_64bit(var->type)) {
+            mesa_logw("vortexpipe: FS input at location %u is 64-bit; "
+                      "this draw runs on llvmpipe", var->data.location);
+            VP_FAIL(t); return;
+         }
+         src_off = 16 * slot + 4 * (int)var->data.location_frac;
       }
       t->vars[t->nvars].var     = var;
       t->vars[t->nvars].alloca  = NULL;
       t->vars[t->nvars].out_off = (int)off;
+      t->vars[t->nvars].src_off = src_off;
       t->nvars++;
-      off += 16;
+      off += 16u * vp_vary_nslots(var->type);
    }
    /* One slot past the declared inputs for the system values with no variable
-    * of their own (gl_FrontFacing). */
+    * of their own (gl_FrontFacing, gl_ViewIndex). */
    t->fs_sysval_off = off;
-   /* The record is a fixed-size alloca in the wrapper, so a shader declaring
-    * more inputs than it holds would have the wrapper write past it. The plane
-    * budget below does not bound this: twelve scalars are twelve slots. */
-   if (off + 16u > VP_FS_IN_WORDS * 4u) {
-      mesa_logw("vortexpipe: FS declares %u input slots, record holds %u; "
-                "this draw runs on llvmpipe",
-                off / 16u, (VP_FS_IN_WORDS * 4u) / 16u - 1u);
-      VP_FAIL(t); return;
-   }
-   /* Same plane budget as the VS side, checked here too because the two are
-    * compiled independently: a fragment shader reading past the last plane is
-    * left holding the fixed-function default, silently. */
-   if (fs_scalars > VP_RAST_MAX_PLANES) {
-      mesa_logw("vortexpipe: FS inputs need %u interpolation planes, "
-                "device carries %u; this draw runs on llvmpipe",
-                fs_scalars, VP_RAST_MAX_PLANES);
-      VP_FAIL(t); return;
-   }
+   t->fs_in_words = off / 4u + 4u;
    /* Output slots are keyed by render-target index: a colour output at
     * FRAG_RESULT_DATA0+k lands at out slot k*16, so the wrapper can pack colours
     * 0..num_color-1 deterministically regardless of declaration order. Non-colour
@@ -4827,26 +5000,22 @@ emit_interp(struct vp_tr *t, LLVMValueRef attr,
    return LLVMBuildAdd(t->b, emit_fx24_mul(t, ay, dyq), r, "");
 }
 
-/* float colour component -> 8-bit integer, bit-identical to the native FS's
- * (uint8_t)(fixed24 * 255): quantize to Q7.24 (trunc toward zero), then the
- * wrapping i32 *255 >> 24 byte pack. The [-127,127] pre-clamp only guards
- * FPToSI poison; every representable Q7.24 value is inside it. */
+/* float colour component -> 8-bit unorm: clamp to [0,1], scale by 255 and round
+ * to nearest, the conversion Vulkan asks of a normalized attachment. NaN clamps
+ * to 0 (the ordered compare selects the bound). */
 static LLVMValueRef
 emit_to_byte(struct vp_tr *t, LLVMValueRef f)
 {
-   LLVMValueRef lo = LLVMConstReal(t->f32, -127.0);
-   LLVMValueRef hi = LLVMConstReal(t->f32,  127.0);
-   f = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOGT, f, lo, ""),
-                       f, lo, "");
-   f = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOLT, f, hi, ""),
-                       f, hi, "");
-   LLVMValueRef q = LLVMBuildFPToSI(t->b,
-      LLVMBuildFMul(t->b, f, LLVMConstReal(t->f32, 16777216.0), ""),
-      t->i32, "");
-   LLVMValueRef v = LLVMBuildMul(t->b, q,
-      LLVMConstInt(t->i32, 255, false), "");
-   v = LLVMBuildAShr(t->b, v, LLVMConstInt(t->i32, 24, false), "");
-   return LLVMBuildAnd(t->b, v, LLVMConstInt(t->i32, 0xff, false), "");
+   LLVMValueRef zero = LLVMConstReal(t->f32, 0.0);
+   LLVMValueRef one  = LLVMConstReal(t->f32, 1.0);
+   f = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOGT, f, zero, ""),
+                       f, zero, "");
+   f = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOLT, f, one, ""),
+                       f, one, "");
+   LLVMValueRef v = LLVMBuildFAdd(t->b,
+      LLVMBuildFMul(t->b, f, LLVMConstReal(t->f32, 255.0), ""),
+      LLVMConstReal(t->f32, 0.5), "");
+   return LLVMBuildFPToUI(t->b, v, t->i32, "");
 }
 
 /* read arg-block slot k (an i64 device address) widened/narrowed to iptr */
@@ -4862,80 +5031,109 @@ emit_arg_i32(struct vp_tr *t, LLVMValueRef arg, unsigned k)
                          t->i32, "");
 }
 
-/* Fill the fragment shader's input varyings for one covered pixel.
- * The RASTER unit interpolates a fixed set of attribute planes --
- * colour (rgba) and one texcoord (uv); each FS input variable is
- * filled from one or the other by its component count: a <=2-component
- * varying is the texcoord, a wider one is the colour. This is the
- * gfx-v1 fixed-function varying mapping -- a real GPU interpolates
- * arbitrary user varyings, gfx-v1 has exactly these planes. */
-static void
-emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef flat,
-                      LLVMValueRef in_addr, LLVMValueRef px, LLVMValueRef py,
-                      LLVMValueRef dxq, LLVMValueRef dyq)
+static LLVMValueRef
+emit_load_f32(struct vp_tr *t, LLVMValueRef addr)
 {
-   /* The front end interpolates 12 scalar planes; expand_k packed the VS varyings
-    * into them in declaration order [u,v,r,g,b,a,w0..w5] (gfx_frontend_k.h). Read
-    * them back the same way: each FS input varying claims the next nc lanes, so a
-    * draw may carry any mix of varyings (a texcoord + a scalar lod, or a
-    * samplerCube textureGrad's coord + dPdx + dPdy = 9 scalars) without the planes
-    * colliding. Twelve planes are the [u,v,r,g,b,a] six plus w0..w5. */
-   static const unsigned lane[VP_RAST_MAX_PLANES] = {
-      VP_RAST_ATTR_U,  VP_RAST_ATTR_V,
-      VP_RAST_ATTR_R,  VP_RAST_ATTR_G,  VP_RAST_ATTR_B,  VP_RAST_ATTR_A,
-      VP_RAST_ATTR_W0, VP_RAST_ATTR_W1, VP_RAST_ATTR_W2,
-      VP_RAST_ATTR_W3, VP_RAST_ATTR_W4, VP_RAST_ATTR_W5 };
+   return LLVMBuildBitCast(t->b, emit_load_i32(t, addr), t->f32, "");
+}
 
-   /* Perspective recovery: setup premultiplied every colour/uv plane by 1/w and
-    * carries a separate 1/w plane, so the true attribute is interp(a/w)/interp(1/w)
-    * (gfx_setup.h). setup also folds a common power-of-2 into 1/w to keep large
-    * texcoords inside the Q7.24 range; that same divide undoes it. For a
-    * screen-aligned triangle 1/w is constant 1, so this is an exact divide by 1. */
-   LLVMValueRef rhw_f = emit_fixed_to_float(t,
-      emit_interp(t, addk(t, prim, VP_RAST_ATTR_RHW), dxq, dyq), 24);
-   LLVMValueRef nz = LLVMBuildFCmp(t->b, LLVMRealONE, rhw_f,
-                                   LLVMConstReal(t->f32, 0.0), "");
-   LLVMValueRef inv_rhw = LLVMBuildFDiv(t->b, LLVMConstReal(t->f32, 1.0),
-      LLVMBuildSelect(t->b, nz, rhw_f, LLVMConstReal(t->f32, 1.0), ""), "");
-
-   unsigned li = 0;
+/* Fill the fragment shader's input record for this lane's pixel, interpolating
+ * each input straight out of the three source VS records (rast_vary_t). The
+ * source triangle's 2DH edge planes evaluated at the pixel give its perspective-
+ * correct barycentrics beta_i = F_i / sum(F); a smooth input is sum(beta_i*a_i).
+ * noperspective weights are screen-linear, lambda_i = beta_i*w_i / sum(beta_j*w_j),
+ * and a flat input is the provoking (first) record's word, copied without
+ * arithmetic because its bits need not be a number. */
+static void
+emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef vary,
+                      LLVMValueRef in_addr, LLVMValueRef px, LLVMValueRef py)
+{
+   bool any_input = false, any_noperspective = false;
    for (unsigned i = 0; i < t->nvars; i++) {
       const nir_variable *var = t->vars[i].var;
-      if (!var || var->data.mode != nir_var_shader_in ||
-          t->vars[i].out_off < 0)
+      if (!var || var->data.mode != nir_var_shader_in || t->vars[i].src_off < 0)
          continue;
-      unsigned nc = glsl_get_components(var->type);
-      LLVMValueRef slot = addk(t, in_addr, (unsigned)t->vars[i].out_off);
-      if (var->data.location == VARYING_SLOT_POS) {
-         continue;   /* system value; written below, and claims no plane */
+      any_input = true;
+      any_noperspective |= var->data.interpolation == INTERP_MODE_NOPERSPECTIVE;
+   }
+   const bool need_w = any_noperspective || t->fs_pos_off >= 0;
+
+   LLVMValueRef beta[3] = { NULL, NULL, NULL }, lambda[3] = { NULL, NULL, NULL };
+   LLVMValueRef rec[3] = { NULL, NULL, NULL }, wsum = NULL;
+   if (any_input || need_w) {
+      LLVMValueRef xf = LLVMBuildSIToFP(t->b, px, t->f32, "vx");
+      LLVMValueRef yf = LLVMBuildSIToFP(t->b, py, t->f32, "vy");
+      LLVMValueRef f[3];
+      for (unsigned k = 0; k < 3; k++) {
+         const unsigned o = (unsigned)offsetof(rast_vary_t, bary) + k * 12u;
+         f[k] = LLVMBuildFAdd(t->b,
+            LLVMBuildFAdd(t->b,
+               LLVMBuildFMul(t->b, emit_load_f32(t, addk(t, vary, o)), xf, ""),
+               LLVMBuildFMul(t->b, emit_load_f32(t, addk(t, vary, o + 4)), yf, ""), ""),
+            emit_load_f32(t, addk(t, vary, o + 8)), "F");
       }
-      /* A flat varying is held constant over the primitive, so it is read from
-       * the words setup copied out of the provoking vertex rather than
-       * interpolated. No arithmetic is applied on the way: the value may be an
-       * integer whose float reinterpretation is a denormal, and the plane path
-       * would quantise that to zero. */
-      const bool is_flat = (var->data.interpolation == INTERP_MODE_FLAT);
-      for (unsigned c = 0; c < nc && li < VP_RAST_MAX_PLANES; c++, li++) {
-         if (is_flat) {
-            emit_store_i32(t, addk(t, slot, c * 4),
-                           emit_load_i32(t, addk(t, flat, li * 4)));
+      LLVMValueRef sum = LLVMBuildFAdd(t->b, LLVMBuildFAdd(t->b, f[0], f[1], ""),
+                                       f[2], "Fsum");
+      LLVMValueRef nz = LLVMBuildFCmp(t->b, LLVMRealONE, sum,
+                                      LLVMConstReal(t->f32, 0.0), "");
+      LLVMValueRef inv = LLVMBuildSelect(t->b, nz,
+         LLVMBuildFDiv(t->b, LLVMConstReal(t->f32, 1.0), sum, ""),
+         LLVMConstReal(t->f32, 0.0), "Finv");
+      LLVMValueRef vbase = emit_load_i32(t,
+         addk(t, vary, (unsigned)offsetof(rast_vary_t, vbase)));
+      for (unsigned k = 0; k < 3; k++) {
+         beta[k] = LLVMBuildFMul(t->b, f[k], inv, "beta");
+         LLVMValueRef idx = LLVMBuildAdd(t->b, vbase, LLVMConstInt(t->i32, k, false), "");
+         rec[k] = LLVMBuildAdd(t->b, t->fs_vsrec_base,
+            vp_to_iptr(t, LLVMBuildMul(t->b, idx, t->fs_vstride, "")), "vrec");
+      }
+      if (need_w) {
+         LLVMValueRef bw[3];
+         for (unsigned k = 0; k < 3; k++)
+            bw[k] = LLVMBuildFMul(t->b, beta[k],
+                                  emit_load_f32(t, addk(t, rec[k], 12)), "");
+         wsum = LLVMBuildFAdd(t->b, LLVMBuildFAdd(t->b, bw[0], bw[1], ""), bw[2], "wsum");
+         LLVMValueRef wnz = LLVMBuildFCmp(t->b, LLVMRealONE, wsum,
+                                          LLVMConstReal(t->f32, 0.0), "");
+         LLVMValueRef winv = LLVMBuildSelect(t->b, wnz,
+            LLVMBuildFDiv(t->b, LLVMConstReal(t->f32, 1.0), wsum, ""),
+            LLVMConstReal(t->f32, 0.0), "winv");
+         for (unsigned k = 0; k < 3; k++)
+            lambda[k] = LLVMBuildFMul(t->b, bw[k], winv, "lambda");
+      }
+   }
+
+   for (unsigned i = 0; i < t->nvars; i++) {
+      const nir_variable *var = t->vars[i].var;
+      if (!var || var->data.mode != nir_var_shader_in || t->vars[i].src_off < 0)
+         continue;
+      const unsigned nwords = glsl_bytes(var->type) / 4u;
+      LLVMValueRef dst = addk(t, in_addr, (unsigned)t->vars[i].out_off);
+      const unsigned src = (unsigned)t->vars[i].src_off;
+      for (unsigned c = 0; c < nwords; c++) {
+         if (var->data.interpolation == INTERP_MODE_FLAT) {
+            emit_store_i32(t, addk(t, dst, c * 4),
+                           emit_load_i32(t, addk(t, rec[0], src + c * 4)));
             continue;
          }
-         LLVMValueRef q = emit_interp(t, addk(t, prim, lane[li]), dxq, dyq);
-         LLVMValueRef f = LLVMBuildFMul(t->b, emit_fixed_to_float(t, q, 24),
-                                        inv_rhw, "");
-         emit_store_i32(t, addk(t, slot, c * 4),
-                        LLVMBuildBitCast(t->b, f, t->i32, ""));
+         LLVMValueRef *wt = var->data.interpolation == INTERP_MODE_NOPERSPECTIVE
+                          ? lambda : beta;
+         LLVMValueRef v = NULL;
+         for (unsigned k = 0; k < 3; k++) {
+            LLVMValueRef term = LLVMBuildFMul(t->b, wt[k],
+               emit_load_f32(t, addk(t, rec[k], src + c * 4)), "");
+            v = v ? LLVMBuildFAdd(t->b, v, term, "") : term;
+         }
+         emit_store_i32(t, addk(t, dst, c * 4),
+                        LLVMBuildBitCast(t->b, v, t->i32, ""));
       }
    }
 
    /* gl_FragCoord. x,y are the pixel CENTRE, which is the sample position the
     * whole pipeline shades at. z is the same fixed-function depth plane the
     * merger and the early-Z read, so a shader comparing gl_FragCoord.z against
-    * what it wrote sees one value, not two. w is 1/w_clip: the rhw plane
-    * interpolates that directly, but setup premultiplied it by a normalization
-    * factor that cancels in a varying's interp(a*rhw)/interp(rhw) and does NOT
-    * cancel here, so it is divided back out. */
+    * what it wrote sees one value, not two. w is 1/w_clip, w_clip being
+    * interpolated like any perspective-correct attribute. */
    if (t->fs_pos_off >= 0) {
       LLVMValueRef slot = addk(t, in_addr, (unsigned)t->fs_pos_off);
       LLVMValueRef half = LLVMConstReal(t->f32, 0.5);
@@ -4965,12 +5163,11 @@ emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef flat,
          LLVMBuildUIToFP(t->b, zsat, t->f32, ""),
          LLVMConstReal(t->f32, (double)0xffffff), "fcz");
 
-      LLVMValueRef scale = LLVMBuildBitCast(t->b,
-         emit_load_i32(t, addk(t, prim, VP_RAST_PRIM_RHW_SCALE)), t->f32, "");
-      LLVMValueRef snz = LLVMBuildFCmp(t->b, LLVMRealONE, scale,
+      LLVMValueRef wnz = LLVMBuildFCmp(t->b, LLVMRealONE, wsum,
                                        LLVMConstReal(t->f32, 0.0), "");
-      LLVMValueRef wf = LLVMBuildFDiv(t->b, rhw_f,
-         LLVMBuildSelect(t->b, snz, scale, LLVMConstReal(t->f32, 1.0), ""), "fcw");
+      LLVMValueRef wf = LLVMBuildSelect(t->b, wnz,
+         LLVMBuildFDiv(t->b, LLVMConstReal(t->f32, 1.0), wsum, ""),
+         LLVMConstReal(t->f32, 0.0), "fcw");
 
       emit_store_i32(t, addk(t, slot, 0),
                      LLVMBuildBitCast(t->b, xf, t->i32, ""));
@@ -4991,57 +5188,8 @@ emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef flat,
             emit_load_i32(t, addk(t, prim, VP_RAST_PRIM_FACING)),
             LLVMConstInt(t->i32, 0, false), ""),
          t->i32, "frontfacing"));
-}
-
-/* Source of a covered quad's per-corner edge (barycentric) values, the one
- * thing that differs between the two raster variants: the HW path recomputes
- * them in-shader from the primitive's edge planes (P2 dropped the per-corner
- * bcoord payload from the frag window — it now carries only {pos_mask, pid}); the
- * SW path reads them from a resident gfx_rast_quad_t in memory (`quad_addr`,
- * words 1+axis*4+corner, pos_mask is word 0). `from_window` selects the HW path;
- * otherwise `quad_addr` is the SW source. */
-struct vp_bc_src {
-   bool         from_window;  /* HW: recompute from the primitive's edge planes */
-   LLVMValueRef quad_addr;    /* SW: iptr address of the gfx_rast_quad_t */
-   LLVMValueRef sub;          /* SW: this lane's corner within that quad (0..3) */
-   unsigned     bcoord_word0; /* SW: word index of bcoords[0] in that record --
-                               * 1 single-sample, 5 multisample (the wider record
-                               * carries sample_masks[4] between the two) */
-   LLVMValueRef sample_mask;  /* SW multisample: this corner's per-sample coverage
-                               * (bit k = sample k). NULL on every single-sample
-                               * path, and on the fixed-function path, which has no
-                               * per-sample coverage to give. */
-};
-
-/* Edge value F[axis] at this lane's pixel, as a float (fixed_t<16> raw).
- * HW path: recompute F = ex*px + ey*py + ez from the primitive's edge plane
- * {x,y,z} (Q16.16 at `prim` + axis*12) — a 32-bit integer MAC bit-identical to the
- * raster HW bcoord and the native FS (vx_graphics.h). SW path reads the corner the
- * walk already computed, and ignores prim/px/py. */
-static LLVMValueRef
-emit_bc(struct vp_tr *t, const struct vp_bc_src *bc, LLVMValueRef prim,
-        LLVMValueRef px, LLVMValueRef py, unsigned axis)
-{
-   LLVMValueRef raw;
-   if (bc->from_window) {
-      LLVMValueRef ex = emit_load_i32(t, addk(t, prim, axis * 12 + 0));
-      LLVMValueRef ey = emit_load_i32(t, addk(t, prim, axis * 12 + 4));
-      LLVMValueRef ez = emit_load_i32(t, addk(t, prim, axis * 12 + 8));
-      raw = LLVMBuildAdd(t->b,
-         LLVMBuildAdd(t->b, LLVMBuildMul(t->b, ex, px, ""),
-                            LLVMBuildMul(t->b, ey, py, ""), ""), ez, "bcraw");
-   } else {
-      /* bcoords[axis*4+corner], at bcoord_word0 + .. in the quad record (word 1
-       * single-sample, word 5 multisample). The corner is this lane's sub, a
-       * runtime value, so index it dynamically. */
-      LLVMValueRef off = LLVMBuildShl(t->b,
-         LLVMBuildAdd(t->b, bc->sub,
-            LLVMConstInt(t->i32, bc->bcoord_word0 + axis * 4, false), ""),
-         LLVMConstInt(t->i32, 2, false), "bcoff");
-      raw = emit_load_i32(t,
-         LLVMBuildAdd(t->b, bc->quad_addr, vp_to_iptr(t, off), ""));
-   }
-   return emit_fixed_to_float(t, raw, 16);
+   emit_store_i32(t, addk(t, in_addr, t->fs_sysval_off + 4u),
+                  t->view_index ? t->view_index : LLVMConstInt(t->i32, 0, false));
 }
 
 /* Unpack the OM aperture geometry from the FS arg block (GFX_FS_ARG_APERTURE):
@@ -5071,47 +5219,43 @@ emit_om_aperture_load(struct vp_tr *t, LLVMValueRef arg)
       LLVMBuildLShr(t->b, w, LLVMConstInt(t->i32, 16, false), ""), m8, "ap_shift");
 }
 
+/* This primitive's rast_vary_t, indexed by the same id as its primitive record. */
+static LLVMValueRef
+emit_vary_rec(struct vp_tr *t, LLVMValueRef pid)
+{
+   return LLVMBuildAdd(t->b, t->fs_vary_base,
+      vp_to_iptr(t, LLVMBuildMul(t->b, pid,
+         LLVMConstInt(t->i32, sizeof(rast_vary_t), false), "")), "vary");
+}
+
 /* Shade ONE pixel — this lane's. STRAIGHT-LINE by design, like the native FS: a
  * lane the primitive misses is a helper invocation, so it runs the shader anyway
  * (its covered neighbours in the quad may shuffle a value out of it for a
  * derivative) and `cov` — never the thread mask — is what withholds its export.
- * Shared by both raster wrappers; `bc` selects the edge-value source. */
+ * Shared by both raster wrappers. `sample_mask` is the corner's per-sample
+ * coverage on the SW multisample path, NULL everywhere else. */
 static void
 emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
                  LLVMValueRef fs_main, LLVMTypeRef fs_main_ty,
-                 LLVMValueRef prim, LLVMValueRef flat,
+                 LLVMValueRef prim, LLVMValueRef vary,
                  LLVMValueRef in_scr, LLVMValueRef out_scr,
                  LLVMValueRef in_addr, LLVMValueRef out_addr,
                  LLVMValueRef texstate_ptr, LLVMValueRef omstate_ptr,
                  LLVMValueRef desc_ptr, LLVMValueRef mrt_ptr,
                  LLVMValueRef mrt_colors_addr, LLVMValueRef live,
                  LLVMValueRef pxc, LLVMValueRef pyc, LLVMValueRef cov,
-                 const struct vp_bc_src *bc)
+                 LLVMValueRef sample_mask)
 {
-   /* A colour attachment is 2D, so there is no cube face to select. */
-   LLVMValueRef face = LLVMConstInt(t->i32, 0, false);
+   /* The primitive's facing (0 = front, 1 = back): selects the two-sided
+    * stencil state the merger applies. */
+   LLVMValueRef face = LLVMBuildZExt(t->b,
+      LLVMBuildICmp(t->b, LLVMIntNE,
+         emit_load_i32(t, addk(t, prim, VP_RAST_PRIM_FACING)),
+         LLVMConstInt(t->i32, 0, false), ""),
+      t->i32, "face");
 
    {
-      /* barycentric gradient: dx = F0/(F0+F1+F2), dy = F1/sum, quantized to
-       * Q7.24 exactly like the native FS's FloatA(recip * F0) -- the f32
-       * product truncated toward zero. All downstream interpolation is then
-       * integer fixed24, bit-identical to the native kernel. */
-      LLVMValueRef f0 = emit_bc(t, bc, prim, pxc, pyc, 0);
-      LLVMValueRef f1 = emit_bc(t, bc, prim, pxc, pyc, 1);
-      LLVMValueRef f2 = emit_bc(t, bc, prim, pxc, pyc, 2);
-      LLVMValueRef sum = LLVMBuildFAdd(t->b,
-         LLVMBuildFAdd(t->b, f0, f1, ""), f2, "");
-      LLVMValueRef recip = LLVMBuildFDiv(t->b,
-         LLVMConstReal(t->f32, 1.0), sum, "recip");
-      LLVMValueRef k24 = LLVMConstReal(t->f32, 16777216.0);
-      LLVMValueRef dxq = LLVMBuildFPToSI(t->b, LLVMBuildFMul(t->b,
-         LLVMBuildFMul(t->b, recip, f0, ""), k24, ""), t->i32, "dxq");
-      LLVMValueRef dyq = LLVMBuildFPToSI(t->b, LLVMBuildFMul(t->b,
-         LLVMBuildFMul(t->b, recip, f1, ""), k24, ""), t->i32, "dyq");
-
-      /* interpolate the RASTER attribute planes into the FS input
-       * varyings (colour and/or texcoord, by declaration). */
-      emit_fs_fill_varyings(t, prim, flat, in_addr, pxc, pyc, dxq, dyq);
+      emit_fs_fill_varyings(t, prim, vary, in_addr, pxc, pyc);
 
       /* run the programmable fragment shader (3rd arg = SW texstate table,
        * 4th = resident FS descriptor table, 5th = the discard/demote flag). A
@@ -5209,7 +5353,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
        * read. A kernel built for multisample whose source cannot feed it is a
        * translator bug, not a runtime case -- bail rather than silently emit the
        * single-sample arm and render subtly wrong coverage. */
-      const bool msaa = t->fs_samples > 1 && bc->sample_mask && t->sw_om;
+      const bool msaa = t->fs_samples > 1 && sample_mask && t->sw_om;
       if (t->fs_samples > 1 && !msaa) {
          mesa_logw("vortexpipe: multisample FS variant lacks a per-sample "
                    "coverage source or a software merger; runs on llvmpipe");
@@ -5225,7 +5369,48 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          VP_FAIL(t);
       }
 
-      if (msaa && num_color <= 1) {
+      if (t->fs_wide_mask) {
+         /* A pass with a wide attachment merges through the lane ABI: a wide
+          * target hands over its four raw output lanes (float bits, or the
+          * integers of an integer target), any other target its packed word in
+          * lane 0, so the 8-bit merge it gets is the one it would get anyway. */
+         for (unsigned rt = 0; rt < num_color && rt < GFX_OM_MAX_RT; rt++) {
+            if ((t->fs_wide_mask >> rt) & 1u) {
+               for (unsigned c = 0; c < 4; c++) {
+                  emit_store_i32(t, addk(t, mrt_colors_addr, rt * 16 + c * 4),
+                                 emit_load_i32(t, addk(t, out_addr, rt * 16 + c * 4)));
+               }
+            } else {
+               emit_store_i32(t, addk(t, mrt_colors_addr, rt * 16), rgba_rt[rt]);
+            }
+         }
+         LLVMValueRef lanes_ptr = LLVMBuildIntToPtr(t->b, mrt_colors_addr,
+                                                    t->ptr, "lanes");
+         if (num_color > 1) {
+            LLVMTypeRef params[9] = { t->ptr, t->ptr, t->i32, t->i32, t->i32,
+                                      t->i32, t->i32, t->ptr, t->i32 };
+            LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
+                                               params, 9, false);
+            LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_mrt_wide_sw");
+            if (!ofn)
+               ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_mrt_wide_sw", fty);
+            LLVMValueRef a[9] = { omstate_ptr, mrt_ptr,
+                                  LLVMConstInt(t->i32, num_color, false),
+                                  cov, pxc, pyc, face, lanes_ptr, depth_i };
+            LLVMBuildCall2(t->b, fty, ofn, a, 9, "");
+         } else {
+            LLVMTypeRef params[7] = { t->ptr, t->i32, t->i32, t->i32, t->i32,
+                                      t->ptr, t->i32 };
+            LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
+                                               params, 7, false);
+            LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_wide_sw");
+            if (!ofn)
+               ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_wide_sw", fty);
+            LLVMValueRef a[7] = { omstate_ptr, cov, pxc, pyc, face, lanes_ptr,
+                                  depth_i };
+            LLVMBuildCall2(t->b, fty, ofn, a, 7, "");
+         }
+      } else if (msaa && num_color <= 1) {
          /* Per-sample merge: gfx_om_fragment_msaa_sw(omstate, samples,
           * sample_mask, px, py, face, colour, depth). `cov` was already folded
           * with the shader's discard flag above, so gating the whole mask on it
@@ -5236,7 +5421,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          LLVMValueRef mask_live = LLVMBuildSelect(t->b,
             LLVMBuildICmp(t->b, LLVMIntNE, cov,
                           LLVMConstInt(t->i32, 0, false), ""),
-            bc->sample_mask, LLVMConstInt(t->i32, 0, false), "smask_live");
+            sample_mask, LLVMConstInt(t->i32, 0, false), "smask_live");
          LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32,
                                    t->i32, t->i32, t->i32 };
          LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
@@ -5342,7 +5527,10 @@ emit_fs_wrapper(struct vp_tr *t, LLVMValueRef fs_main, LLVMTypeRef fs_main_ty)
     * DCRs, so the kernel only needs the primitive buffer (arg[0]). */
    LLVMPositionBuilderAtEnd(t->b, entry);
    LLVMValueRef prim_base = emit_arg_i32(t, arg, 0);
-   LLVMValueRef flat_base = emit_arg_i32(t, arg, GFX_FS_ARG_FLAT);
+   t->fs_vary_base  = emit_arg_i32(t, arg, GFX_FS_ARG_VARY);
+   t->fs_vsrec_base = emit_arg_i32(t, arg, GFX_FS_ARG_VSREC);
+   t->fs_vstride    = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_VSTRIDE));
+   t->view_index = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_VIEW));
    /* arg[1] is the resident gfx_sw_texstate_t[] device address (host-filled for
     * any textured draw). The SW sampler reads the whole descriptor; the HW-tex FS
     * reads only logdim from it to compute the mip LOD. Untextured draws leave
@@ -5368,18 +5556,21 @@ emit_fs_wrapper(struct vp_tr *t, LLVMValueRef fs_main, LLVMTypeRef fs_main_ty)
    LLVMValueRef mrt_ptr = LLVMConstNull(t->ptr);
    LLVMValueRef mrt_colors_addr = LLVMConstNull(t->iptr);
    unsigned nrt = t->fs_num_color ? t->fs_num_color : 1;
-   LLVMValueRef in_scr  = LLVMBuildAlloca(t->b, LLVMArrayType(t->i32, VP_FS_IN_WORDS),
+   LLVMValueRef in_scr  = LLVMBuildAlloca(t->b, LLVMArrayType(t->i32, t->fs_in_words),
                                           "fs_in");
    LLVMValueRef out_scr = LLVMBuildAlloca(t->b,
       LLVMArrayType(t->i32, t->fs_out_words ? t->fs_out_words : 4), "fs_out");
    LLVMValueRef in_addr  = LLVMBuildPtrToInt(t->b, in_scr,  t->iptr, "");
    LLVMValueRef out_addr = LLVMBuildPtrToInt(t->b, out_scr, t->iptr, "");
    LLVMValueRef live     = LLVMBuildAlloca(t->b, t->i32, "fs_live");
-   if (t->sw_om && nrt > 1) {
-      mrt_ptr = LLVMBuildIntToPtr(t->b, emit_arg_i32(t, arg, GFX_FS_ARG_MRT),
-                                  t->ptr, "mrt");
+   if (t->sw_om && (nrt > 1 || t->fs_wide_mask)) {
+      if (nrt > 1) {
+         mrt_ptr = LLVMBuildIntToPtr(t->b, emit_arg_i32(t, arg, GFX_FS_ARG_MRT),
+                                     t->ptr, "mrt");
+      }
+      /* A wide pass hands the merger four lanes per attachment. */
       LLVMValueRef col_scr = LLVMBuildAlloca(t->b,
-         LLVMArrayType(t->i32, nrt), "fs_colors");
+         LLVMArrayType(t->i32, t->fs_wide_mask ? nrt * 4u : nrt), "fs_colors");
       mrt_colors_addr = LLVMBuildPtrToInt(t->b, col_scr, t->iptr, "");
    }
 
@@ -5400,19 +5591,10 @@ emit_fs_wrapper(struct vp_tr *t, LLVMValueRef fs_main, LLVMTypeRef fs_main_ty)
       LLVMConstInt(t->i32, VP_RAST_PRIM_STRIDE, false), "");
    LLVMValueRef prim = LLVMBuildAdd(t->b, prim_base,
                                     vp_to_iptr(t, poff), "prim");
-   /* The provoking vertex's flat words for this primitive, in a side array the
-    * front end fills in step with the primitive buffer and indexed by the same
-    * id. Zero when nothing bound declares a flat input, and then never read. */
-   LLVMValueRef flat = LLVMBuildAdd(t->b, flat_base,
-      vp_to_iptr(t, LLVMBuildMul(t->b, pid,
-         LLVMConstInt(t->i32, GFX_FS_FLAT_WORDS * 4u, false), "")), "flat");
-
-   /* HW raster: edge values are recomputed in-shader from prim[pid]'s edge planes
-    * (the window carries only pos + pid; P2 dropped the bcoord payload). */
-   struct vp_bc_src bc = { .from_window = true, .quad_addr = NULL, .sub = NULL };
-   emit_shade_pixel(t, fn, fs_main, fs_main_ty, prim, flat, in_scr, out_scr,
+   LLVMValueRef vary = emit_vary_rec(t, pid);
+   emit_shade_pixel(t, fn, fs_main, fs_main_ty, prim, vary, in_scr, out_scr,
                     in_addr, out_addr, texstate_ptr, omstate_ptr, desc_ptr,
-                    mrt_ptr, mrt_colors_addr, live, px, py, cov, &bc);
+                    mrt_ptr, mrt_colors_addr, live, px, py, cov, NULL);
 
    LLVMBuildRetVoid(t->b);
    return fn;
@@ -5490,7 +5672,10 @@ emit_fs_wrapper_sw_raster(struct vp_tr *t, LLVMValueRef fs_main,
     * mem2reg promotes the loop induction; no hand-built phi). */
    LLVMPositionBuilderAtEnd(t->b, entry);
    LLVMValueRef prim_base = emit_arg_i32(t, arg, 0);
-   LLVMValueRef flat_base = emit_arg_i32(t, arg, GFX_FS_ARG_FLAT);
+   t->fs_vary_base  = emit_arg_i32(t, arg, GFX_FS_ARG_VARY);
+   t->fs_vsrec_base = emit_arg_i32(t, arg, GFX_FS_ARG_VSREC);
+   t->fs_vstride    = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_VSTRIDE));
+   t->view_index = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_VIEW));
    /* arg[1] = resident texstate for any textured draw (HW-tex reads logdim from
     * it for the mip LOD, SW sampler reads all of it); zero + unused if untextured. */
    LLVMValueRef texstate_ptr = LLVMBuildIntToPtr(t->b,
@@ -5519,14 +5704,17 @@ emit_fs_wrapper_sw_raster(struct vp_tr *t, LLVMValueRef fs_main,
    LLVMValueRef mrt_ptr = LLVMConstNull(t->ptr);
    LLVMValueRef mrt_colors_addr = LLVMConstNull(t->iptr);
    unsigned nrt = t->fs_num_color ? t->fs_num_color : 1;
-   LLVMValueRef in_scr  = LLVMBuildAlloca(t->b, LLVMArrayType(t->i32, VP_FS_IN_WORDS), "fs_in");
+   LLVMValueRef in_scr  = LLVMBuildAlloca(t->b, LLVMArrayType(t->i32, t->fs_in_words), "fs_in");
    LLVMValueRef out_scr = LLVMBuildAlloca(t->b,
       LLVMArrayType(t->i32, t->fs_out_words ? t->fs_out_words : 4), "fs_out");
-   if (t->sw_om && nrt > 1) {
-      mrt_ptr = LLVMBuildIntToPtr(t->b, emit_arg_i32(t, arg, GFX_FS_ARG_MRT),
-                                  t->ptr, "mrt");
+   if (t->sw_om && (nrt > 1 || t->fs_wide_mask)) {
+      if (nrt > 1) {
+         mrt_ptr = LLVMBuildIntToPtr(t->b, emit_arg_i32(t, arg, GFX_FS_ARG_MRT),
+                                     t->ptr, "mrt");
+      }
+      /* A wide pass hands the merger four lanes per attachment. */
       LLVMValueRef col_scr = LLVMBuildAlloca(t->b,
-         LLVMArrayType(t->i32, nrt), "fs_colors");
+         LLVMArrayType(t->i32, t->fs_wide_mask ? nrt * 4u : nrt), "fs_colors");
       mrt_colors_addr = LLVMBuildPtrToInt(t->b, col_scr, t->iptr, "");
    }
    /* Multisample quads carry per-sample coverage, so their record is wider and
@@ -5583,9 +5771,7 @@ emit_fs_wrapper_sw_raster(struct vp_tr *t, LLVMValueRef fs_main,
    LLVMValueRef poff = LLVMBuildMul(t->b, pid,
       LLVMConstInt(t->i32, VP_RAST_PRIM_STRIDE, false), "");
    LLVMValueRef prim = LLVMBuildAdd(t->b, prim_base, vp_to_iptr(t, poff), "prim");
-   LLVMValueRef flat = LLVMBuildAdd(t->b, flat_base,
-      vp_to_iptr(t, LLVMBuildMul(t->b, pid,
-         LLVMConstInt(t->i32, GFX_FS_FLAT_WORDS * 4u, false), "")), "flat");
+   LLVMValueRef vary = emit_vary_rec(t, pid);
    /* The walk confines coverage to a rect, not an extent: left and top are
     * separate parameters because a scissored sub-rectangle has a non-zero
     * origin. The arg block carries only the extent today, so the origin is the
@@ -5689,13 +5875,9 @@ emit_fs_wrapper_sw_raster(struct vp_tr *t, LLVMValueRef fs_main,
          LLVMBuildLShr(t->b, pos_mask, sub, ""), one, "cov");
    }
 
-   struct vp_bc_src bc = { .from_window = false, .quad_addr = quad_addr,
-                           .sub = sub,
-                           .bcoord_word0 = ms ? 5u : 1u,
-                           .sample_mask = smask };
-   emit_shade_pixel(t, fn, fs_main, fs_main_ty, prim, flat, in_scr, out_scr,
+   emit_shade_pixel(t, fn, fs_main, fs_main_ty, prim, vary, in_scr, out_scr,
                     in_addr, out_addr, texstate_ptr, omstate_ptr, desc_ptr,
-                    mrt_ptr, mrt_colors_addr, live, px, py, cov, &bc);
+                    mrt_ptr, mrt_colors_addr, live, px, py, cov, smask);
    /* builder is now at emit_shade_pixel's trailing fall-through block. */
    LLVMBuildBr(t->b, qinc);
 
@@ -5719,7 +5901,7 @@ bool
 vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
                struct vp_vs_layout *out_vs,
                const struct vp_sw_routing *routing,
-               unsigned samples, uint8_t bgra_mask)
+               unsigned samples, uint8_t bgra_mask, uint8_t wide_mask)
 {
    if (out_ir)
       *out_ir = NULL;
@@ -5752,21 +5934,9 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
     * and the bound to compare it against is whatever that stage can address. */
    const unsigned max_cbuf = vp_descriptors_max_cbuf(nir);
 
-   if (nir->info.stage == MESA_SHADER_COMPUTE) {
-      /* Compute's argument block carries set 0's blob and has no slot for a
-       * second, and no table to index either. Refusing matters more than it
-       * looks -- two sets number their bindings from zero independently, so a
-       * set-1 descriptor carries the same offset as its set-0 counterpart, and
-       * the launch relocation would rewrite one on top of the other rather than
-       * merely miss it. */
-      if (max_cbuf > VP_CBUF_SET0) {
-         mesa_logw("vortexpipe: compute shader reaches a descriptor set other "
-                   "than set 0, which the launch argument block has no slot for");
-         return false;
-      }
-   } else if (max_cbuf >= GFX_FS_DESC_SLOTS) {
-      /* The vertex and fragment stages read their blob bases from a resident
-       * table of GFX_FS_DESC_SLOTS entries, indexed by the shader with no bound
+   if (max_cbuf >= GFX_FS_DESC_SLOTS) {
+      /* Every stage reads its blob bases from a resident table of
+       * GFX_FS_DESC_SLOTS entries, indexed by the shader with no bound
        * check of its own -- an index past the end is loaded as readily as one
        * inside, and whatever follows the table is dereferenced as a
        * constant-buffer base. The host side is sized to match and simply never
@@ -5785,6 +5955,7 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
    t.sw_tex    = (t.is_fs && routing && routing->sw_tex);
    t.sw_om     = (t.is_fs && routing && routing->sw_om);
    t.sw_raster = (t.is_fs && routing && routing->sw_raster);
+   t.fs_bindless_tex = t.is_fs && vp_nir_fs_bindless_tex(nir);
    /* Samples per pixel this kernel is built for. Above 1 the merge is per-sample
     * and the coverage the rasterizer hands over is a sample mask rather than a
     * single bit, so it changes what is emitted, not just what is passed in. */
@@ -5794,6 +5965,7 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
     * so the order the shader packs is the order that reaches memory -- and the
     * targets of one draw need not agree, so this is a mask. */
    t.fs_bgra_mask = t.is_fs ? bgra_mask : 0u;
+   t.fs_wide_mask = (t.is_fs && routing && routing->sw_om) ? wide_mask : 0u;
    t.ctx   = LLVMContextCreate();
    t.mod   = LLVMModuleCreateWithNameInContext("vortex_shader", t.ctx);
    LLVMSetTarget(t.mod, vp_target_triple());
@@ -5926,7 +6098,7 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
        * path, byte-identical to the pre-instancing ABI), slot 4 = base instance
        * (gl_BaseInstance). Thread gid maps to instance = gid / vpi and the
        * in-instance vertex vert = gid % vpi. The VS output slot stays the
-       * sequential gid so expand_k reads the records densely; only the vid that
+       * sequential gid so setup_k reads the records densely; only the vid that
        * drives gl_VertexIndex / attribute fetch and the per-instance index-buffer
        * lookup use vert. */
       LLVMValueRef gid   = t.vid;                       /* sequential global id */
@@ -5945,6 +6117,18 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
       LLVMValueRef bvp   = LLVMBuildGEP2(t.b, t.i64, t.arg, &five, 1, "");
       LLVMValueRef bv64  = LLVMBuildLoad2(t.b, t.i64, bvp, "basevert64");
       t.base_vertex      = LLVMBuildTrunc(t.b, bv64, t.i32, "basevert");
+      LLVMValueRef vwi   = LLVMConstInt(t.i32, VP_ARG_VS_VIEW, false);
+      t.view_index = LLVMBuildTrunc(t.b,
+         LLVMBuildLoad2(t.b, t.i64, LLVMBuildGEP2(t.b, t.i64, t.arg, &vwi, 1, ""),
+                        "view64"), t.i32, "view");
+      LLVMValueRef dri   = LLVMConstInt(t.i32, VP_ARG_VS_DRAWID, false);
+      t.draw_id = LLVMBuildTrunc(t.b,
+         LLVMBuildLoad2(t.b, t.i64, LLVMBuildGEP2(t.b, t.i64, t.arg, &dri, 1, ""),
+                        "drawid64"), t.i32, "drawid");
+      LLVMValueRef fvi   = LLVMConstInt(t.i32, VP_ARG_VS_FIRSTVTX, false);
+      t.first_vertex = LLVMBuildTrunc(t.b,
+         LLVMBuildLoad2(t.b, t.i64, LLVMBuildGEP2(t.b, t.i64, t.arg, &fvi, 1, ""),
+                        "firstvtx64"), t.i32, "firstvtx");
       LLVMValueRef vpi_is0   = LLVMBuildICmp(t.b, LLVMIntEQ, vpi,
                                              LLVMConstInt(t.i32, 0, false), "vpi0");
       /* guard the div/rem against a zero divisor on the non-instanced fast path */
@@ -5979,17 +6163,18 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
       t.vid = vphi;
 
       /* Every arg-block slot this stage reads is resolved above, so t.arg can
-       * now be repointed at the VS constant-buffer table (VP_ARG_VS_DESC). The
+       * now be repointed at the VS constant-buffer table (VP_ARG_DESC). The
        * shared load_ubo / load_ssbo / load_push_constant lowering indexes t.arg
        * by constant-buffer index, exactly as the fragment stage does; slots 0-4
        * carry vertex meanings, so reading the arg block directly would return
        * the attribute table's address for a UBO and the output buffer's for a
        * push constant. vp_raster_draw always supplies the table (zero-filled
        * when the VS binds nothing), so this never yields a null t.arg. */
-      LLVMValueRef dsc   = LLVMConstInt(t.i32, VP_ARG_VS_DESC, false);
+      LLVMValueRef dsc   = LLVMConstInt(t.i32, VP_ARG_DESC, false);
       LLVMValueRef dscp  = LLVMBuildGEP2(t.b, t.i64, t.arg, &dsc, 1, "");
       LLVMValueRef dsc64 = LLVMBuildLoad2(t.b, t.i64, dscp, "vsdesc64");
       t.arg = LLVMBuildIntToPtr(t.b, dsc64, t.ptr, "vsdesc");
+      t.cbuf = t.arg;
    }
 
    /* Fragment-shader prologue: assign varying/output slots. fs_main's
@@ -6009,14 +6194,26 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
        * block. Null-safe: a descriptor-free FS never emits those intrinsics. */
       t.arg = LLVMGetParam(fn, 3);
       LLVMSetValueName2(t.arg, "desc", 4);
+      t.cbuf = t.arg;
    }
 
    /* Compute-shader prologue: the workgroup's shared-memory base, read
     * once so load/store_shared can address it. CSR-read is i32; widen
     * to iptr so address arithmetic against it has matching widths. */
-   if (!t.is_vs && !t.is_fs)
+   if (!t.is_vs && !t.is_fs) {
       t.lmem_base = vp_to_iptr(&t,
          emit_csr_read(&t, VX_CSR_CTA_LMEM_ADDR, "lmem"));
+      /* Its constant buffers -- push constants and every descriptor set's blob
+       * -- arrive as a table at arg[VP_ARG_DESC], as the vertex stage's do. */
+      LLVMValueRef dsi = LLVMConstInt(t.i32, VP_ARG_DESC, false);
+      t.cbuf = LLVMBuildIntToPtr(t.b,
+         LLVMBuildLoad2(t.b, t.i64, LLVMBuildGEP2(t.b, t.i64, t.arg, &dsi, 1, ""),
+                        "cbuftab64"), t.ptr, "cbuftab");
+      LLVMValueRef bdi = LLVMConstInt(t.i32, VP_ARG_BDA, false);
+      t.bda_table = LLVMBuildIntToPtr(t.b,
+         LLVMBuildLoad2(t.b, t.i64, LLVMBuildGEP2(t.b, t.i64, t.arg, &bdi, 1, ""),
+                        "bdatab64"), t.ptr, "bdatab");
+   }
 
    nir_foreach_function_impl(impl, nir) {
       t.nval = impl->ssa_alloc;
@@ -6144,6 +6341,39 @@ vp_desc_addr_offset(nir_def *def, unsigned *cbuf_index)
       }
    }
    return -1;
+}
+
+/* Does the fragment shader sample more than one texture? Every texture op names
+ * its texture by a bindless handle; one that cannot be resolved to a fixed
+ * descriptor counts as many. */
+bool
+vp_nir_fs_bindless_tex(struct nir_shader *nir)
+{
+   int first_off = -1;
+   unsigned first_cbuf = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            const int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+            if (idx < 0)
+               continue;
+            unsigned cbuf = 0;
+            const int off = vp_desc_addr_offset(tex->src[idx].src.ssa, &cbuf);
+            if (off < 0)
+               return true;
+            if (first_off < 0) {
+               first_off = off;
+               first_cbuf = cbuf;
+            } else if (off != first_off || cbuf != first_cbuf) {
+               return true;
+            }
+         }
+      }
+   }
+   return false;
 }
 
 /* Record the distinct descriptors a shader touches, up to `cap`, and return how
@@ -6308,6 +6538,54 @@ vp_nir_uses_tex(struct nir_shader *nir)
       nir_foreach_block(blk, impl) {
          nir_foreach_instr(instr, blk) {
             if (instr->type == nir_instr_type_tex)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* Does the shader access global memory (a buffer device address)? */
+bool
+vp_nir_uses_global(struct nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_load_global:
+            case nir_intrinsic_load_global_constant:
+            case nir_intrinsic_store_global:
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+/* Does the shader call into the gfx_sw ABI: a texture sample, or a load from an
+ * image whose format it does not know (decoded by gfx_image_load_sw)? */
+bool
+vp_nir_uses_sw_abi(struct nir_shader *nir)
+{
+   if (vp_nir_uses_tex(nir))
+      return true;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if ((in->intrinsic == nir_intrinsic_image_load ||
+                 in->intrinsic == nir_intrinsic_bindless_image_load) &&
+                nir_intrinsic_format(in) == PIPE_FORMAT_NONE)
                return true;
          }
       }

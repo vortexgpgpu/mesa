@@ -25,6 +25,8 @@ struct pipe_screen;
 #include "vp_nir_to_llvm.h"      /* struct vp_vs_layout */
 #include "gfx_fs_desc_abi.h"     /* GFX_FS_DESC_SLOTS */
 #include "gfx_sw_abi.h"          /* gfx_sw_texstate_t */
+#include "gfx_frontend_abi.h"    /* blit_arg_t */
+#include "vp_launch.h"           /* struct vp_tex_heap */
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,12 +42,15 @@ extern "C" {
 struct vp_fs_consts {
    const void *data[GFX_FS_DESC_SLOTS];
    uint32_t    size[GFX_FS_DESC_SLOTS];
-   /* set-0 descriptors living inside the descriptor blob at data[1] (their
+   /* descriptors living inside the descriptor blobs in data[] (their
     * byte offsets + kinds from vp_scan_descriptors). vp_raster relocates each
     * buffer descriptor's lp_jit_buffer.ptr host->device so the FS's UBO/SSBO
     * dereference resolves on device. NULL/0 = no descriptors (push-only). */
    const struct vp_desc *descs;
    uint32_t              num_descs;
+   /* Per blob: the bindless SW-sampler descriptors of its sampled images, for a
+    * fragment shader that samples more than one texture (count 0 otherwise). */
+   struct vp_tex_heap    heap[GFX_FS_DESC_SLOTS];
 };
 
 /* The vertex-buffer geometry feeding the VS stage (defined in vp_launch.h). */
@@ -159,16 +164,16 @@ void vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev,
 /* Run the WHOLE draw as one device-orchestrated command: the vertex shader
  * `vs_vxbin` is stage 0 of the draw program (linked at VP_STARTUP_VS so it
  * co-resides with the FS + front end), so its transformed output is consumed
- * by the on-device front end (expand_k) with no host round-trip — the VS no
+ * by the on-device front end (setup_k) with no host round-trip — the VS no
  * longer runs as a separate host-blocking launch. The hardware RASTER unit
  * walks the binned primitives and `fs_vxbin` shades them; the OM unit
  * depth-tests, blends and writes the colour buffer.
  *
  *   vs_vxbin      the compiled vertex shader; launched as stage 0, one thread
- *                 per vertex, writing layout->stride-byte records expand_k
+ *                 per vertex, writing layout->stride-byte records setup_k
  *                 consumes. VS->setup->bin->FF->FS is one OP_DRAW.
  *   vertex_count  vertices in the draw (3 per triangle).
- *   layout        VS output record layout (stride + varyings) for expand_k.
+ *   layout        VS output record layout (stride + slots) for setup_k and the FS.
  *   vin           vertex-buffer geometry the VS fetches inputs from, or NULL
  *                 for a self-contained VS (gl_VertexIndex only).
  *   color         a width*height R8G8B8A8 host buffer -- on entry the
@@ -178,6 +183,10 @@ void vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev,
  *                 untextured draw.
  *   cull_mode     device SETUP_CULL_* face-cull mode (0 = none / two-sided),
  *                 translated from the bound rasterizer state.
+ *   front_face    device SETUP_FRONT_* winding that is front-facing.
+ *   view_index    gl_ViewIndex of this draw (the multiview view, else 0).
+ *   draw_id       gl_DrawID of this draw within its multi-draw or indirect command.
+ *   first_vertex_param  gl_BaseVertex: firstVertex, or vertexOffset when indexed.
  *   vp_sx/tx/sy/ty  viewport transform (screen = ndc*scale + bias) captured
  *                 from the app's VkViewport; a negative vp_sy is the Vulkan
  *                 y-flip. The caller only takes this path for a full-framebuffer
@@ -210,7 +219,8 @@ bool vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                     uint32_t width, uint32_t height,
                     const struct vp_om_params *om,
                     uint64_t tex_dev, const struct vp_tex_params *tex,
-                    uint32_t cull_mode,
+                    uint32_t cull_mode, uint32_t front_face, uint32_t view_index,
+                    uint32_t draw_id, int32_t first_vertex_param,
                     bool sw_tex, bool sw_om, bool sw_raster,
                     float vp_sx, float vp_tx, float vp_sy, float vp_ty,
                     float vp_min_z, float vp_max_z,
@@ -225,6 +235,15 @@ bool vp_raster_resolve_msaa(vx_device_h dev, struct vp_raster_pool *pool,
                             vx_buffer_h src, vx_buffer_h dst,
                             uint32_t width, uint32_t height,
                             uint32_t samples, uint32_t color_format);
+
+/* Blit one source level into a destination box, on the device. `ts` describes
+ * the resident source level; `arg` carries the box mapping and destination format
+ * (its addresses are filled here). `dst` is the box's staging plane, host-side:
+ * its contents go to the device first, so a masked write keeps the channels it
+ * does not write, and come back with the result. */
+bool vp_raster_blit(vx_device_h dev, struct vp_raster_pool *pool,
+                    const gfx_sw_texstate_t *ts, blit_arg_t *arg,
+                    void *dst, uint32_t dst_bytes);
 
 #ifdef __cplusplus
 }

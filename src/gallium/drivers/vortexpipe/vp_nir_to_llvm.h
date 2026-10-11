@@ -17,19 +17,17 @@ extern "C" {
 
 struct nir_shader;
 
-/* Vertex-shader output layout. vortexpipe's VS kernel
- * writes one record per vertex into a device buffer; the draw
- * integration reads it back with this layout. All sizes in bytes.
- * Each slot is a padded vec4 (16 bytes): slot 0 is gl_Position,
- * slots 1.. are the generic varyings in declaration order. */
-#define VP_VS_MAX_VARYINGS 15
+/* Vertex-shader output layout. vortexpipe's VS kernel writes one record per
+ * vertex into a device buffer, in padded vec4 (16-byte) slots keyed by location:
+ * slot 0 is gl_Position, slot 1+k is VARYING_SLOT_VAR0+k, and outputs no
+ * fragment input reads follow the generics. All sizes in bytes. */
+#define VP_VS_MAX_SLOTS 48
 
 struct vp_vs_layout {
-   unsigned stride;                          /* bytes per output vertex */
-   unsigned num_varyings;                    /* generic varyings (after POS) */
-   int      varying_loc[VP_VS_MAX_VARYINGS];  /* VARYING_SLOT_* per varying */
-   unsigned varying_comps[VP_VS_MAX_VARYINGS];/* component count per varying */
-   bool     needs_vertex_input;              /* VS fetches vertex attributes */
+   unsigned stride;                     /* bytes per output vertex */
+   unsigned nslots;                     /* record slots in use */
+   int      slot_loc[VP_VS_MAX_SLOTS];  /* VARYING_SLOT_* per slot, -1 if unused */
+   bool     needs_vertex_input;         /* VS fetches vertex attributes */
 };
 
 /* Per-unit software-fallback routing (compile-time). When a unit is
@@ -50,13 +48,14 @@ struct vp_sw_routing {
  * per-unit HW/SW path for a fragment shader, `samples` its sample count
  * (0 or 1 = single-sample), and `bgra_mask` the channel order of each colour
  * attachment, one bit per render target (clear = red in the low byte, set =
- * blue); all three are ignored for VS/compute. Two fragment shaders differing
+ * blue), and `wide_mask` the attachments merged from raw output lanes (wide
+ * formats); all are ignored for VS/compute. Two fragment shaders differing
  * only in these are different kernels, which is why they are translation inputs
  * rather than draw-time arguments. */
 bool vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
                     struct vp_vs_layout *out_vs,
                     const struct vp_sw_routing *routing,
-                    unsigned samples, uint8_t bgra_mask);
+                    unsigned samples, uint8_t bgra_mask, uint8_t wide_mask);
 
 /* Release a string returned via vp_nir_to_llvm()'s out_ir. */
 void vp_free_ir(char *ir);
@@ -93,8 +92,36 @@ void vp_free_ir(char *ir);
  * stage receives, and the VS prologue routes it through t->arg so the shared
  * load_ubo / load_ssbo / load_push_constant lowering indexes the table rather
  * than the arg block. 0 for a VS that binds no constant buffers. */
-#define VP_ARG_VS_DESC   (VP_ARG_SSBO_BASE + VP_MAX_SSBO)
-#define VP_ARG_SLOTS     (VP_ARG_VS_DESC + 1)
+#define VP_ARG_DESC   (VP_ARG_SSBO_BASE + VP_MAX_SSBO)
+/* Vertex stage: gl_DrawID -- the index of this draw within a multi-draw or
+ * indirect command, 0 for a single draw. */
+#define VP_ARG_VS_DRAWID (VP_ARG_DESC + 1)
+/* Vertex stage: gl_BaseVertex as the API defines it -- the draw's firstVertex,
+ * or its vertexOffset for an indexed draw. Slot 5 cannot serve: an indexed draw
+ * folds the offset into the vertex index already and carries 0 there. */
+#define VP_ARG_VS_FIRSTVTX (VP_ARG_VS_DRAWID + 1)
+/* Compute stage: the buffer-device-address translation table (struct
+ * vp_bda_table). A global memory access carries a host address -- lavapipe's
+ * buffer device address is the buffer's host mapping -- and the kernel maps it
+ * onto that memory's resident device copy through this table. */
+#define VP_ARG_BDA       (VP_ARG_VS_FIRSTVTX + 1)
+#define VP_ARG_SLOTS     (VP_ARG_BDA + 1)
+
+/* Device layout of the translation table: a count, then ranges sorted by host
+ * address. A store through a range sets its `dirty` word, and the host writes
+ * those ranges back after the dispatch. */
+struct vp_bda_range {
+   uint64_t host_lo;
+   uint64_t host_hi;
+   uint64_t dev_lo;
+   uint32_t dirty;
+   uint32_t pad;
+};
+struct vp_bda_table {
+   uint32_t count;
+   uint32_t pad;
+   /* struct vp_bda_range range[count] follows */
+};
 
 /* Vertex-attribute table (VS arg slot 1): one entry per VS input
  * driver_location, holding { device base, stride, divisor, - }. The attribute
@@ -112,6 +139,11 @@ void vp_free_ir(char *ir);
  * has no vertex to shade. It sits in the first slot the vertex meanings above
  * leave free; the compute SSBO slots it overlaps are never read by a VS. */
 #define VP_ARG_VS_COUNT  6
+
+/* Vertex stage: the view index (gl_ViewIndex) of the draw -- the view a
+ * multiview pass is replaying, 0 otherwise. The next slot the vertex meanings
+ * leave free. */
+#define VP_ARG_VS_VIEW   7
 
 /* Byte pitch of one vortex::graphics::rast_prim_t record in the front end's
  * primitive buffer: vec3e_t edges[3] (36B) + rast_attribs_t {z,r,g,b,a,u,v,rhw,
@@ -154,11 +186,10 @@ struct vp_desc {
     * back is pure work. */
    bool              writable;
 };
-#define VP_MAX_DESCS 16
+#define VP_MAX_DESCS 256
 
 /* The constant-buffer index of descriptor set 0's blob, per the +1 offset
- * described above. The compute argument block carries this one blob and no
- * other, so it is also the only set a dispatch can reach. */
+ * described above. */
 #define VP_CBUF_SET0 1
 
 /* Scan a NIR shader of any stage for the descriptors it accesses (load_ssbo /
@@ -185,6 +216,14 @@ unsigned vp_descriptors_max_cbuf(struct nir_shader *nir);
 
 /* True when the shader has any texture instruction. */
 bool vp_nir_uses_tex(struct nir_shader *nir);
+/* True when the shader calls the gfx_sw ABI: a texture instruction, or a load
+ * from an image of unknown format. */
+bool vp_nir_uses_sw_abi(struct nir_shader *nir);
+/* True when a fragment shader samples more than one texture, so each texture op
+ * goes through its own bindless SW-sampler descriptor (the draw builds a heap). */
+bool vp_nir_fs_bindless_tex(struct nir_shader *nir);
+/* True when the shader accesses global memory through a buffer device address. */
+bool vp_nir_uses_global(struct nir_shader *nir);
 
 /* Locate the FS's TEX-stage-0 sampled-image descriptor (cbuf_index, byte offset)
  * from its nir_tex_src_texture_handle, so a draw can read lp_jit_texture.base and

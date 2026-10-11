@@ -18,6 +18,7 @@
 struct pipe_screen;
 #include "vp_nir_to_llvm.h"      /* struct vp_desc */
 #include "gfx_sw_abi.h"          /* gfx_sw_texstate_t */
+#include "gfx_fs_desc_abi.h"      /* GFX_FS_DESC_SLOTS */
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,17 +60,32 @@ struct vp_tex_heap {
    const gfx_sw_texstate_t *entries;
 };
 
+/* A dispatch's constant buffers by lavapipe index: push constants at 0,
+ * descriptor set N's blob (an array of struct lp_descriptor) at N+1; NULL/0
+ * when unbound. heap[i] holds the bindless SW-sampler descriptors of blob i's
+ * sampled images. */
+struct vp_cbufs {
+   const void        *data[GFX_FS_DESC_SLOTS];
+   uint32_t           size[GFX_FS_DESC_SLOTS];
+   struct vp_tex_heap heap[GFX_FS_DESC_SLOTS];
+};
+
 /* Run a compiled Vortex compute kernel (.vxbin) on `dev`.
  *
- * `desc_host[0, desc_bytes)` is set 0's descriptor buffer -- an array
- * of struct lp_descriptor the kernel reaches through arg slot 1.
- * `descs[0, num_descs)` (from vp_scan_descriptors) names the buffer
- * descriptors inside it: each is copied to Vortex device memory and
- * its lp_jit_buffer.ptr rewritten to the device address, so the
- * kernel's load_ssbo/store_ssbo dereference resolves on-device.
+ * `cb` holds the constant buffers; the kernel reaches them through a table of
+ * their device addresses at arg[VP_ARG_DESC]. `descs[0, num_descs)` (from
+ * vp_scan_descriptors) names the descriptors inside the blobs: each resource is
+ * copied to Vortex device memory and its pointer in a private copy of the blob
+ * rewritten to the device address, so the kernel's dereference resolves
+ * on-device.
  * `ssbos[0, num_ssbos)` are raw set_shader_buffers slots relocated into
  * the arg block. The kernel runs over grid x block; writable descriptor
  * buffers are copied back. `lmem_size` is the per-workgroup shared memory.
+ *
+ * `uses_global`: the kernel dereferences buffer device addresses, so every
+ * mapped device-memory allocation is made resident and uploaded, the kernel
+ * translates through a table of them (arg[VP_ARG_BDA]), and the ranges it
+ * stored to are written back.
  *
  * `module_io`/`kernel_io` are caller-owned residency slots, as on the draw
  * path: the kernel image is loaded onto the device by the first dispatch that
@@ -83,10 +99,9 @@ struct vp_tex_heap {
 bool vp_launch(struct pipe_screen *screen, vx_device_h dev,
                const void *vxbin, size_t vxbin_size,
                vx_module_h *module_io, vx_kernel_h *kernel_io,
-               const void *desc_host, uint32_t desc_bytes,
-               const struct vp_desc *descs, uint32_t num_descs,
+               const struct vp_cbufs *cb,
+               const struct vp_desc *descs, uint32_t num_descs, bool uses_global,
                const struct vp_ssbo *ssbos, uint32_t num_ssbos,
-               const struct vp_tex_heap *tex_heap,
                const uint32_t grid[3], const uint32_t block[3],
                const uint32_t grid_base[3],
                uint32_t lmem_size, bool has_rtu);
@@ -120,7 +135,7 @@ struct vp_vertex_input {
  *
  * The transformed vertices are left RESIDENT: on success *out_buf / *out_addr
  * receive the device buffer + its base address, which the caller owns and
- * must vx_buffer_release. The on-device front end (vp_raster_draw's expand_k)
+ * must vx_buffer_release. The on-device front end (vp_raster_draw's setup_k)
  * consumes them directly; only the llvmpipe-raster fallback reads them back to
  * host (vp_buffer_readback). `out_bytes` is the logical count*stride size. */
 bool vp_launch_vs(struct pipe_screen *screen, vx_device_h dev,

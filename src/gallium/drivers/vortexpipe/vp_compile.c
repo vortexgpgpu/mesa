@@ -33,6 +33,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 #include "vp_private.h"   /* vp_dbg */
 #include "util/log.h"
@@ -107,6 +109,64 @@ vp_hash(uint64_t h, const void *data, size_t len)
    return h;
 }
 
+/* Fold one file's identity (name, size, mtime) into an order-independent sum. */
+static uint64_t
+vp_file_stamp(const char *path)
+{
+   struct stat st;
+   if (stat(path, &st) != 0)
+      return 0;
+   uint64_t h = vp_hash(0xcbf29ce484222325ull, path, strlen(path));
+   h = vp_hash(h, &st.st_size, sizeof st.st_size);
+   h = vp_hash(h, &st.st_mtim, sizeof st.st_mtim);
+   return h;
+}
+
+static uint64_t
+vp_dir_stamp(const char *dir)
+{
+   uint64_t acc = 0;
+   DIR *d = opendir(dir);
+   if (!d)
+      return 0;
+   struct dirent *e;
+   char path[1024];
+   while ((e = readdir(d)) != NULL) {
+      if (e->d_name[0] == '.')
+         continue;
+      snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+      acc += vp_file_stamp(path);
+   }
+   closedir(d);
+   return acc;
+}
+
+/* The kernel links code the IR does not contain: libvortex2.a, the link script,
+ * and -- when a unit runs in software -- gfx_sw_abi.cpp compiled from the Vortex
+ * tree's headers. A cached binary is only valid while those are unchanged. */
+static uint64_t
+vp_link_inputs_stamp(const char *vh, const char *bd, const char *linker,
+                     bool link_gfx_sw)
+{
+   char path[1024];
+   uint64_t acc = 0;
+   snprintf(path, sizeof path, "%s/sw/kernel/libvortex2.a", bd);
+   acc += vp_file_stamp(path);
+   snprintf(path, sizeof path, "%s/sw/kernel/scripts/%s", vh, linker);
+   acc += vp_file_stamp(path);
+   if (link_gfx_sw) {
+      snprintf(path, sizeof path, "%s/sw/VX_types.h", bd);
+      acc += vp_file_stamp(path);
+      snprintf(path, sizeof path, "%s/sw/gfx", vh);
+      acc += vp_dir_stamp(path);
+      snprintf(path, sizeof path, "%s/sw/common", vh);
+      acc += vp_dir_stamp(path);
+      snprintf(path, sizeof path, "%s/third_party/cocogfx/include", vh);
+      acc += vp_dir_stamp(path);
+   }
+   return acc;
+}
+
 /* Cache directory, honoring $VORTEXPIPE_CACHE_DIR then $XDG_CACHE_HOME then
  * $HOME. Returns false when no writable home is known, which disables the
  * cache rather than falling back to a shared temp location. */
@@ -179,6 +239,8 @@ vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
                linker, libc, libcrt, startup_addr, link_gfx_sw ? 1 : 0);
       uint64_t key = vp_hash(0xcbf29ce484222325ull, cfg, strlen(cfg));
       key = vp_hash(key, llvm_ir, strlen(llvm_ir));
+      const uint64_t inputs = vp_link_inputs_stamp(vh, bd, linker, link_gfx_sw);
+      key = vp_hash(key, &inputs, sizeof inputs);
 
       char cdir[512];
       if (vp_cache_dir(cdir, sizeof cdir)) {
