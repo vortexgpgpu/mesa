@@ -231,7 +231,6 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_NO_DEVICE]     = "no-device",
    [VP_CPU_NO_KERNEL]     = "no-kernel",
    [VP_CPU_TOPOLOGY]      = "topology",
-   [VP_CPU_INDEX_TYPE]    = "index-type",
    [VP_CPU_RESTART]       = "primitive-restart",
    [VP_CPU_INDIRECT]      = "indirect-count",
    [VP_CPU_SAMPLES]       = "sample-count",
@@ -1002,12 +1001,6 @@ vp_delete_fs_state(struct pipe_context *pipe, void *p)
 
 /* ---- graphics: texture-sampler state --------------------- */
 
-/* VX TEX encodings (VX_types.h) -- filter + wrap. */
-#define VX_TEX_FILTER_POINT     0
-#define VX_TEX_FILTER_BILINEAR  1
-#define VX_TEX_WRAP_CLAMP       0
-#define VX_TEX_WRAP_REPEAT      1
-#define VX_TEX_WRAP_MIRROR      2
 
 static uint32_t
 vp_vx_filter(unsigned f)
@@ -1764,35 +1757,6 @@ vp_fb_depth_read(struct pipe_context *pipe, struct vp_context *vp,
    pipe_texture_unmap(pipe, xfer);
    return true;
 }
-
-/* VX OM encodings (VX_types.h) -- depth-compare function and blend.
- * Used by the residency depth-clear fallback below and the OM-state
- * translation further down. */
-#define VX_OM_DEPTH_FUNC_ALWAYS              0
-#define VX_OM_DEPTH_FUNC_NEVER               1
-#define VX_OM_DEPTH_FUNC_LESS                2
-#define VX_OM_DEPTH_FUNC_LEQUAL              3
-#define VX_OM_DEPTH_FUNC_EQUAL               4
-#define VX_OM_DEPTH_FUNC_GEQUAL              5
-#define VX_OM_DEPTH_FUNC_GREATER             6
-#define VX_OM_DEPTH_FUNC_NOTEQUAL            7
-#define VX_OM_BLEND_MODE_ADD                 0
-#define VX_OM_BLEND_MODE_SUB                 1
-#define VX_OM_BLEND_MODE_REV_SUB             2
-#define VX_OM_BLEND_MODE_MIN                 3
-#define VX_OM_BLEND_MODE_MAX                 4
-#define VX_OM_BLEND_FUNC_ZERO                0
-#define VX_OM_BLEND_FUNC_ONE                 1
-#define VX_OM_BLEND_FUNC_SRC_RGB             2
-#define VX_OM_BLEND_FUNC_ONE_MINUS_SRC_RGB   3
-#define VX_OM_BLEND_FUNC_DST_RGB             4
-#define VX_OM_BLEND_FUNC_ONE_MINUS_DST_RGB   5
-#define VX_OM_BLEND_FUNC_SRC_A               6
-#define VX_OM_BLEND_FUNC_ONE_MINUS_SRC_A     7
-#define VX_OM_BLEND_FUNC_DST_A               8
-#define VX_OM_BLEND_FUNC_ONE_MINUS_DST_A     9
-#define VX_OM_BLEND_FUNC_CONST_RGB           10
-#define VX_OM_BLEND_FUNC_ONE_MINUS_CONST_RGB 11
 
 /* ---- framebuffer + texture residency ------------------------------ *
  * The colour + depth attachments are kept device-resident across the draws of
@@ -2751,6 +2715,9 @@ vp_vx_blend_factor(unsigned bf)
    case PIPE_BLENDFACTOR_INV_DST_ALPHA:   return VX_OM_BLEND_FUNC_ONE_MINUS_DST_A;
    case PIPE_BLENDFACTOR_CONST_COLOR:     return VX_OM_BLEND_FUNC_CONST_RGB;
    case PIPE_BLENDFACTOR_INV_CONST_COLOR: return VX_OM_BLEND_FUNC_ONE_MINUS_CONST_RGB;
+   case PIPE_BLENDFACTOR_CONST_ALPHA:     return VX_OM_BLEND_FUNC_CONST_A;
+   case PIPE_BLENDFACTOR_INV_CONST_ALPHA: return VX_OM_BLEND_FUNC_ONE_MINUS_CONST_A;
+   case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE: return VX_OM_BLEND_FUNC_ALPHA_SAT;
    default:                               return VX_OM_BLEND_FUNC_ONE;
    }
 }
@@ -3352,8 +3319,19 @@ vp_unmap_vertex_input(struct pipe_context *pipe,
       if (xfers[j]) pipe_buffer_unmap(pipe, xfers[j]);
 }
 
+/* The i-th index of a 1-, 2- or 4-byte index array. */
+static inline uint32_t
+vp_index_at(const uint8_t *src, unsigned isz, unsigned i)
+{
+   switch (isz) {
+   case 1:  return src[i];
+   case 2:  return ((const uint16_t *)src)[i];
+   default: return ((const uint32_t *)src)[i];
+   }
+}
+
 /* Upload the draw's index buffer to the device as a flat u32-per-vertex array
- * (widening 16-bit indices and folding in the base-vertex bias), so the VS can
+ * (widening 8/16-bit indices and folding in the base-vertex bias), so the VS can
  * resolve gl_VertexIndex / vertex-attribute fetch on device. Returns the device
  * address + owning buffer (caller releases). False -> caller drops to llvmpipe. */
 static bool
@@ -3362,7 +3340,7 @@ vp_gather_index_u32(struct pipe_context *pipe, struct vp_context *vp,
                     const struct pipe_draw_start_count_bias *draws,
                     uint64_t *out_dev, vx_buffer_h *out_buf)
 {
-   const unsigned isz   = info->index_size;     /* 2 or 4 */
+   const unsigned isz   = info->index_size;     /* 1, 2 or 4 */
    const unsigned count = draws[0].count;
    struct pipe_transfer *xfer = NULL;
    const uint8_t *src = NULL;
@@ -3383,13 +3361,8 @@ vp_gather_index_u32(struct pipe_context *pipe, struct vp_context *vp,
       return false;
    }
    const int32_t bias = draws[0].index_bias;    /* base vertex */
-   if (isz == 4) {
-      const uint32_t *s = (const uint32_t *)src;
-      for (unsigned i = 0; i < count; i++) u32[i] = s[i] + (uint32_t)bias;
-   } else {
-      const uint16_t *s = (const uint16_t *)src;
-      for (unsigned i = 0; i < count; i++) u32[i] = (uint32_t)s[i] + (uint32_t)bias;
-   }
+   for (unsigned i = 0; i < count; i++)
+      u32[i] = vp_index_at(src, isz, i) + (uint32_t)bias;
 
    bool ok = vp_dev_upload(vp->dev, u32, (size_t)count * 4u, out_buf, out_dev);
    free(u32);
@@ -3404,7 +3377,8 @@ vp_gather_index_u32(struct pipe_context *pipe, struct vp_context *vp,
  * indexed sources (indices come from the draw's index buffer) and non-indexed
  * sources (identity: source vertex = strip position). `*out_tris` is the emitted
  * triangle count; the device draw runs with count = 3*(*out_tris). Returns the
- * device address + owning buffer (caller releases). False -> drop to llvmpipe. */
+ * device address + owning buffer (caller releases); true with *out_tris == 0
+ * means nothing to draw and no buffer. False -> drop to llvmpipe. */
 static bool
 vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
                        const struct pipe_draw_info *info,
@@ -3412,10 +3386,13 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
                        uint64_t *out_dev, vx_buffer_h *out_buf, uint32_t *out_tris)
 {
    const unsigned count = draws[0].count;
-   if (count < 3) { *out_tris = 0; return false; }
+   *out_tris = 0;
+   if (count < 3)
+      return true;               /* no complete triangle: nothing to draw */
    const unsigned tris = count - 2;
 
-   const bool indexed = info->index_size == 2 || info->index_size == 4;
+   const unsigned isz = info->index_size;
+   const bool indexed = isz == 1 || isz == 2 || isz == 4;
    const int32_t bias = draws[0].index_bias;   /* base vertex */
 
    /* Map a strip position -> source vertex index (post-bias). */
@@ -3436,10 +3413,7 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
     * the 0-based strip position. Indexed: vid is the source index value + base
     * vertex, matching the indexed triangle-list path. */
    #define VP_SRC_VERT(pos)                                                    \
-      (indexed ? (info->index_size == 4                                        \
-                     ? ((const uint32_t *)isrc)[pos] + (uint32_t)bias          \
-                     : (uint32_t)((const uint16_t *)isrc)[pos] + (uint32_t)bias)\
-               : (uint32_t)(pos))
+      (indexed ? vp_index_at(isrc, isz, pos) + (uint32_t)bias : (uint32_t)(pos))
 
    uint32_t *u32 = (uint32_t *)malloc((size_t)tris * 3u * 4u);
    if (!u32) {
@@ -3455,12 +3429,10 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
     * the run, not to the draw. Without restart there is exactly one run and
     * this reduces to the original walk. */
    const bool restart = info->primitive_restart && indexed;
-   const uint32_t restart_index = info->index_size == 4
-                                ? info->restart_index
-                                : (info->restart_index & 0xffffu);
-   #define VP_RAW_INDEX(pos)                                                   \
-      (info->index_size == 4 ? ((const uint32_t *)isrc)[pos]                   \
-                             : (uint32_t)((const uint16_t *)isrc)[pos])
+   const uint32_t restart_index =
+      isz == 4 ? info->restart_index
+               : info->restart_index & (isz == 2 ? 0xffffu : 0xffu);
+   #define VP_RAW_INDEX(pos) vp_index_at(isrc, isz, pos)
 
    uint32_t w = 0;
    unsigned run = 0;              /* first position of the current run */
@@ -3473,31 +3445,31 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
       if (in_run < 2) {
          continue;
       }
+      /* Each triangle starts at Vulkan's first-vertex provoking vertex (flat
+       * inputs read record 0) and keeps the facing Vulkan defines for it. */
       if (info->mode == MESA_PRIM_TRIANGLE_STRIP) {
-         /* alternate winding so every triangle keeps the strip's facing */
-         if (in_run & 1u) {
-            u32[w++] = VP_SRC_VERT(pos - 1);
+         if (in_run & 1u) {          /* (i, i+2, i+1) */
             u32[w++] = VP_SRC_VERT(pos - 2);
             u32[w++] = VP_SRC_VERT(pos);
-         } else {
+            u32[w++] = VP_SRC_VERT(pos - 1);
+         } else {                    /* (i, i+1, i+2) */
             u32[w++] = VP_SRC_VERT(pos - 2);
             u32[w++] = VP_SRC_VERT(pos - 1);
             u32[w++] = VP_SRC_VERT(pos);
          }
-      } else { /* MESA_PRIM_TRIANGLE_FAN */
-         u32[w++] = VP_SRC_VERT(run);
+      } else {                       /* MESA_PRIM_TRIANGLE_FAN: (i+1, i+2, 0) */
          u32[w++] = VP_SRC_VERT(pos - 1);
          u32[w++] = VP_SRC_VERT(pos);
+         u32[w++] = VP_SRC_VERT(run);
       }
    }
    #undef VP_RAW_INDEX
    #undef VP_SRC_VERT
 
-   if (w == 0) {
+   if (w == 0) {                 /* every run shorter than a triangle */
       free(u32);
       if (xfer) pipe_buffer_unmap(pipe, xfer);
-      *out_tris = 0;
-      return false;
+      return true;
    }
 
    bool ok = vp_dev_upload(vp->dev, u32, (size_t)w * 4u, out_buf, out_dev);
@@ -3617,7 +3589,8 @@ vp_draw_vbo(struct pipe_context *pipe,
     * index buffer is uploaded (widened to u32) and resolved per-vertex in the
     * VS (arg slot 2), so the i-th VS thread renders index_buf[i]. Everything
     * else falls back wholly to llvmpipe. */
-   bool indexed = info->index_size == 2 || info->index_size == 4;
+   bool indexed = info->index_size == 1 || info->index_size == 2 ||
+                  info->index_size == 4;
    /* Triangle strips/fans are translated on the host into a triangle-LIST
     * index array (vp_gather_topology_u32) and run through the list-native front
     * end. Lines/points still fall back to llvmpipe (SW-raster work). */
@@ -3639,7 +3612,6 @@ vp_draw_vbo(struct pipe_context *pipe,
       !vp->render_cond_query &&
       vp->dev && vs && vs->vxbin && vs->vs_layout.stride &&
       !indirect && num_draws == 1 &&
-      (info->index_size == 0 || indexed) &&
       restart_ok && info->instance_count >= 1 &&
       (info->mode == MESA_PRIM_TRIANGLES || tristrip) &&
       draws[0].count > 0;
@@ -3654,8 +3626,6 @@ vp_draw_vbo(struct pipe_context *pipe,
          why = VP_CPU_NO_KERNEL;
       else if (indirect)
          why = VP_CPU_INDIRECT;
-      else if (info->index_size && !indexed)
-         why = VP_CPU_INDEX_TYPE;
       else if (!restart_ok)
          why = VP_CPU_RESTART;
       else if (info->mode != MESA_PRIM_TRIANGLES && !tristrip)
@@ -3759,6 +3729,10 @@ vp_draw_vbo(struct pipe_context *pipe,
          uint32_t tris = 0;
          index_ok = vp_gather_topology_u32(pipe, vp, info, draws,
                                            &index_dev, &ibuf, &tris);
+         if (index_ok && tris == 0) {
+            vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
+            return;
+         }
          if (index_ok)
             count = tris * 3u;
       } else {

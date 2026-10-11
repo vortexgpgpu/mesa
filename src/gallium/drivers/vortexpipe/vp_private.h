@@ -446,7 +446,6 @@ enum vp_cpu_reason {
    VP_CPU_NO_DEVICE,       /* no Vortex device opened */
    VP_CPU_NO_KERNEL,       /* shader not translated, or no variant for this key */
    VP_CPU_TOPOLOGY,        /* points, lines, adjacency, patches */
-   VP_CPU_INDEX_TYPE,      /* 8-bit indices */
    VP_CPU_RESTART,         /* primitive restart outside indexed strips/fans */
    VP_CPU_INDIRECT,        /* draw count or stream-output count from a buffer */
    VP_CPU_SAMPLES,         /* sample count other than 1 or 4 */

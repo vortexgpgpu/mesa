@@ -910,7 +910,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       if (sw_om) {
          omstate.depth_func      = om->depth_test ? om->depth_func
                                                   : (uint32_t)VX_OM_DEPTH_FUNC_ALWAYS;
-         omstate.depth_writemask = om->depth_write ? 1u : 0u;
+         /* Vulkan writes depth only while the depth test is enabled. */
+         omstate.depth_writemask = (om->depth_test && om->depth_write) ? 1u : 0u;
          for (int f = 0; f < 2; ++f) {
             /* Unpack the same front/back halves the FF DCRs carry, so a draw
              * that routes to the software merger produces identical pixels. */

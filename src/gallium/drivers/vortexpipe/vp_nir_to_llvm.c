@@ -316,30 +316,24 @@ intr_src(struct vp_tr *t, nir_intrinsic_instr *in, unsigned s)
    return ssa_get(t, in->src[s].ssa->index, 0);
 }
 
-/* llvm.sqrt.f32 -> the RISC-V backend lowers it to the Vortex FPU fsqrt.s.
- * Declared once per module (LLVM recognises the reserved intrinsic name). */
+/* llvm.<base>.iN at the width of `v`: ctpop and bitreverse take one operand;
+ * ctlz and cttz take a second, zero-is-not-poison (false), so a zero source
+ * yields N. */
 static LLVMValueRef
-emit_fsqrt(struct vp_tr *t, LLVMValueRef fa)
+emit_int_intrin(struct vp_tr *t, const char *base, LLVMValueRef v)
 {
-   LLVMTypeRef  fty = LLVMFunctionType(t->f32, &t->f32, 1, false);
-   LLVMValueRef fn  = LLVMGetNamedFunction(t->mod, "llvm.sqrt.f32");
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, "llvm.sqrt.f32", fty);
-   return LLVMBuildCall2(t->b, fty, fn, &fa, 1, "fsqrt");
-}
-
-/* llvm.ctlz.i32 (count leading zeros, zero-is-not-poison) -> Vortex clz. */
-static LLVMValueRef
-emit_ctlz(struct vp_tr *t, LLVMValueRef v)
-{
+   LLVMTypeRef  ty   = LLVMTypeOf(v);
    LLVMTypeRef  i1   = LLVMInt1TypeInContext(t->ctx);
-   LLVMTypeRef  args[2] = { t->i32, i1 };
-   LLVMTypeRef  fty  = LLVMFunctionType(t->i32, args, 2, false);
-   LLVMValueRef fn   = LLVMGetNamedFunction(t->mod, "llvm.ctlz.i32");
+   const bool   zflag = !strcmp(base, "ctlz") || !strcmp(base, "cttz");
+   char         nm[32];
+   snprintf(nm, sizeof nm, "llvm.%s.i%u", base, LLVMGetIntTypeWidth(ty));
+   LLVMTypeRef  args[2] = { ty, i1 };
+   LLVMTypeRef  fty  = LLVMFunctionType(ty, args, zflag ? 2 : 1, false);
+   LLVMValueRef fn   = LLVMGetNamedFunction(t->mod, nm);
    if (!fn)
-      fn = LLVMAddFunction(t->mod, "llvm.ctlz.i32", fty);
+      fn = LLVMAddFunction(t->mod, nm, fty);
    LLVMValueRef a[2] = { v, LLVMConstInt(i1, 0, false) };
-   return LLVMBuildCall2(t->b, fty, fn, a, 2, "ctlz");
+   return LLVMBuildCall2(t->b, fty, fn, a, zflag ? 2 : 1, base);
 }
 
 /* llvm.pow.f32 / llvm.pow.f64 (x**y) on a compute-typed float. Lowered by the
@@ -367,18 +361,36 @@ static LLVMTypeRef cty(struct vp_tr *t, unsigned bits);
  * caller rounds back to f16 via from_float. The RISC-V backend lowers these to
  * FPU sequences or libcalls. */
 static LLVMValueRef
-emit_funary_intrin(struct vp_tr *t, const char *base, LLVMValueRef fa,
-                   unsigned bits)
+emit_fnary_intrin(struct vp_tr *t, const char *base, LLVMValueRef *args,
+                  unsigned nargs, unsigned bits)
 {
    const char  *suf = bits == 64 ? "f64" : "f32";
    char         nm[32];
    snprintf(nm, sizeof(nm), "llvm.%s.%s", base, suf);
    LLVMTypeRef  ft  = cty(t, bits);
-   LLVMTypeRef  fnty = LLVMFunctionType(ft, &ft, 1, false);
+   LLVMTypeRef  pt[3] = { ft, ft, ft };
+   LLVMTypeRef  fnty = LLVMFunctionType(ft, pt, nargs, false);
    LLVMValueRef fn  = LLVMGetNamedFunction(t->mod, nm);
    if (!fn)
       fn = LLVMAddFunction(t->mod, nm, fnty);
-   return LLVMBuildCall2(t->b, fnty, fn, &fa, 1, base);
+   return LLVMBuildCall2(t->b, fnty, fn, args, nargs, base);
+}
+
+static LLVMValueRef
+emit_funary_intrin(struct vp_tr *t, const char *base, LLVMValueRef fa,
+                   unsigned bits)
+{
+   return emit_fnary_intrin(t, base, &fa, 1, bits);
+}
+
+/* llvm.minnum/maxnum: the non-NaN operand when one is NaN, and -0 < +0 --
+ * RISC-V fmin/fmax semantics, which SPIR-V FMin/NMin/FMax/NMax all accept. */
+static LLVMValueRef
+emit_fminmax(struct vp_tr *t, bool is_max, LLVMValueRef fa, LLVMValueRef fb,
+             unsigned bits)
+{
+   LLVMValueRef a[2] = { fa, fb };
+   return emit_fnary_intrin(t, is_max ? "maxnum" : "minnum", a, 2, bits);
 }
 
 /* copysign on a compute float: magnitude of `mag`, sign of `sgn`. Implemented
@@ -445,17 +457,6 @@ emit_fceil(struct vp_tr *t, LLVMValueRef fa, unsigned bits)
                          fa, bits);
 }
 
-/* llvm.ctpop.i32 (population count / set-bit count). */
-static LLVMValueRef
-emit_ctpop(struct vp_tr *t, LLVMValueRef v)
-{
-   LLVMTypeRef  fty = LLVMFunctionType(t->i32, &t->i32, 1, false);
-   LLVMValueRef fn  = LLVMGetNamedFunction(t->mod, "llvm.ctpop.i32");
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, "llvm.ctpop.i32", fty);
-   return LLVMBuildCall2(t->b, fty, fn, &v, 1, "ctpop");
-}
-
 /* Coerce integer value `v` to integer type `ty` by trunc/zext (identity when
  * already `ty`). Used to match a shift amount to its value's width — NIR allows
  * a narrower shift amount, LLVM requires both shift operands the same type. */
@@ -470,31 +471,6 @@ vp_int_cast(struct vp_tr *t, LLVMValueRef v, LLVMTypeRef ty)
       : LLVMBuildZExt(t->b, v, ty, "");
 }
 
-/* llvm.cttz.i32 (count trailing zeros, zero-is-not-poison). */
-static LLVMValueRef
-emit_cttz(struct vp_tr *t, LLVMValueRef v)
-{
-   LLVMTypeRef  i1   = LLVMInt1TypeInContext(t->ctx);
-   LLVMTypeRef  args[2] = { t->i32, i1 };
-   LLVMTypeRef  fty  = LLVMFunctionType(t->i32, args, 2, false);
-   LLVMValueRef fn   = LLVMGetNamedFunction(t->mod, "llvm.cttz.i32");
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, "llvm.cttz.i32", fty);
-   LLVMValueRef a[2] = { v, LLVMConstInt(i1, 0, false) };
-   return LLVMBuildCall2(t->b, fty, fn, a, 2, "cttz");
-}
-
-/* llvm.bitreverse.i32 (reverse bit order) -> Vortex has no native op; the RISC-V
- * backend expands it, but declaring the intrinsic keeps codegen one node wide. */
-static LLVMValueRef
-emit_bitreverse(struct vp_tr *t, LLVMValueRef v)
-{
-   LLVMTypeRef  fty = LLVMFunctionType(t->i32, &t->i32, 1, false);
-   LLVMValueRef fn  = LLVMGetNamedFunction(t->mod, "llvm.bitreverse.i32");
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, "llvm.bitreverse.i32", fty);
-   return LLVMBuildCall2(t->b, fty, fn, &v, 1, "bitreverse");
-}
 
 /* vx ballot (custom-0, funct3=3, funct7=1): rd = per-lane predicate reduced to
  * a warp bitmask (bit i = lane i's predicate). Side-effecting so the optimizer
@@ -551,10 +527,23 @@ static LLVMValueRef
 emit_shfl_idx(struct vp_tr *t, LLVMValueRef value, LLVMValueRef src)
 {
    LLVMTypeRef  vt  = LLVMTypeOf(value);
+   /* the source lane is a 6-bit field; anything wider would spill into cval */
+   LLVMValueRef bc  = LLVMBuildOr(t->b, LLVMConstInt(t->i32, 0xFC0u, false),
+                                  LLVMBuildAnd(t->b, src,
+                                               LLVMConstInt(t->i32, 0x3fu, false), ""),
+                                  "shflidx_bc");
+   if (vt == t->i64) {          /* two 32-bit halves */
+      LLVMValueRef lo = LLVMBuildTrunc(t->b, value, t->i32, "");
+      LLVMValueRef hi = LLVMBuildTrunc(t->b,
+         LLVMBuildLShr(t->b, value, LLVMConstInt(t->i64, 32, false), ""), t->i32, "");
+      lo = LLVMBuildZExt(t->b, emit_shfl(t, 7, lo, bc), t->i64, "");
+      hi = LLVMBuildZExt(t->b, emit_shfl(t, 7, hi, bc), t->i64, "");
+      return LLVMBuildOr(t->b, lo,
+                         LLVMBuildShl(t->b, hi, LLVMConstInt(t->i64, 32, false), ""),
+                         "shfl64");
+   }
    LLVMValueRef v32 = (vt == t->i32) ? value
                     : LLVMBuildZExt(t->b, value, t->i32, "shfl_w");
-   LLVMValueRef bc  = LLVMBuildOr(t->b, LLVMConstInt(t->i32, 0xFC0u, false),
-                                  src, "shflidx_bc");
    LLVMValueRef r   = emit_shfl(t, 7, v32, bc);
    return (vt == t->i32) ? r : LLVMBuildTrunc(t->b, r, vt, "shfl_n");
 }
@@ -585,10 +574,7 @@ emit_scan_combine(struct vp_tr *t, nir_op rop, LLVMValueRef a, LLVMValueRef b)
       LLVMValueRef fr =
          rop == nir_op_fadd ? LLVMBuildFAdd(t->b, fa, fb, "")
        : rop == nir_op_fmul ? LLVMBuildFMul(t->b, fa, fb, "")
-       : rop == nir_op_fmin ? LLVMBuildSelect(t->b,
-            LLVMBuildFCmp(t->b, LLVMRealOLT, fa, fb, ""), fa, fb, "")
-       :                      LLVMBuildSelect(t->b,
-            LLVMBuildFCmp(t->b, LLVMRealOGT, fa, fb, ""), fa, fb, "");
+       :                      emit_fminmax(t, rop == nir_op_fmax, fa, fb, 32);
       return LLVMBuildBitCast(t->b, fr, t->i32, "");
    }
    default:
@@ -878,6 +864,26 @@ norm_int_src(struct vp_tr *t, LLVMValueRef v, unsigned bits, bool sgn) {
                        "zext");
 }
 
+/* ALU source `s`, normalized from its NIR width for a signed or unsigned read. */
+static LLVMValueRef
+alu_src_int(struct vp_tr *t, nir_alu_instr *alu, unsigned s, unsigned comp,
+            bool sgn)
+{
+   return norm_int_src(t, alu_src(t, alu, s, comp),
+                       nir_src_bit_size(alu->src[s].src), sgn);
+}
+
+/* A NIR shift count is taken modulo the shifted operand's width; an LLVM shift
+ * by the full width or more is poison. */
+static LLVMValueRef
+alu_shift_count(struct vp_tr *t, nir_alu_instr *alu, unsigned comp,
+                LLVMTypeRef ty)
+{
+   const unsigned bits = nir_src_bit_size(alu->src[0].src);
+   return LLVMBuildAnd(t->b, vp_int_cast(t, alu_src(t, alu, 1, comp), ty),
+                       LLVMConstInt(ty, bits - 1, false), "shcnt");
+}
+
 /* Exact-width integer type for a memory access element (i8/i16/i32/i64).
  * Distinct from the lane ABI type ity() (only i32/i64): a sub-32-bit access
  * must touch exactly bit_size/8 bytes. Loading/storing at the wider lane type
@@ -1069,8 +1075,8 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
          break;
       case nir_op_ishl: {
          LLVMValueRef v = alu_src(t, alu, 0, c);
-         r = LLVMBuildShl(t->b, v,
-                vp_int_cast(t, alu_src(t, alu, 1, c), LLVMTypeOf(v)), "ishl");
+         r = LLVMBuildShl(t->b, v, alu_shift_count(t, alu, c, LLVMTypeOf(v)),
+                          "ishl");
          break;
       }
       case nir_op_fadd: case nir_op_fmul: {
@@ -1103,15 +1109,15 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
          r = LLVMBuildNot(t->b, alu_src(t, alu, 0, c), "inot");
          break;
       case nir_op_ishr: {
-         LLVMValueRef v = alu_src(t, alu, 0, c);
-         r = LLVMBuildAShr(t->b, v,
-                vp_int_cast(t, alu_src(t, alu, 1, c), LLVMTypeOf(v)), "ishr");
+         LLVMValueRef v = alu_src_int(t, alu, 0, c, true);
+         r = LLVMBuildAShr(t->b, v, alu_shift_count(t, alu, c, LLVMTypeOf(v)),
+                           "ishr");
          break;
       }
       case nir_op_ushr: {
-         LLVMValueRef v = alu_src(t, alu, 0, c);
-         r = LLVMBuildLShr(t->b, v,
-                vp_int_cast(t, alu_src(t, alu, 1, c), LLVMTypeOf(v)), "ushr");
+         LLVMValueRef v = alu_src_int(t, alu, 0, c, false);
+         r = LLVMBuildLShr(t->b, v, alu_shift_count(t, alu, c, LLVMTypeOf(v)),
+                           "ushr");
          break;
       }
       /* integer comparisons -> a NIR bool (i1, or sign-extended i32). */
@@ -1155,7 +1161,9 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
       /* integer min / max / abs / neg */
       case nir_op_imax: case nir_op_imin:
       case nir_op_umax: case nir_op_umin: {
-         LLVMValueRef a = alu_src(t, alu, 0, c), b = alu_src(t, alu, 1, c);
+         const bool sgn = alu->op == nir_op_imax || alu->op == nir_op_imin;
+         LLVMValueRef a = alu_src_int(t, alu, 0, c, sgn);
+         LLVMValueRef b = alu_src_int(t, alu, 1, c, sgn);
          LLVMIntPredicate p = alu->op == nir_op_imax ? LLVMIntSGT
                             : alu->op == nir_op_imin ? LLVMIntSLT
                             : alu->op == nir_op_umax ? LLVMIntUGT
@@ -1165,16 +1173,16 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
          break;
       }
       case nir_op_iabs: {
-         LLVMValueRef a = alu_src(t, alu, 0, c);
+         LLVMValueRef a = alu_src_int(t, alu, 0, c, true);
          LLVMValueRef neg = LLVMBuildNeg(t->b, a, "");
          r = LLVMBuildSelect(t->b,
             LLVMBuildICmp(t->b, LLVMIntSLT, a,
-                          LLVMConstInt(t->i32, 0, false), ""),
+                          LLVMConstInt(LLVMTypeOf(a), 0, false), ""),
             neg, a, "iabs");
          break;
       }
       case nir_op_isign: {
-         LLVMValueRef v = alu_src(t, alu, 0, c);
+         LLVMValueRef v = alu_src_int(t, alu, 0, c, true);
          LLVMValueRef z = LLVMConstInt(LLVMTypeOf(v), 0, false);
          r = LLVMBuildSub(t->b,
             LLVMBuildZExt(t->b, LLVMBuildICmp(t->b, LLVMIntSGT, v, z, ""),
@@ -1230,10 +1238,10 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
          LLVMValueRef z  = LLVMConstReal(ft, 0.0);
          LLVMValueRef res;
          if (alu->op == nir_op_fsqrt) {
-            res = emit_fsqrt(t, fa);
+            res = emit_funary_intrin(t, "sqrt", fa, bs);
          } else if (alu->op == nir_op_frsq) {
             res = LLVMBuildFDiv(t->b, LLVMConstReal(ft, 1.0),
-                                emit_fsqrt(t, fa), "frsq");
+                                emit_funary_intrin(t, "sqrt", fa, bs), "frsq");
          } else if (alu->op == nir_op_fneg) {
             res = LLVMBuildFNeg(t->b, fa, "");
          } else if (alu->op == nir_op_fabs) {
@@ -1251,16 +1259,12 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
             LLVMValueRef fb = as_float(t, alu_src(t, alu, 1, c), bs);
             if (alu->op == nir_op_fdiv)
                res = LLVMBuildFDiv(t->b, fa, fb, "");
-            else if (alu->op == nir_op_fmin)
-               res = LLVMBuildSelect(t->b,
-                  LLVMBuildFCmp(t->b, LLVMRealOLT, fa, fb, ""), fa, fb, "");
-            else if (alu->op == nir_op_fmax)
-               res = LLVMBuildSelect(t->b,
-                  LLVMBuildFCmp(t->b, LLVMRealOGT, fa, fb, ""), fa, fb, "");
-            else { /* ffma */
-               LLVMValueRef fc = as_float(t, alu_src(t, alu, 2, c), bs);
-               res = LLVMBuildFAdd(t->b, LLVMBuildFMul(t->b, fa, fb, ""),
-                                   fc, "");
+            else if (alu->op == nir_op_fmin || alu->op == nir_op_fmax)
+               res = emit_fminmax(t, alu->op == nir_op_fmax, fa, fb, bs);
+            else { /* ffma: fused where the FPU has fmadd */
+               LLVMValueRef fma[3] = {
+                  fa, fb, as_float(t, alu_src(t, alu, 2, c), bs) };
+               res = emit_fnary_intrin(t, "fmuladd", fma, 3, bs);
             }
          }
          r = from_float(t, res, bs);
@@ -1295,20 +1299,34 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
       }
       /* integer modulo + 64-bit pack */
       case nir_op_idiv:
-         r = LLVMBuildSDiv(t->b, alu_src(t, alu, 0, c),
-                                 alu_src(t, alu, 1, c), "idiv");
+         r = LLVMBuildSDiv(t->b, alu_src_int(t, alu, 0, c, true),
+                                 alu_src_int(t, alu, 1, c, true), "idiv");
          break;
       case nir_op_udiv:
-         r = LLVMBuildUDiv(t->b, alu_src(t, alu, 0, c),
-                                 alu_src(t, alu, 1, c), "udiv");
+         r = LLVMBuildUDiv(t->b, alu_src_int(t, alu, 0, c, false),
+                                 alu_src_int(t, alu, 1, c, false), "udiv");
          break;
-      case nir_op_imod:
-         r = LLVMBuildSRem(t->b, alu_src(t, alu, 0, c),
-                                 alu_src(t, alu, 1, c), "imod");
+      case nir_op_irem:
+         r = LLVMBuildSRem(t->b, alu_src_int(t, alu, 0, c, true),
+                                 alu_src_int(t, alu, 1, c, true), "irem");
          break;
+      case nir_op_imod: {
+         /* modulo takes the divisor's sign: a non-zero remainder whose sign
+          * differs from the divisor's is moved by one divisor */
+         LLVMValueRef a = alu_src_int(t, alu, 0, c, true);
+         LLVMValueRef b = alu_src_int(t, alu, 1, c, true);
+         LLVMValueRef rem = LLVMBuildSRem(t->b, a, b, "");
+         LLVMValueRef z = LLVMConstInt(LLVMTypeOf(rem), 0, false);
+         LLVMValueRef fix = LLVMBuildAnd(t->b,
+            LLVMBuildICmp(t->b, LLVMIntNE, rem, z, ""),
+            LLVMBuildICmp(t->b, LLVMIntSLT, LLVMBuildXor(t->b, rem, b, ""), z, ""),
+            "");
+         r = LLVMBuildSelect(t->b, fix, LLVMBuildAdd(t->b, rem, b, ""), rem, "imod");
+         break;
+      }
       case nir_op_umod:
-         r = LLVMBuildURem(t->b, alu_src(t, alu, 0, c),
-                                 alu_src(t, alu, 1, c), "umod");
+         r = LLVMBuildURem(t->b, alu_src_int(t, alu, 0, c, false),
+                                 alu_src_int(t, alu, 1, c, false), "umod");
          break;
       case nir_op_pack_64_2x32_split:
          r = LLVMBuildOr(t->b,
@@ -1404,18 +1422,23 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
                 LLVMConstInt(t->i32, sh, false), "i2i");
          break;
       }
-      /* high 32 bits of a 32x32 multiply */
+      /* high half of a full-width multiply */
       case nir_op_umul_high: case nir_op_imul_high: {
-         LLVMTypeRef ext = t->i64;
-         LLVMValueRef a = alu->op == nir_op_umul_high
-            ? LLVMBuildZExt(t->b, alu_src(t, alu, 0, c), ext, "")
-            : LLVMBuildSExt(t->b, alu_src(t, alu, 0, c), ext, "");
-         LLVMValueRef b = alu->op == nir_op_umul_high
-            ? LLVMBuildZExt(t->b, alu_src(t, alu, 1, c), ext, "")
-            : LLVMBuildSExt(t->b, alu_src(t, alu, 1, c), ext, "");
+         /* the high `bits` of the 2*bits-wide product, from normalized sources
+          * widened to twice the lane width */
+         const bool   sgn  = alu->op == nir_op_imul_high;
+         const unsigned bits = alu->def.bit_size;
+         LLVMValueRef a0 = alu_src_int(t, alu, 0, c, sgn);
+         LLVMValueRef b0 = alu_src_int(t, alu, 1, c, sgn);
+         LLVMTypeRef  lane = LLVMTypeOf(a0);
+         LLVMTypeRef  ext = LLVMIntTypeInContext(t->ctx, 2 * LLVMGetIntTypeWidth(lane));
+         LLVMValueRef a = sgn ? LLVMBuildSExt(t->b, a0, ext, "")
+                              : LLVMBuildZExt(t->b, a0, ext, "");
+         LLVMValueRef b = sgn ? LLVMBuildSExt(t->b, b0, ext, "")
+                              : LLVMBuildZExt(t->b, b0, ext, "");
          r = LLVMBuildTrunc(t->b,
             LLVMBuildLShr(t->b, LLVMBuildMul(t->b, a, b, ""),
-                          LLVMConstInt(ext, 32, false), ""), t->i32, "mulhi");
+                          LLVMConstInt(ext, bits, false), ""), lane, "mulhi");
          break;
       }
       /* float reciprocal */
@@ -1426,25 +1449,41 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
                as_float(t, alu_src(t, alu, 0, c), bs), ""), bs);
          break;
       }
-      /* ufind_msb: index of the highest set bit, -1 when the source is 0.
-       * ctlz(0)=32, so 31-ctlz naturally yields -1 for a zero source. */
-      case nir_op_ufind_msb:
-         r = LLVMBuildSub(t->b, LLVMConstInt(t->i32, 31, false),
-                          emit_ctlz(t, alu_src(t, alu, 0, c)), "ufind_msb");
+      /* The bit-index ops return a 32-bit result for any source width; their
+       * sub-32-bit sources are zero-extended first so dirty high lane bits
+       * do not count. ufind_msb is (width-1) - ctlz, and ctlz(0) == width
+       * yields -1 for a zero source. */
+      case nir_op_ufind_msb: {
+         LLVMValueRef v = alu_src_int(t, alu, 0, c, false);
+         LLVMTypeRef  ty = LLVMTypeOf(v);
+         LLVMValueRef msb = LLVMBuildSub(t->b,
+            LLVMConstInt(ty, LLVMGetIntTypeWidth(ty) - 1, false),
+            emit_int_intrin(t, "ctlz", v), "");
+         r = vp_int_cast(t, msb, t->i32);
          break;
+      }
       case nir_op_bit_count:
-         r = emit_ctpop(t, alu_src(t, alu, 0, c));
+         r = vp_int_cast(t, emit_int_intrin(t, "ctpop",
+                                            alu_src_int(t, alu, 0, c, false)),
+                         t->i32);
          break;
-      case nir_op_bitfield_reverse:
-         r = emit_bitreverse(t, alu_src(t, alu, 0, c));
+      case nir_op_bitfield_reverse: {
+         /* reverse in the lane, then bring a narrower field back down */
+         const unsigned bits = alu->def.bit_size;
+         LLVMValueRef v = emit_int_intrin(t, "bitreverse", alu_src(t, alu, 0, c));
+         unsigned lw = LLVMGetIntTypeWidth(LLVMTypeOf(v));
+         r = bits < lw ? LLVMBuildLShr(t->b, v,
+                            LLVMConstInt(LLVMTypeOf(v), lw - bits, false), "")
+                       : v;
          break;
-      /* find_lsb: index of the lowest set bit, -1 when the source is 0. cttz(0)
-       * is 32 (zero-is-not-poison), so a zero source is mapped to -1 explicitly. */
+      }
+      /* find_lsb: index of the lowest set bit, -1 when the source is 0. */
       case nir_op_find_lsb: {
-         LLVMValueRef v  = alu_src(t, alu, 0, c);
-         LLVMValueRef tz = emit_cttz(t, v);
+         LLVMValueRef v  = alu_src_int(t, alu, 0, c, false);
+         LLVMTypeRef  ty = LLVMTypeOf(v);
+         LLVMValueRef tz = vp_int_cast(t, emit_int_intrin(t, "cttz", v), t->i32);
          r = LLVMBuildSelect(t->b,
-             LLVMBuildICmp(t->b, LLVMIntEQ, v, LLVMConstInt(t->i32, 0, false), ""),
+             LLVMBuildICmp(t->b, LLVMIntEQ, v, LLVMConstInt(ty, 0, false), ""),
              LLVMConstInt(t->i32, -1, true), tz, "find_lsb");
          break;
       }
@@ -1844,6 +1883,23 @@ ufloat_to_f32bits(struct vp_tr *t, LLVMValueRef word, unsigned mbits)
    LLVMValueRef ff = LLVMBuildFPExt(t->b,
       LLVMBuildBitCast(t->b, h16, LLVMHalfTypeInContext(t->ctx), ""), t->f32, "");
    return LLVMBuildBitCast(t->b, ff, t->i32, "");
+}
+
+/* gl_LocalInvocationIndex: the row-major linearization (z*dimY + y)*dimX + x
+ * of the CTA-local thread id. Not warp_id*NT + lane: VX_CSR_WARP_ID is the
+ * PHYSICAL warp, and a CTA need not start on warp 0. */
+static LLVMValueRef
+emit_local_invocation_index(struct vp_tr *t)
+{
+   LLVMValueRef x  = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X,     "ltx");
+   LLVMValueRef y  = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X + 1, "lty");
+   LLVMValueRef z  = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X + 2, "ltz");
+   LLVMValueRef dx = emit_csr_read(t, VX_CSR_CTA_BLOCK_DIM_X,     "bdx");
+   LLVMValueRef dy = emit_csr_read(t, VX_CSR_CTA_BLOCK_DIM_X + 1, "bdy");
+   return LLVMBuildAdd(t->b,
+      LLVMBuildMul(t->b,
+         LLVMBuildAdd(t->b, LLVMBuildMul(t->b, z, dy, ""), y, ""), dx, ""),
+      x, "lii");
 }
 
 static void
@@ -2310,11 +2366,19 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       ssa_set(t, in->def.index, 0, emit_ballot(t, pred));
       break;
    }
-   /* subgroup == warp: the subgroup index within the workgroup is the warp id
-    * (one CTA occupies one core's warps). */
+   /* subgroup == warp, and a CTA fills its warps in linear invocation order,
+    * so the subgroup index is the linear index over the warp width. The
+    * physical warp id is not: a CTA need not start on warp 0. */
    case nir_intrinsic_load_subgroup_id:
       ssa_set(t, in->def.index, 0,
-              emit_csr_read(t, VX_CSR_WARP_ID, "subgroup_id"));
+              LLVMBuildUDiv(t->b, emit_local_invocation_index(t),
+                            emit_csr_read(t, VX_CSR_NUM_THREADS, "nt"),
+                            "subgroup_id"));
+      break;
+   /* subgroups per workgroup = the CTA's warp count */
+   case nir_intrinsic_load_num_subgroups:
+      ssa_set(t, in->def.index, 0,
+              emit_csr_read(t, VX_CSR_CTA_SIZE, "num_subgroups"));
       break;
    /* lane index within the subgroup (warp) = Vortex thread id. */
    case nir_intrinsic_load_subgroup_invocation:
@@ -2329,7 +2393,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    /* read_first_invocation: broadcast from the lowest active lane (lowest set
     * bit of the active-lane ballot). */
    case nir_intrinsic_read_first_invocation: {
-      LLVMValueRef low = emit_cttz(t, emit_ballot(t, LLVMConstInt(t->i32, 1, false)));
+      LLVMValueRef low = emit_int_intrin(t, "cttz",
+         emit_ballot(t, LLVMConstInt(t->i32, 1, false)));
       ssa_set(t, in->def.index, 0, emit_shfl_idx(t, intr_src(t, in, 0), low));
       break;
    }
@@ -2337,7 +2402,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
     * ballot's lowest set bit is that lane; compare against this lane's id. */
    case nir_intrinsic_elect: {
       LLVMValueRef mask = emit_ballot(t, LLVMConstInt(t->i32, 1, false));
-      LLVMValueRef low  = emit_cttz(t, mask);
+      LLVMValueRef low  = emit_int_intrin(t, "cttz", mask);
       LLVMValueRef lane = emit_csr_read(t, VX_CSR_THREAD_ID, "lane");
       ssa_set(t, in->def.index, 0,
               LLVMBuildICmp(t->b, LLVMIntEQ, lane, low, "elect"));
@@ -2376,7 +2441,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    case nir_intrinsic_vote_feq: {
       LLVMValueRef val    = intr_src(t, in, 0);
       LLVMValueRef active = emit_ballot(t, LLVMConstInt(t->i32, 1, false));
-      LLVMValueRef low    = emit_cttz(t, active);
+      LLVMValueRef low    = emit_int_intrin(t, "cttz", active);
       LLVMValueRef first  = emit_shfl_idx(t, val, low);
       LLVMValueRef eq;
       if (in->intrinsic == nir_intrinsic_vote_feq) {
@@ -2481,34 +2546,15 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
             active = LLVMBuildAnd(t->b, active, cmask, "cactive");
          }
          LLVMValueRef hi = LLVMBuildSub(t->b, LLVMConstInt(t->i32, 31, false),
-                                        emit_ctlz(t, active), "hi_lane");
+                                        emit_int_intrin(t, "ctlz", active), "hi_lane");
          r = emit_shfl_idx(t, incl, hi);
       }
       ssa_set(t, in->def.index, 0, r);
       break;
    }
-   /* Flat CTA-linear lane id = warp_id * NT + lane (one CTA per core, so the
-    * warp id within the core is the warp id within the workgroup). */
-   case nir_intrinsic_load_local_invocation_index: {
-      /* gl_LocalInvocationIndex is the row-major linearization of the 3D local
-       * invocation id over the workgroup size (Vulkan spec):
-       *   (z*dimY + y)*dimX + x.
-       * Derive it from the CTA-local thread id + block dims — NOT warp_id*NT+tid,
-       * which uses the PHYSICAL warp id (VX_CSR_WARP_ID) and is wrong whenever a
-       * CTA lands on a nonzero physical warp (e.g. single-thread workgroups on
-       * later warps read warp_id>0 → index = warp_id*NT instead of 0). */
-      LLVMValueRef x  = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X,     "ltx");
-      LLVMValueRef y  = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X + 1, "lty");
-      LLVMValueRef z  = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X + 2, "ltz");
-      LLVMValueRef dx = emit_csr_read(t, VX_CSR_CTA_BLOCK_DIM_X,     "bdx");
-      LLVMValueRef dy = emit_csr_read(t, VX_CSR_CTA_BLOCK_DIM_X + 1, "bdy");
-      LLVMValueRef idx = LLVMBuildAdd(t->b,
-         LLVMBuildMul(t->b,
-            LLVMBuildAdd(t->b, LLVMBuildMul(t->b, z, dy, ""), y, ""), dx, ""),
-         x, "lii");
-      ssa_set(t, in->def.index, 0, idx);
+   case nir_intrinsic_load_local_invocation_index:
+      ssa_set(t, in->def.index, 0, emit_local_invocation_index(t));
       break;
-   }
    /* workgroup barrier. The memory-scoped form must drain this thread's
     * outstanding memory ops before proceeding: a shared/global atomic whose
     * result is discarded is not scoreboard-tracked, so without a fence a later
@@ -3375,20 +3421,6 @@ emit_vx_rt_continue(struct vp_tr *t, LLVMValueRef action, LLVMValueRef tval,
    LLVMBuildCall2(t->b, fnty, ia, a, 3, "");
 }
 
-/* llvm.ctlz.i64: leading-zero count (is_zero_undef=false). */
-static LLVMValueRef
-emit_ctlz64(struct vp_tr *t, LLVMValueRef v)
-{
-   LLVMTypeRef  i1   = LLVMInt1TypeInContext(t->ctx);
-   LLVMTypeRef  args[2] = { t->i64, i1 };
-   LLVMTypeRef  fty  = LLVMFunctionType(t->i64, args, 2, false);
-   LLVMValueRef fn   = LLVMGetNamedFunction(t->mod, "llvm.ctlz.i64");
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, "llvm.ctlz.i64", fty);
-   LLVMValueRef a[2] = { v, LLVMConstInt(i1, 0, false) };
-   return LLVMBuildCall2(t->b, fty, fn, a, 2, "ctlz64");
-}
-
 /* One texel-space gradient: |a-b| widened to i64 and shifted left by the axis's
  * log2 dimension. abs-vs-0 (not a sign-correct derivative) is all the LOD needs. */
 static LLVMValueRef
@@ -3419,7 +3451,7 @@ emit_grad_len(struct vp_tr *t, LLVMValueRef a, LLVMValueRef b)
    LLVMValueRef bf = LLVMBuildUIToFP(t->b, b, t->f32, "");
    LLVMValueRef sq = LLVMBuildFAdd(t->b, LLVMBuildFMul(t->b, af, af, ""),
                                    LLVMBuildFMul(t->b, bf, bf, ""), "");
-   return LLVMBuildFPToUI(t->b, emit_fsqrt(t, sq), t->i64, "grad_len");
+   return LLVMBuildFPToUI(t->b, emit_funary_intrin(t, "sqrt", sq, 32), t->i64, "grad_len");
 }
 
 /* The lane quad's texel-space gradient rho (S.FXD_FRAC fixed-point, i64): the max
@@ -3534,7 +3566,7 @@ emit_tex_resolve_auto_lod(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v,
     * (which carries VP_TEX_FXD_FRAC frac bits): λ = log2(rho) − FXD. Magnified
     * fragments (rho < 2^FXD) give a negative integer part. */
    LLVMValueRef msb = LLVMBuildSub(t->b, LLVMConstInt(t->i64, 63, false),
-                                   emit_ctlz64(t, rho), "msb");
+                                   emit_int_intrin(t, "ctlz", rho), "msb");
    LLVMValueRef one_msb = LLVMBuildShl(t->b, LLVMConstInt(t->i64, 1, false), msb, "one_msb");
    LLVMValueRef ip = LLVMBuildShl(t->b,
       LLVMBuildSub(t->b, msb, LLVMConstInt(t->i64, VP_TEX_FXD_FRAC, false), ""),
@@ -6500,10 +6532,9 @@ vp_scan_descs_into(struct nir_shader *nir, struct vp_desc *out, unsigned cap)
    return n;
 }
 
-/* Enough room above VP_MAX_DESCS to tell "exactly at the limit" from "past it".
- * A shader with more distinct descriptors than even this is past the limit by
- * any measure, so saturating here loses nothing. */
-#define VP_DESC_SCAN_MAX 128
+/* One past VP_MAX_DESCS: enough to tell "exactly at the limit" from "past it".
+ * Saturating there loses nothing, since anything beyond is past the limit. */
+#define VP_DESC_SCAN_MAX (VP_MAX_DESCS + 1)
 
 void
 vp_scan_descriptors(struct nir_shader *nir,
