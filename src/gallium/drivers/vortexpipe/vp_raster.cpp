@@ -1648,6 +1648,12 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       DCRW(VX_DCR_RASTER_FRAG_ENTRY_HI, (uint32_t)(frag_entry >> 32));
       DCRW(VX_DCR_RASTER_FRAG_PARAM_LO, (uint32_t)(fa_dev & 0xffffffffu));
       DCRW(VX_DCR_RASTER_FRAG_PARAM_HI, (uint32_t)(fa_dev >> 32));
+      /* Early-Z is the rasterizer's, which decodes this register itself, so
+       * every draw it runs must set it -- the value is sticky, and a draw that
+       * merges in software would otherwise cull against the depth buffer of
+       * whichever earlier draw left it armed. The software merger keeps its
+       * depth where the OM's depth registers do not point. */
+      DCRW(VX_DCR_OM_EARLYZ_SAFE, (!sw_om && om->earlyz_safe) ? 1u : 0u);
       }
 
       /* FF OM config — skipped when OM is routed to software (the FS merges via
@@ -1688,7 +1694,6 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       DCRW(VX_DCR_OM_STENCIL_REF,       om->stencil_ref);
       DCRW(VX_DCR_OM_STENCIL_MASK,      om->stencil_mask);
       DCRW(VX_DCR_OM_STENCIL_WRITEMASK, om->stencil_writemask);
-      DCRW(VX_DCR_OM_EARLYZ_SAFE,       om->earlyz_safe ? 1u : 0u);
 
       /* OM aperture: a fragment export is a store into a virtual address range
        * that the cluster's OM ingress peels off the L1->L2 trunk. The address is

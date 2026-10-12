@@ -237,7 +237,6 @@ struct vp_tr {
    /* OM aperture geometry, unpacked from the FS arg block (per-draw, so it cannot
     * be a JIT constant). A fragment export's address is formed by shifting. */
    LLVMValueRef   om_ap_xbits;
-   LLVMValueRef   om_ap_ybits;
    LLVMValueRef   om_ap_shift;
    /* Number of colour attachments the FS writes (1 = single RT, the
     * byte-identical fast path). Colour output k occupies out slot k*16 in the
@@ -5189,24 +5188,55 @@ emit_vx_om_export(struct vp_tr *t, LLVMValueRef addr, LLVMValueRef colour,
    LLVMBuildCall2(t->b, fnty, ia, a, 3, "");
 }
 
-/* Aperture address of one pixel of one colour attachment:
- *   base + ((((rt << 1) | face) << (xbits+ybits)) | (y << xbits) | x) << record_shift
- * xbits/ybits/record_shift are unpacked from the FS arg block (per-draw). The
- * attachment index sits ABOVE the cube face, so rt == 0 reproduces the
- * single-attachment encoding bit for bit. */
-static LLVMValueRef
-emit_om_aperture_addr(struct vp_tr *t, LLVMValueRef xbits, LLVMValueRef ybits,
-                      LLVMValueRef shift, LLVMValueRef x, LLVMValueRef y,
-                      LLVMValueRef face, LLVMValueRef rt)
+/* Primitive-order merge (vx_frag_order_wait / vx_frag_order_release): the wait
+ * parks the warp until every fragment warp launched before it on this core has
+ * released, and the release admits the next. The release retires only once this
+ * merge's stores and exports have reached the L1, so the next warp's merge
+ * observes them. */
+static void
+emit_vx_frag_order(struct vp_tr *t, bool release)
 {
-   LLVMValueRef sel = LLVMBuildOr(t->b,
-      LLVMBuildShl(t->b, rt, LLVMConstInt(t->i32, 1, false), ""), face, "");
-   LLVMValueRef idx = LLVMBuildOr(t->b,
-      LLVMBuildShl(t->b, sel, LLVMBuildAdd(t->b, xbits, ybits, ""), ""),
-      LLVMBuildOr(t->b, LLVMBuildShl(t->b, y, xbits, ""), x, ""), "");
+   const char *s = release ? ".insn r4 43, 4, 1, x0, x0, x0, x0"
+                           : ".insn r4 43, 4, 0, x0, x0, x0, x0";
+   LLVMTypeRef fnty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), NULL, 0, false);
+   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), "~{memory}", 9,
+                                      /*HasSideEffects*/ true,
+                                      /*IsAlignStack*/ false,
+                                      LLVMInlineAsmDialectATT,
+                                      /*CanThrow*/ false);
+   LLVMValueRef call = LLVMBuildCall2(t->b, fnty, ia, NULL, 0, "");
+   /* Both act once per warp, at its end of packet, whatever its mask: a copy
+    * duplicated into the coverage-divergent merge would release twice. */
+   unsigned conv = LLVMGetEnumAttributeKindForName("convergent", 10);
+   LLVMAddCallSiteAttribute(call, LLVMAttributeFunctionIndex,
+                            LLVMCreateEnumAttribute(t->ctx, conv, 0));
+}
+
+/* Aperture address of one pixel for a colour+depth pair, the record the driver
+ * always programs: base + ((y << xbits) | x) << record_shift. xbits and
+ * record_shift are unpacked from the FS arg block (per-draw). The attachment
+ * and face ride the depth word (emit_om_depth_word), not the address. */
+static LLVMValueRef
+emit_om_aperture_addr(struct vp_tr *t, LLVMValueRef xbits, LLVMValueRef shift,
+                      LLVMValueRef x, LLVMValueRef y)
+{
+   LLVMValueRef idx = LLVMBuildOr(t->b, LLVMBuildShl(t->b, y, xbits, ""), x, "");
    return LLVMBuildAdd(t->b,
       LLVMConstInt(t->iptr, (uint32_t)VX_MEM_OM_BASE_ADDR, false),
       vp_to_iptr(t, LLVMBuildShl(t->b, idx, shift, "")), "");
+}
+
+/* The depth word of a pair: VX_OM_DEPTH_BITS of depth, the attachment index
+ * and the face (VX_OM_DEPTH_WORD_*). `depth` is already within its bits. */
+static LLVMValueRef
+emit_om_depth_word(struct vp_tr *t, LLVMValueRef depth, LLVMValueRef face, unsigned rt)
+{
+   LLVMValueRef w = LLVMBuildOr(t->b, depth,
+      LLVMBuildShl(t->b, face, LLVMConstInt(t->i32, VX_OM_DEPTH_WORD_FACE_SHIFT, false), ""), "");
+   if (rt)
+      w = LLVMBuildOr(t->b, w,
+         LLVMConstInt(t->i32, (uint64_t)rt << VX_OM_DEPTH_WORD_RT_SHIFT, false), "");
+   return w;
 }
 
 /* reinterpret a raw fixed-point i32 as float: (float)raw / 2^frac */
@@ -5438,14 +5468,15 @@ emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef vary,
 }
 
 /* Unpack the OM aperture geometry from the FS arg block (GFX_FS_ARG_APERTURE):
- * bits [7:0]=xbits, [15:8]=ybits, [23:16]=record_shift. Only the FF OM path uses
+ * bits [7:0]=xbits, [15:8]=ybits, [23:16]=record_shift. A pair's address needs
+ * no ybits: nothing sits above y. Only the FF OM path uses
  * it; the SW OM path merges through gfx_om_fragment_sw and never forms an
  * aperture address. */
 static void
 emit_om_aperture_load(struct vp_tr *t, LLVMValueRef arg)
 {
    if (t->sw_om) {
-      t->om_ap_xbits = t->om_ap_ybits = t->om_ap_shift = NULL;
+      t->om_ap_xbits = t->om_ap_shift = NULL;
       return;
    }
    /* The aperture word is a packed 32-bit geometry field, not a pointer, so
@@ -5458,8 +5489,6 @@ emit_om_aperture_load(struct vp_tr *t, LLVMValueRef arg)
       w = LLVMBuildTrunc(t->b, w, t->i32, "ap_word");
    LLVMValueRef m8 = LLVMConstInt(t->i32, 0xffu, false);
    t->om_ap_xbits = LLVMBuildAnd(t->b, w, m8, "ap_xbits");
-   t->om_ap_ybits = LLVMBuildAnd(t->b,
-      LLVMBuildLShr(t->b, w, LLVMConstInt(t->i32, 8, false), ""), m8, "ap_ybits");
    t->om_ap_shift = LLVMBuildAnd(t->b,
       LLVMBuildLShr(t->b, w, LLVMConstInt(t->i32, 16, false), ""), m8, "ap_shift");
 }
@@ -5614,6 +5643,16 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          VP_FAIL(t);
       }
 
+      /* The hardware rasterizer's fragment warps run in any order, so two
+       * fragments of one pixel can reach the merge out of primitive order; the
+       * merge is bracketed so they enter it in launch order. The software
+       * rasterizer needs no bracket: one warp walks a tile's primitives in draw
+       * order. Both calls sit at warp-uniform points, ahead of and after the
+       * coverage-divergent merge. */
+      const bool ordered_merge = !t->sw_raster;
+      if (ordered_merge)
+         emit_vx_frag_order(t, false);
+
       if (t->fs_wide_mask) {
          /* A pass with a wide attachment merges through the lane ABI: a wide
           * target hands over its four raw output lanes (float bits, or the
@@ -5735,17 +5774,17 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
             bb_do, bb_skip);
 
          LLVMPositionBuilderAtEnd(t->b, bb_do);
-         for (unsigned rt = 0; rt < num_color && rt < GFX_OM_MAX_RT; rt++) {
-            emit_vx_om_export(t,
-               emit_om_aperture_addr(t, t->om_ap_xbits, t->om_ap_ybits,
-                                     t->om_ap_shift, pxc, pyc, face,
-                                     LLVMConstInt(t->i32, rt, false)),
-               rgba_rt[rt], depth_i);
-         }
+         LLVMValueRef om_addr = emit_om_aperture_addr(t, t->om_ap_xbits, t->om_ap_shift,
+                                                      pxc, pyc);
+         for (unsigned rt = 0; rt < num_color && rt < GFX_OM_MAX_RT; rt++)
+            emit_vx_om_export(t, om_addr, rgba_rt[rt], emit_om_depth_word(t, depth_i, face, rt));
          LLVMBuildBr(t->b, bb_skip);
 
          LLVMPositionBuilderAtEnd(t->b, bb_skip);
       }
+
+      if (ordered_merge)
+         emit_vx_frag_order(t, true);
    }
 }
 

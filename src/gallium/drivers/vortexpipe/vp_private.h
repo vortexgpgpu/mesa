@@ -466,7 +466,6 @@ enum vp_cpu_reason {
    VP_CPU_SAMPLES,         /* sample count other than 1 or 4 */
    VP_CPU_QUERY,           /* occlusion/statistics/primitives query open */
    VP_CPU_RENDER_COND,     /* query-based conditional rendering */
-   VP_CPU_MULTIVIEW_MRT,   /* multiview pass with several colour attachments */
    VP_CPU_VERTEX_INPUT,    /* vertex buffers the device fetch cannot describe */
    VP_CPU_INDEX_UPLOAD,    /* index buffer or topology translation failed */
    VP_CPU_FRAMEBUFFER,     /* attachment format, or no attachment at all */
@@ -659,6 +658,11 @@ struct vp_context {
     * each back at sync. */
    struct pipe_resource *fb_cbufs[GFX_OM_MAX_RT];
    unsigned              fb_nr_cbufs;
+   /* The level and first layer (3D slice) each attachment's surface names. A
+    * multiview pass adds the view index to the layer. */
+   unsigned              fb_cbuf_level[GFX_OM_MAX_RT];
+   unsigned              fb_cbuf_layer[GFX_OM_MAX_RT];
+   unsigned              fb_zs_level, fb_zs_layer;
    /* Persistent front-end working set, reused across the frame's draws. */
    struct vp_raster_pool *raster_pool;
    /* Framebuffer residency: the colour + depth attachments kept
@@ -688,10 +692,12 @@ struct vp_context {
     * rendered into a plane nothing reads -- worth saying rather than dropping
     * silently. Meaningless at one sample. */
    bool                  rfb_resolved;
-   /* The attachment layer the resident planes mirror. Part of their key, so a
-    * multiview pass moving to the next view resolves the current one back to
-    * its own layer before loading the next. */
-   unsigned              rfb_layer;
+   /* The level and layer of RT0 and of the depth/stencil attachment the resident
+    * planes mirror. Part of their key, so a multiview pass moving to the next
+    * view resolves the current one back to its own layer before loading the
+    * next. */
+   unsigned              rfb_level, rfb_layer;
+   unsigned              rfb_zlevel, rfb_zlayer;
    bool                  rfb_dirty;
    /* The depth/stencil resource rzb mirrors, and whether a draw of the pass
     * wrote depth or stencil, so the pass end carries those back to it. */
@@ -704,6 +710,7 @@ struct vp_context {
    vx_buffer_h           rcb_extra[GFX_OM_MAX_RT];
    struct pipe_resource *rmrt_res[GFX_OM_MAX_RT];
    unsigned              rmrt_bpp[GFX_OM_MAX_RT];
+   unsigned              rmrt_level[GFX_OM_MAX_RT], rmrt_layer[GFX_OM_MAX_RT];
    unsigned              rmrt_nr;
    void (*lp_flush)(struct pipe_context *, struct pipe_fence_handle **, unsigned);
    /* Every sampled view that received a handle (create_texture_handle), keyed

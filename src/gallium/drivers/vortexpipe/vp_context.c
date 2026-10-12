@@ -240,7 +240,6 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_SAMPLES]       = "sample-count",
    [VP_CPU_QUERY]         = "open-query",
    [VP_CPU_RENDER_COND]   = "query-render-condition",
-   [VP_CPU_MULTIVIEW_MRT] = "multiview-mrt",
    [VP_CPU_VERTEX_INPUT]  = "vertex-input",
    [VP_CPU_INDEX_UPLOAD]  = "index-upload",
    [VP_CPU_FRAMEBUFFER]   = "framebuffer",
@@ -542,6 +541,18 @@ vp_set_shader_buffers(struct pipe_context *pipe, enum pipe_shader_type shader,
       }
    }
    vp->lp_set_shader_buffers(pipe, shader, start, count, bufs, writable_mask);
+}
+
+/* Whether a width x height render target fits the fixed-function merger's
+ * export window as a colour+depth pair: x and y padded to powers of two, times
+ * the 8-byte record (VX_types.toml, VX_DCR_OM_APERTURE_*). */
+static bool
+vp_om_aperture_fits(unsigned width, unsigned height)
+{
+   const uint64_t span = (uint64_t)VX_MEM_OM_END_ADDR - (uint64_t)VX_MEM_OM_BASE_ADDR;
+   const unsigned xb = util_logbase2_ceil(MAX2(width, 1u));
+   const unsigned yb = util_logbase2_ceil(MAX2(height, 1u));
+   return (UINT64_C(1) << (xb + yb + 3)) <= span;
 }
 
 /* ---- graphics: vertex-shader hooks ------------------------ */
@@ -1687,14 +1698,24 @@ vp_set_framebuffer_state(struct pipe_context *pipe,
    }
    /* Capture every bound colour attachment (fb_cbufs[0] == fb_color). */
    vp->fb_nr_cbufs = 0;
-   for (unsigned i = 0; i < GFX_OM_MAX_RT; i++)
+   for (unsigned i = 0; i < GFX_OM_MAX_RT; i++) {
       vp->fb_cbufs[i] = NULL;
+      vp->fb_cbuf_level[i] = vp->fb_cbuf_layer[i] = 0;
+   }
    if (fb) {
       unsigned n = fb->nr_cbufs < GFX_OM_MAX_RT ? fb->nr_cbufs : GFX_OM_MAX_RT;
-      for (unsigned i = 0; i < n; i++)
-         vp->fb_cbufs[i] = fb->cbufs[i] ? fb->cbufs[i]->texture : NULL;
+      for (unsigned i = 0; i < n; i++) {
+         const struct pipe_surface *cs = fb->cbufs[i];
+         vp->fb_cbufs[i] = cs ? cs->texture : NULL;
+         if (cs && cs->texture && cs->texture->target != PIPE_BUFFER) {
+            vp->fb_cbuf_level[i] = cs->u.tex.level;
+            vp->fb_cbuf_layer[i] = cs->u.tex.first_layer;
+         }
+      }
       vp->fb_nr_cbufs = n;
    }
+   vp->fb_zs_level = (fb && fb->zsbuf) ? fb->zsbuf->u.tex.level : 0;
+   vp->fb_zs_layer = (fb && fb->zsbuf) ? fb->zsbuf->u.tex.first_layer : 0;
    /* How the fragment variant is compiled to pack each pixel and how the merger
     * is told to store it. Every render target carries its own merger state and
     * the wrapper packs each one separately, so the format, the texel width and
@@ -1764,13 +1785,13 @@ vp_set_framebuffer_state(struct pipe_context *pipe,
  * attachment, run the raster/OM path, write the result back. */
 static bool
 vp_resource_rw(struct pipe_context *pipe, struct pipe_resource *res,
-               unsigned layer, unsigned w, unsigned h, unsigned bpp,
+               unsigned level, unsigned layer, unsigned w, unsigned h, unsigned bpp,
                void *host, bool write)
 {
    if (!res)
       return false;
    struct pipe_transfer *xfer = NULL;
-   uint8_t *map = pipe_texture_map(pipe, res, 0, layer,
+   uint8_t *map = pipe_texture_map(pipe, res, level, layer,
                                    write ? PIPE_MAP_WRITE : PIPE_MAP_READ,
                                    0, 0, w, h, &xfer);
    if (!map)
@@ -1789,9 +1810,10 @@ vp_resource_rw(struct pipe_context *pipe, struct pipe_resource *res,
 
 static bool
 vp_fb_color_read(struct pipe_context *pipe, struct vp_context *vp,
-                 unsigned layer, void *dst)
+                 unsigned view, void *dst)
 {
-   return vp_resource_rw(pipe, vp->fb_color, layer, vp->fb_width, vp->fb_height,
+   return vp_resource_rw(pipe, vp->fb_color, vp->fb_cbuf_level[0],
+                         vp->fb_cbuf_layer[0] + view, vp->fb_width, vp->fb_height,
                          vp->fb_color_bpp[0], dst, false);
 }
 
@@ -1827,7 +1849,7 @@ vp_fb_expand_samples(void *buf, unsigned w, unsigned h, unsigned samples)
  * depth plane would corrupt every draw in the pass rather than fail visibly. */
 static bool
 vp_fb_depth_read(struct pipe_context *pipe, struct vp_context *vp,
-                 unsigned layer, unsigned w, unsigned h, void *dst)
+                 unsigned view, unsigned w, unsigned h, void *dst)
 {
    struct pipe_resource *res = vp->fb_depth;
    if (!res)
@@ -1846,8 +1868,8 @@ vp_fb_depth_read(struct pipe_context *pipe, struct vp_context *vp,
    }
 
    struct pipe_transfer *xfer = NULL;
-   uint8_t *map = pipe_texture_map(pipe, res, 0, layer, PIPE_MAP_READ, 0, 0, w, h,
-                                   &xfer);
+   uint8_t *map = pipe_texture_map(pipe, res, vp->fb_zs_level, vp->fb_zs_layer + view,
+                                   PIPE_MAP_READ, 0, 0, w, h, &xfer);
    if (!map)
       return false;
 
@@ -1963,12 +1985,13 @@ vp_fb_sync_out_multisample(struct vp_context *vp)
    }
    bool ok = vp_buffer_readback(vp->dev, vp->rcb, src, (uint32_t)(words * 4));
    if (ok) {
-      uint8_t *base = (uint8_t *)lpr->tex_data
-                    + (size_t)vp->rfb_layer * lpr->img_stride[0];
+      const unsigned lvl = vp->rfb_level;
+      uint8_t *base = (uint8_t *)lpr->tex_data + lpr->mip_offsets[lvl]
+                    + (size_t)vp->rfb_layer * lpr->img_stride[lvl];
       for (uint32_t sample = 0; sample < ns; sample++) {
          uint8_t *plane = base + (size_t)sample * lpr->sample_stride;
          for (uint32_t y = 0; y < h; y++) {
-            uint32_t *dst = (uint32_t *)(plane + (size_t)y * lpr->row_stride[0]);
+            uint32_t *dst = (uint32_t *)(plane + (size_t)y * lpr->row_stride[lvl]);
             const uint32_t *row = src + (size_t)y * w * ns;
             for (uint32_t x = 0; x < w; x++) {
                dst[x] = row[(size_t)x * ns + sample];
@@ -1991,8 +2014,8 @@ vp_fb_depth_write(struct pipe_context *pipe, struct vp_context *vp, const uint32
    const enum pipe_format fmt = res->format;
    const unsigned w = vp->rfb_w, h = vp->rfb_h;
    struct pipe_transfer *xfer = NULL;
-   uint8_t *map = pipe_texture_map(pipe, res, 0, vp->rfb_layer, PIPE_MAP_WRITE, 0, 0, w, h,
-                                   &xfer);
+   uint8_t *map = pipe_texture_map(pipe, res, vp->rfb_zlevel, vp->rfb_zlayer,
+                                   PIPE_MAP_WRITE, 0, 0, w, h, &xfer);
    if (!map)
       return false;
    for (unsigned y = 0; y < h; y++) {
@@ -2074,8 +2097,8 @@ vp_fb_sync_out(struct pipe_context *pipe, struct vp_context *vp)
    void *host = malloc(stage);
    if (host &&
        vp_buffer_readback(vp->dev, vp->rcb, host, bytes)) {
-      vp_resource_rw(pipe, vp->rfb_res, vp->rfb_layer, vp->rfb_w, vp->rfb_h,
-                     vp->rfb_bpp, host, true);
+      vp_resource_rw(pipe, vp->rfb_res, vp->rfb_level, vp->rfb_layer, vp->rfb_w,
+                     vp->rfb_h, vp->rfb_bpp, host, true);
       /* Write each extra colour attachment (1..) back to its resource. */
       for (unsigned k = 1; k < vp->rmrt_nr; k++) {
          if (!vp->rcb_extra[k] || !vp->rmrt_res[k] || !vp->rmrt_bpp[k]) {
@@ -2083,8 +2106,8 @@ vp_fb_sync_out(struct pipe_context *pipe, struct vp_context *vp)
          }
          const uint32_t kb = vp->rfb_w * vp->rfb_h * vp->rmrt_bpp[k];
          if (vp_buffer_readback(vp->dev, vp->rcb_extra[k], host, kb)) {
-            vp_resource_rw(pipe, vp->rmrt_res[k], 0, vp->rfb_w, vp->rfb_h,
-                           vp->rmrt_bpp[k], host, true);
+            vp_resource_rw(pipe, vp->rmrt_res[k], vp->rmrt_level[k], vp->rmrt_layer[k],
+                           vp->rfb_w, vp->rfb_h, vp->rmrt_bpp[k], host, true);
          }
       }
    }
@@ -2120,16 +2143,19 @@ vp_fb_invalidate(struct pipe_context *pipe, struct vp_context *vp)
  * the far value) once per pass. Returns the device addresses, or false. */
 static bool
 vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
-             uint32_t w, uint32_t h, uint32_t layer,
+             uint32_t w, uint32_t h, uint32_t view,
              const struct vp_om_params *om,
              uint64_t *color_dev, uint64_t *depth_dev)
 {
    /* The sample count and the texel width are part of the key: the buffers are
     * sized from both, so a pass that changes either must not reuse buffers
-    * sized for the old one. */
+    * sized for the old one. The level and layer say which image they mirror. */
+   const unsigned layer  = vp->fb_cbuf_layer[0] + view;
+   const unsigned zlayer = vp->fb_zs_layer + view;
    if (vp->rcb && vp->rfb_res == vp->fb_color && vp->rfb_zres == vp->fb_depth &&
        vp->rfb_w == w && vp->rfb_h == h && vp->rfb_s == vp->fb_samples &&
-       vp->rfb_layer == layer &&
+       vp->rfb_level == vp->fb_cbuf_level[0] && vp->rfb_layer == layer &&
+       vp->rfb_zlevel == vp->fb_zs_level && vp->rfb_zlayer == zlayer &&
        vp->rfb_bpp == vp->fb_color_bpp[0]) {
       /* reuse the resident pass buffers (preserve colour + depth across draws) */
       if (vx_buffer_address(vp->rcb, color_dev) != VX_SUCCESS) return false;
@@ -2159,7 +2185,7 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
    void *cinit = malloc(cdev_bytes);
    bool cok = cinit != NULL;
    if (cok && vp->fb_color)
-      cok = vp_fb_color_read(pipe, vp, layer, cinit);
+      cok = vp_fb_color_read(pipe, vp, view, cinit);
    else if (cok)
       memset(cinit, 0, cdev_bytes);
    if (cok && S > 1)
@@ -2175,7 +2201,7 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
     * GEQUAL count 0 as far, everything else max). */
    void *zinit = malloc(zdev_bytes);
    bool zok = zinit != NULL;
-   if (zok && !vp_fb_depth_read(pipe, vp, layer, w, h, zinit)) {
+   if (zok && !vp_fb_depth_read(pipe, vp, view, w, h, zinit)) {
       uint8_t zfill = (om->depth_func == VX_OM_DEPTH_FUNC_GREATER ||
                        om->depth_func == VX_OM_DEPTH_FUNC_GEQUAL) ? 0x00 : 0xFF;
       memset(zinit, zfill, zbytes);
@@ -2201,7 +2227,10 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
 
    vp->rfb_res = vp->fb_color;
    vp->rfb_w = w; vp->rfb_h = h; vp->rfb_s = vp->fb_samples;
+   vp->rfb_level = vp->fb_cbuf_level[0];
    vp->rfb_layer = layer;
+   vp->rfb_zlevel = vp->fb_zs_level;
+   vp->rfb_zlayer = zlayer;
    vp->rfb_bpp = cbpp;
    vp->rfb_cfmt = vp->fb_color_format[0];
    vp->rfb_dirty = false;
@@ -2218,7 +2247,7 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
  * caller to fill from vp->rcb). Returns false on allocation failure. */
 static bool
 vp_fb_ensure_mrt(struct pipe_context *pipe, struct vp_context *vp,
-                 uint32_t w, uint32_t h, unsigned num,
+                 uint32_t w, uint32_t h, unsigned num, unsigned view,
                  uint64_t color_dev[GFX_OM_MAX_RT])
 {
    if (num > GFX_OM_MAX_RT) num = GFX_OM_MAX_RT;
@@ -2230,7 +2259,8 @@ vp_fb_ensure_mrt(struct pipe_context *pipe, struct vp_context *vp,
    for (unsigned k = 1; k < num && have; k++) {
       const uint32_t bpp = vp->fb_color_bpp[k] ? vp->fb_color_bpp[k] : 4u;
       if (!vp->rcb_extra[k] || vp->rmrt_res[k] != vp->fb_cbufs[k] ||
-          vp->rmrt_bpp[k] != bpp) {
+          vp->rmrt_bpp[k] != bpp || vp->rmrt_level[k] != vp->fb_cbuf_level[k] ||
+          vp->rmrt_layer[k] != vp->fb_cbuf_layer[k] + view) {
          have = false;
       }
    }
@@ -2246,14 +2276,19 @@ vp_fb_ensure_mrt(struct pipe_context *pipe, struct vp_context *vp,
          const uint32_t bytes = w * h * bpp;
          uint64_t dev = 0;
          void *cinit = malloc(bytes);
+         const unsigned level = vp->fb_cbuf_level[k];
+         const unsigned layer = vp->fb_cbuf_layer[k] + view;
          bool ok = cinit && vp->fb_cbufs[k] &&
-                   vp_resource_rw(pipe, vp->fb_cbufs[k], 0, w, h, bpp, cinit, false);
+                   vp_resource_rw(pipe, vp->fb_cbufs[k], level, layer, w, h, bpp,
+                                  cinit, false);
          if (ok)
             ok = vp_dev_upload(vp->dev, cinit, bytes, &vp->rcb_extra[k], &dev);
          free(cinit);
          if (!ok) { vp->rmrt_nr = 0; return false; }
          vp->rmrt_res[k] = vp->fb_cbufs[k];
          vp->rmrt_bpp[k] = bpp;
+         vp->rmrt_level[k] = level;
+         vp->rmrt_layer[k] = layer;
       }
       vp->rmrt_nr = num;
    }
@@ -3819,16 +3854,6 @@ vp_draw_vbo(struct pipe_context *pipe,
          goto llvmpipe;
       }
 
-      /* A multiview pass replays each draw once per view, into its own layer.
-       * The replay is done below, around the device draw; the extra colour
-       * attachments of an MRT pass are the part that is not layered -- they
-       * resolve to layer 0 only -- so that combination still goes to llvmpipe. */
-      if ((vp->fb_viewmask & (vp->fb_viewmask - 1u)) != 0u &&
-          vp->fb_nr_cbufs > 1) {
-         why = VP_CPU_MULTIVIEW_MRT;
-         goto llvmpipe;
-      }
-
       struct vp_fs_variant *fsv = NULL;
       if (fs) {
          /* A colour format the fixed-function merger cannot store has to be
@@ -3855,6 +3880,11 @@ vp_draw_vbo(struct pipe_context *pipe,
               vp->cur_dsa->stencil_writemask[1])) {
             routing.sw_om = true;
          }
+         /* The export address holds x and y in power-of-two fields, so a large
+          * enough render target runs off the top of the aperture window and
+          * would land on another pixel's record. */
+         if (!vp_om_aperture_fits(vp->fb_width, vp->fb_height))
+            routing.sw_om = true;
          const struct vp_fs_variant_key key =
             vp_fs_key_make(&routing, vp->fb_samples, vp->fb_color_bgra_mask,
                            vp->fb_color_wide_mask);
@@ -4135,7 +4165,7 @@ vp_draw_vbo(struct pipe_context *pipe,
          if (use_mrt) {
             mrt.num_color    = num_color;
             mrt.color_dev[0] = color_dev;   /* RT0 shares the resident colour buf */
-            drew = vp_fb_ensure_mrt(pipe, vp, w, h, num_color, mrt.color_dev);
+            drew = vp_fb_ensure_mrt(pipe, vp, w, h, num_color, first_layer, mrt.color_dev);
             for (unsigned k = 0; k < num_color; k++) {
                /* Every per-attachment value expressed in channel order is
                 * swizzled to that attachment's own, so the merger and the DCR
@@ -4237,6 +4267,10 @@ vp_draw_vbo(struct pipe_context *pipe,
                      vp->rfb_zdirty = true;
                   drew = vp_fb_ensure(pipe, vp, w, h, v, &om,
                                       &color_dev, &depth_dev);
+                  if (drew && use_mrt) {
+                     mrt.color_dev[0] = color_dev;
+                     drew = vp_fb_ensure_mrt(pipe, vp, w, h, num_color, v, mrt.color_dev);
+                  }
                   if (!drew) {
                      break;
                   }
@@ -5062,7 +5096,7 @@ vp_blit_resolve_resident(struct pipe_context *pipe, struct vp_context *vp,
    void *host = malloc(bytes);
    bool ok = host && vp_buffer_readback(vp->dev, vp->rcb_resolved, host, bytes);
    if (ok) {
-      ok = vp_resource_rw(pipe, info->dst.resource, info->dst.box.z,
+      ok = vp_resource_rw(pipe, info->dst.resource, info->dst.level, info->dst.box.z,
                           vp->rfb_w, vp->rfb_h, vp->rfb_bpp, host, true);
    }
    free(host);
