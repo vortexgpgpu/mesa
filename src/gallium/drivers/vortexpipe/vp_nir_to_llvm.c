@@ -873,7 +873,10 @@ emit_vs_fetch(struct vp_tr *t, unsigned loc, unsigned comp, unsigned ncomp,
    }
 
    const struct util_format_description *desc = util_format_description(fmt);
+   /* The packed floats are the two non-plain layouts a vertex buffer takes; the
+    * 11/10-bit one decodes through the packed-word path like any plain format. */
    if (!desc || (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN &&
+                 fmt != PIPE_FORMAT_R11G11B10_FLOAT &&
                  fmt != PIPE_FORMAT_R9G9B9E5_FLOAT)) {
       VP_FAIL(t);
       return;
