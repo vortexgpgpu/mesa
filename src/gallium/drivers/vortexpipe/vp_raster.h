@@ -25,7 +25,7 @@ struct pipe_screen;
 #include "vp_nir_to_llvm.h"      /* struct vp_vs_layout */
 #include "gfx_fs_desc_abi.h"     /* GFX_FS_DESC_SLOTS */
 #include "gfx_sw_abi.h"          /* gfx_sw_texstate_t */
-#include "gfx_frontend_abi.h"    /* blit_arg_t */
+#include "gfx_frontend_abi.h"    /* blit_arg_t, blit_raw_arg_t, clear_arg_t, texel_copy_arg_t */
 #include "vp_launch.h"           /* struct vp_tex_heap */
 
 #ifdef __cplusplus
@@ -151,7 +151,8 @@ struct vp_tex_params {
    uint32_t    min_lod;     /* sampler LOD clamp lower bound, Q(VX_TEX_LOD_FRAC_BITS) */
    uint32_t    max_lod;     /* sampler LOD clamp upper bound, Q(VX_TEX_LOD_FRAC_BITS) */
    int32_t     lod_bias;    /* sampler LOD bias, signed Q(VX_TEX_LOD_FRAC_BITS) */
-   uint32_t    depth;       /* mip-0 depth-slice count (sampler3D); 0 => not 3D */
+   uint32_t    depth;       /* 3D: base-level slice count; arrays: layer count; 0 otherwise */
+   bool        is_3d;       /* depth counts 3D slices (minified per level), not layers */
    uint32_t    wrap_w;      /* VX_TEX_WRAP_* for the 3D depth (r) axis */
    uint32_t    border;      /* CLAMP_TO_BORDER colour, ARGB8888 */
 };
@@ -244,6 +245,34 @@ bool vp_raster_resolve_msaa(vx_device_h dev, struct vp_raster_pool *pool,
 bool vp_raster_blit(vx_device_h dev, struct vp_raster_pool *pool,
                     const gfx_sw_texstate_t *ts, blit_arg_t *arg,
                     void *dst, uint32_t dst_bytes);
+
+/* Raw nearest blit of one source slice into a destination staging plane, on the
+ * device (blit_raw_k). Both host copies are staged in and the plane comes back;
+ * arg->src_addr and arg->dst_addr are filled here. */
+bool vp_raster_blit_raw(vx_device_h dev, struct vp_raster_pool *pool,
+                        blit_raw_arg_t *arg, const void *src, uint32_t src_bytes,
+                        void *dst, uint32_t dst_bytes);
+
+/* Fill a box of a host staging span on the device (clear_k): the span goes to the
+ * device, every texel of the box takes arg->value under arg->mask, and the span
+ * comes back. arg->dst_addr is filled here. */
+bool vp_raster_clear(vx_device_h dev, struct vp_raster_pool *pool, clear_arg_t *arg,
+                     void *span, uint32_t span_bytes);
+
+/* Copy a byte range of every texel of a box between two host spans of
+ * different texel layouts, on the device (texel_copy_k). Both spans are staged
+ * in and the destination comes back; arg->src_addr and dst_addr are filled here. */
+bool vp_raster_texel_copy(vx_device_h dev, struct vp_raster_pool *pool,
+                          texel_copy_arg_t *arg, const void *src, uint32_t src_bytes,
+                          void *dst, uint32_t dst_bytes);
+
+/* A strided copy run by the device's DMA engine. Both host spans are staged in
+ * -- the destination too, since the rect leaves the bytes between its rows
+ * untouched -- copied on the device, and the destination span read back, so the
+ * host bytes stay authoritative. `rect` is relative to the spans: its buffer_*
+ * fields describe `dst`, its host_* fields `src`. */
+bool vp_dev_copy_rect(vx_device_h dev, const void *src, uint32_t src_span,
+                      void *dst, uint32_t dst_span, const vx_rect_info_t *rect);
 
 #ifdef __cplusplus
 }

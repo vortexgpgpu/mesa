@@ -164,7 +164,7 @@ struct vp_raster_pool {
     * the device once and reused across every draw (it never changes), instead
     * of reloaded per draw. */
    vx_module_h fe_module;
-   vx_kernel_h k_setup, k_binning, k_resolve, k_blit;
+   vx_kernel_h k_setup, k_binning, k_resolve, k_blit, k_blit_raw, k_clear, k_texel_copy;
    /* SW sampler / output-merger: small resident descriptors the FS reads
     * (tex via arg[1], om via arg[2]) when the unit is routed to software;
     * created once, rewritten per draw. */
@@ -189,6 +189,9 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
       if (b) vx_buffer_release(b);
    if (pool->texstate_buf) vx_buffer_release(pool->texstate_buf);
    if (pool->omstate_buf)  vx_buffer_release(pool->omstate_buf);
+   if (pool->k_texel_copy) vx_kernel_release(pool->k_texel_copy);
+   if (pool->k_clear)   vx_kernel_release(pool->k_clear);
+   if (pool->k_blit_raw) vx_kernel_release(pool->k_blit_raw);
    if (pool->k_blit)    vx_kernel_release(pool->k_blit);
    if (pool->k_resolve) vx_kernel_release(pool->k_resolve);
    if (pool->k_binning) vx_kernel_release(pool->k_binning);
@@ -216,7 +219,10 @@ vp_pool_module(vx_device_h dev, struct vp_raster_pool *pool)
    if (vx_module_get_kernel(pool->fe_module, "setup_k", &pool->k_setup) != VX_SUCCESS ||
        vx_module_get_kernel(pool->fe_module, "binning_k", &pool->k_binning) != VX_SUCCESS ||
        vx_module_get_kernel(pool->fe_module, "msaa_resolve_k", &pool->k_resolve) != VX_SUCCESS ||
-       vx_module_get_kernel(pool->fe_module, "blit_k", &pool->k_blit) != VX_SUCCESS) {
+       vx_module_get_kernel(pool->fe_module, "blit_k", &pool->k_blit) != VX_SUCCESS ||
+       vx_module_get_kernel(pool->fe_module, "blit_raw_k", &pool->k_blit_raw) != VX_SUCCESS ||
+       vx_module_get_kernel(pool->fe_module, "clear_k", &pool->k_clear) != VX_SUCCESS ||
+       vx_module_get_kernel(pool->fe_module, "texel_copy_k", &pool->k_texel_copy) != VX_SUCCESS) {
       /* Drop the module rather than leave it cached: a later call would find
        * fe_module set, return success, and launch through a null kernel. */
       mesa_loge("vortexpipe: raster: front-end module is missing a kernel entry");
@@ -346,6 +352,194 @@ vp_raster_blit(vx_device_h dev, struct vp_raster_pool *pool,
 done:
    if (dstbuf) vx_buffer_release(dstbuf);
    if (tsbuf) vx_buffer_release(tsbuf);
+   if (q) vx_queue_release(q);
+   return ok;
+}
+
+extern "C" bool
+vp_raster_blit_raw(vx_device_h dev, struct vp_raster_pool *pool, blit_raw_arg_t *arg,
+                   const void *src, uint32_t src_bytes, void *dst, uint32_t dst_bytes)
+{
+   if (!pool || !arg || !src || !dst || !src_bytes || !dst_bytes ||
+       !arg->dst_w || !arg->dst_h)
+      return false;
+   if (!vp_pool_module(dev, pool))
+      return false;
+
+   vx_queue_h q = NULL;
+   vx_buffer_h sbuf = NULL, dbuf = NULL;
+   bool ok = false;
+   uint64_t src_dev = 0, dst_dev = 0;
+
+   VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(blit raw)");
+   VP_CHECK(vx_buffer_create(dev, src_bytes, VX_MEM_READ, &sbuf), "vx_buffer_create(blit raw src)");
+   VP_CHECK(vx_buffer_address(sbuf, &src_dev), "vx_buffer_address(blit raw src)");
+   VP_CHECK(vx_buffer_create(dev, dst_bytes, 0, &dbuf), "vx_buffer_create(blit raw dst)");
+   VP_CHECK(vx_buffer_address(dbuf, &dst_dev), "vx_buffer_address(blit raw dst)");
+   VP_CHECK(vx_enqueue_write(q, sbuf, 0, src, src_bytes, 0, NULL, NULL),
+            "vx_enqueue_write(blit raw src)");
+   VP_CHECK(vx_enqueue_write(q, dbuf, 0, dst, dst_bytes, 0, NULL, NULL),
+            "vx_enqueue_write(blit raw dst)");
+   {
+      arg->src_addr = src_dev;
+      arg->dst_addr = dst_dev;
+      uint32_t n = arg->dst_w * arg->dst_h, gdim[1] = { 1 }, bdim[1] = { 1 };
+      VP_CHECK(vx_device_max_occupancy_grid(dev, 1, &n, gdim, bdim),
+               "vx_device_max_occupancy_grid(blit raw)");
+
+      vx_launch_info_t li{};
+      li.struct_size = sizeof(li);
+      li.kernel      = pool->k_blit_raw;
+      li.args_host   = arg;
+      li.args_size   = sizeof(*arg);
+      li.ndim        = 1;
+      li.grid_dim[0]  = gdim[0];
+      li.block_dim[0] = bdim[0];
+
+      vx_command_t cmd{};
+      cmd.type = VX_COMMAND_LAUNCH;
+      cmd.data.launch = &li;
+      VP_CHECK(vx_enqueue_draw(q, &cmd, 1, 0, NULL, NULL), "vx_enqueue_draw(blit raw)");
+      VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(blit raw)");
+   }
+   ok = vp_buffer_readback(dev, dbuf, dst, dst_bytes);
+
+done:
+   if (dbuf) vx_buffer_release(dbuf);
+   if (sbuf) vx_buffer_release(sbuf);
+   if (q) vx_queue_release(q);
+   return ok;
+}
+
+extern "C" bool
+vp_raster_clear(vx_device_h dev, struct vp_raster_pool *pool, clear_arg_t *arg,
+                void *span, uint32_t span_bytes)
+{
+   if (!pool || !arg || !span || !span_bytes || !arg->w || !arg->h || !arg->d)
+      return false;
+   if (!vp_pool_module(dev, pool))
+      return false;
+
+   vx_queue_h q = NULL;
+   vx_buffer_h buf = NULL;
+   bool ok = false;
+   uint64_t dev_addr = 0;
+
+   VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(clear)");
+   VP_CHECK(vx_buffer_create(dev, span_bytes, 0, &buf), "vx_buffer_create(clear)");
+   VP_CHECK(vx_buffer_address(buf, &dev_addr), "vx_buffer_address(clear)");
+   VP_CHECK(vx_enqueue_write(q, buf, 0, span, span_bytes, 0, NULL, NULL),
+            "vx_enqueue_write(clear)");
+   {
+      arg->dst_addr = dev_addr;
+      uint32_t n = arg->w * arg->h * arg->d, gdim[1] = { 1 }, bdim[1] = { 1 };
+      VP_CHECK(vx_device_max_occupancy_grid(dev, 1, &n, gdim, bdim),
+               "vx_device_max_occupancy_grid(clear)");
+
+      vx_launch_info_t li{};
+      li.struct_size = sizeof(li);
+      li.kernel      = pool->k_clear;
+      li.args_host   = arg;
+      li.args_size   = sizeof(*arg);
+      li.ndim        = 1;
+      li.grid_dim[0]  = gdim[0];
+      li.block_dim[0] = bdim[0];
+
+      vx_command_t cmd{};
+      cmd.type = VX_COMMAND_LAUNCH;
+      cmd.data.launch = &li;
+      VP_CHECK(vx_enqueue_draw(q, &cmd, 1, 0, NULL, NULL), "vx_enqueue_draw(clear)");
+      VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(clear)");
+   }
+   ok = vp_buffer_readback(dev, buf, span, span_bytes);
+
+done:
+   if (buf) vx_buffer_release(buf);
+   if (q) vx_queue_release(q);
+   return ok;
+}
+
+extern "C" bool
+vp_raster_texel_copy(vx_device_h dev, struct vp_raster_pool *pool, texel_copy_arg_t *arg,
+                     const void *src, uint32_t src_bytes, void *dst, uint32_t dst_bytes)
+{
+   if (!pool || !arg || !src || !dst || !src_bytes || !dst_bytes ||
+       !arg->w || !arg->h || !arg->d)
+      return false;
+   if (!vp_pool_module(dev, pool))
+      return false;
+
+   vx_queue_h q = NULL;
+   vx_buffer_h sbuf = NULL, dbuf = NULL;
+   bool ok = false;
+   uint64_t src_dev = 0, dst_dev = 0;
+
+   VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(texel copy)");
+   VP_CHECK(vx_buffer_create(dev, src_bytes, VX_MEM_READ, &sbuf), "vx_buffer_create(texel copy src)");
+   VP_CHECK(vx_buffer_address(sbuf, &src_dev), "vx_buffer_address(texel copy src)");
+   VP_CHECK(vx_buffer_create(dev, dst_bytes, 0, &dbuf), "vx_buffer_create(texel copy dst)");
+   VP_CHECK(vx_buffer_address(dbuf, &dst_dev), "vx_buffer_address(texel copy dst)");
+   VP_CHECK(vx_enqueue_write(q, sbuf, 0, src, src_bytes, 0, NULL, NULL),
+            "vx_enqueue_write(texel copy src)");
+   VP_CHECK(vx_enqueue_write(q, dbuf, 0, dst, dst_bytes, 0, NULL, NULL),
+            "vx_enqueue_write(texel copy dst)");
+   {
+      arg->src_addr = src_dev;
+      arg->dst_addr = dst_dev;
+      uint32_t n = arg->w * arg->h * arg->d, gdim[1] = { 1 }, bdim[1] = { 1 };
+      VP_CHECK(vx_device_max_occupancy_grid(dev, 1, &n, gdim, bdim),
+               "vx_device_max_occupancy_grid(texel copy)");
+
+      vx_launch_info_t li{};
+      li.struct_size = sizeof(li);
+      li.kernel      = pool->k_texel_copy;
+      li.args_host   = arg;
+      li.args_size   = sizeof(*arg);
+      li.ndim        = 1;
+      li.grid_dim[0]  = gdim[0];
+      li.block_dim[0] = bdim[0];
+
+      vx_command_t cmd{};
+      cmd.type = VX_COMMAND_LAUNCH;
+      cmd.data.launch = &li;
+      VP_CHECK(vx_enqueue_draw(q, &cmd, 1, 0, NULL, NULL), "vx_enqueue_draw(texel copy)");
+      VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(texel copy)");
+   }
+   ok = vp_buffer_readback(dev, dbuf, dst, dst_bytes);
+
+done:
+   if (dbuf) vx_buffer_release(dbuf);
+   if (sbuf) vx_buffer_release(sbuf);
+   if (q) vx_queue_release(q);
+   return ok;
+}
+
+extern "C" bool
+vp_dev_copy_rect(vx_device_h dev, const void *src, uint32_t src_span,
+                 void *dst, uint32_t dst_span, const vx_rect_info_t *rect)
+{
+   if (!dev || !src || !dst || !src_span || !dst_span || !rect)
+      return false;
+
+   vx_queue_h q = NULL;
+   vx_buffer_h sbuf = NULL, dbuf = NULL;
+   bool ok = false;
+
+   VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(copy)");
+   VP_CHECK(vx_buffer_create(dev, src_span, VX_MEM_READ, &sbuf), "vx_buffer_create(copy src)");
+   VP_CHECK(vx_buffer_create(dev, dst_span, 0, &dbuf), "vx_buffer_create(copy dst)");
+   VP_CHECK(vx_enqueue_write(q, sbuf, 0, src, src_span, 0, NULL, NULL),
+            "vx_enqueue_write(copy src)");
+   VP_CHECK(vx_enqueue_write(q, dbuf, 0, dst, dst_span, 0, NULL, NULL),
+            "vx_enqueue_write(copy dst)");
+   VP_CHECK(vx_enqueue_copy_rect(q, dbuf, sbuf, rect, 0, NULL, NULL),
+            "vx_enqueue_copy_rect");
+   VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(copy)");
+   ok = vp_buffer_readback(dev, dbuf, dst, dst_span);
+
+done:
+   if (dbuf) vx_buffer_release(dbuf);
+   if (sbuf) vx_buffer_release(sbuf);
    if (q) vx_queue_release(q);
    return ok;
 }

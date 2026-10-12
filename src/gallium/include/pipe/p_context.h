@@ -690,6 +690,30 @@ struct pipe_context {
                                 unsigned src_level,
                                 const struct pipe_box *src_box);
 
+   /**
+    * Optional copies between a texture box and a buffer laid out with explicit
+    * pitches (rows of `row_stride` bytes, slices of `image_stride` bytes from
+    * byte `offset`). The buffer side holds texels of `buffer_format`, which is
+    * either the texture's format or, for a depth/stencil texture, the format of
+    * one of its aspects (its depth-only format, or PIPE_FORMAT_S8_UINT). As
+    * for texture_map, the box selects array layers (1D arrays included) and 3D
+    * slices with z. Return true once the copy is handled. Return false,
+    * having done nothing, for a copy the driver does not take; the caller then
+    * copies through mappings.
+    */
+   bool (*copy_buffer_to_texture)(struct pipe_context *pipe,
+                                  struct pipe_resource *dst, unsigned level,
+                                  const struct pipe_box *box,
+                                  struct pipe_resource *src, uint64_t offset,
+                                  unsigned row_stride, uint64_t image_stride,
+                                  enum pipe_format buffer_format);
+   bool (*copy_texture_to_buffer)(struct pipe_context *pipe,
+                                  struct pipe_resource *dst, uint64_t offset,
+                                  unsigned row_stride, uint64_t image_stride,
+                                  enum pipe_format buffer_format,
+                                  struct pipe_resource *src, unsigned level,
+                                  const struct pipe_box *box);
+
    /* Optimal hardware path for blitting pixels.
     * Scaling, format conversion, up- and downsampling (resolve) are allowed.
     */

@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "vp_private.h"
+#include "llvmpipe/lp_flush.h"
 #include "llvmpipe/lp_texture.h"   /* llvmpipe_resource_is_texture */
 #include "gallivm/lp_bld_jit_types.h" /* lp_descriptor, lp_texture_handle */
 #include "vp_nir_to_llvm.h"
@@ -35,6 +36,9 @@
 #include "util/simple_mtx.h"
 #include "util/u_memory.h"
 #include "util/u_inlines.h"   /* pipe_buffer_map / unmap */
+#include "util/box.h"
+#include "util/u_framebuffer.h"
+#include "util/u_pack_color.h"
 #include "util/log.h"
 
 #include "nir.h"
@@ -255,8 +259,8 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
 
 /* Counts one llvmpipe execution of `op` under `why`. Under STRICT each reason
  * is also logged once per context: a refusable op is an error and the caller
- * must drop the work (returns true); a transfer op is a warning and still
- * runs, so it does not fail a run on its own. */
+ * must drop the work (returns true); a non-refusable one (a query result,
+ * which only llvmpipe holds, or work that has already run) is a warning. */
 static bool
 vp_cpu_work(struct vp_context *vp, const char *op, enum vp_cpu_reason why,
             bool refusable)
@@ -1533,6 +1537,7 @@ vp_set_framebuffer_state(struct pipe_context *pipe,
     * shader translator, so the usual refuse-what-we-cannot-translate route
     * cannot see it. */
    vp->fb_viewmask = fb ? fb->viewmask : 0u;
+   util_copy_framebuffer_state(&vp->fb_state, fb);
    /* Sample count of the pass, from the first colour attachment -- or from the
     * framebuffer itself, which is the only place a no-attachment pass carries
     * it. Everything downstream is keyed on this: which fragment variant is
@@ -2389,6 +2394,7 @@ vp_tex_params_init(struct vp_tex_params *tex, struct pipe_resource *res,
                  view_target == PIPE_TEXTURE_1D_ARRAY)
                    ? view_layers
                    : 0u;
+   tex->is_3d = res->target == PIPE_TEXTURE_3D;
    tex->mip_enable = smp ? smp->mip_enable : false;
    tex->mip_linear = smp ? smp->mip_linear : false;
    tex->min_lod  = smp ? smp->min_lod : 0u;
@@ -2437,6 +2443,8 @@ vp_tex_rebase_level(struct vp_tex_params *tex, uint64_t *tex_dev, uint32_t base_
    }
    tex->width  = (tex->width  >> base_lvl) ? (tex->width  >> base_lvl) : 1u;
    tex->height = (tex->height >> base_lvl) ? (tex->height >> base_lvl) : 1u;
+   if (tex->is_3d)
+      tex->depth = (tex->depth >> base_lvl) ? (tex->depth >> base_lvl) : 1u;
 }
 
 /* Ensure a sampled texture is uploaded + resident. The mip chain is read back to
@@ -4166,8 +4174,9 @@ vp_draw_vbo(struct pipe_context *pipe,
        * state / no hardware raster). Indexed draws skip this path — the
        * standalone VS launch does not resolve the index buffer — and drop
        * straight to the llvmpipe indexed draw. Instanced draws also skip it (the
-       * standalone launch runs one instance only); llvmpipe handles instancing. */
-      if (vin_ok && !dev_indexed && info->instance_count == 1) {
+       * standalone launch runs one instance only); llvmpipe handles instancing.
+       * STRICT refuses it, since llvmpipe still rasterizes. */
+      if (vin_ok && !dev_indexed && info->instance_count == 1 && !vp_strict_mode()) {
          vx_buffer_h vsbuf  = NULL;
          uint64_t    vsaddr = 0;
          if (vp_launch_vs(pipe->screen, vp->dev, vs->vxbin, vs->vxbin_size,
@@ -4242,6 +4251,7 @@ vp_context_destroy(struct pipe_context *pipe)
       fprintf(stderr, "%s\n", line);
    }
 
+   util_unreference_framebuffer_state(&vp->fb_state);
    free(vp->counting_queries);
    vp->counting_queries = NULL;
    vp->n_counting_queries = 0;
@@ -4358,13 +4368,30 @@ vp_transfer_unmap(struct pipe_context *pipe, struct pipe_transfer *xfer)
    }
 }
 
+static bool vp_clear_texture_device(struct pipe_context *pipe, struct vp_context *vp,
+                                    struct pipe_resource *res, unsigned level,
+                                    const struct pipe_box *box, const void *data);
+static bool vp_clear_rt_device(struct pipe_context *pipe, struct vp_context *vp,
+                               struct pipe_surface *dst,
+                               const union pipe_color_union *color,
+                               unsigned x, unsigned y, unsigned w, unsigned h);
+static bool vp_clear_zs_device(struct pipe_context *pipe, struct vp_context *vp,
+                               struct pipe_surface *dst, unsigned flags,
+                               double depth, unsigned stencil,
+                               unsigned x, unsigned y, unsigned w, unsigned h);
+static bool vp_render_cond_skips(struct pipe_context *pipe, struct vp_context *vp,
+                                 bool *needs_cpu);
+
 static void
 vp_clear_texture(struct pipe_context *pipe, struct pipe_resource *res,
                  unsigned level, const struct pipe_box *box, const void *data)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   vp_cpu_work(vp, "clear_texture", VP_CPU_CLEAR, false);
-   vp->lp_clear_texture(pipe, res, level, box, data);
+   if (!vp_clear_texture_device(pipe, vp, res, level, box, data)) {
+      if (!vp_cpu_work(vp, "clear_texture", VP_CPU_CLEAR, true)) {
+         vp->lp_clear_texture(pipe, res, level, box, data);
+      }
+   }
    vp_dirty_resource(pipe, res);
 }
 
@@ -4376,9 +4403,16 @@ vp_clear_render_target(struct pipe_context *pipe, struct pipe_surface *dst,
                        bool render_condition_enabled)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   vp_cpu_work(vp, "clear_render_target", VP_CPU_CLEAR, false);
-   vp->lp_clear_render_target(pipe, dst, color, dstx, dsty, width, height,
-                              render_condition_enabled);
+   bool needs_cpu = false;
+   if (render_condition_enabled && vp_render_cond_skips(pipe, vp, &needs_cpu))
+      return;
+   if ((render_condition_enabled && needs_cpu) ||
+       !vp_clear_rt_device(pipe, vp, dst, color, dstx, dsty, width, height)) {
+      if (!vp_cpu_work(vp, "clear_render_target", VP_CPU_CLEAR, true)) {
+         vp->lp_clear_render_target(pipe, dst, color, dstx, dsty, width, height,
+                                    render_condition_enabled);
+      }
+   }
    vp_dirty_resource(pipe, dst ? dst->texture : NULL);
 }
 
@@ -4390,11 +4424,300 @@ vp_clear_depth_stencil(struct pipe_context *pipe, struct pipe_surface *dst,
                        bool render_condition_enabled)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   vp_cpu_work(vp, "clear_depth_stencil", VP_CPU_CLEAR, false);
-   vp->lp_clear_depth_stencil(pipe, dst, clear_flags, depth, stencil,
-                              dstx, dsty, width, height,
-                              render_condition_enabled);
+   bool needs_cpu = false;
+   if (render_condition_enabled && vp_render_cond_skips(pipe, vp, &needs_cpu))
+      return;
+   if ((render_condition_enabled && needs_cpu) ||
+       !vp_clear_zs_device(pipe, vp, dst, clear_flags, depth, stencil,
+                           dstx, dsty, width, height)) {
+      if (!vp_cpu_work(vp, "clear_depth_stencil", VP_CPU_CLEAR, true)) {
+         vp->lp_clear_depth_stencil(pipe, dst, clear_flags, depth, stencil,
+                                    dstx, dsty, width, height,
+                                    render_condition_enabled);
+      }
+   }
    vp_dirty_resource(pipe, dst ? dst->texture : NULL);
+}
+
+/* Host byte layout of one level of a resource: where it starts and how its
+ * rows and slices (3D slices, cube faces, array layers) are pitched. A
+ * multisample texture holds `samples` such planes, `sample_stride` apart. */
+struct vp_copy_geom {
+   uint8_t *base;
+   uint32_t row_pitch;
+   uint64_t slice_pitch;
+   unsigned samples;
+   uint64_t sample_stride;
+};
+
+/* The host layout of `res` at `level`, after waiting for llvmpipe's queued
+ * work on it, which may still be reading or writing that host copy. */
+static bool
+vp_copy_geom_of(struct pipe_context *pipe, struct pipe_resource *res,
+                unsigned level, bool write, struct vp_copy_geom *g)
+{
+   struct llvmpipe_resource *lpr = llvmpipe_resource(res);
+   llvmpipe_flush_resource(pipe, res, level, !write, true, false, "vortexpipe transfer");
+   g->samples = 1;
+   g->sample_stride = 0;
+   if (res->target == PIPE_BUFFER) {
+      g->base = lpr->data;
+      g->row_pitch = res->width0;
+      g->slice_pitch = res->width0;
+      return g->base != NULL;
+   }
+   if (!lpr->tex_data)
+      return false;
+   g->base = (uint8_t *)lpr->tex_data + lpr->mip_offsets[level];
+   g->row_pitch = lpr->row_stride[level];
+   g->slice_pitch = lpr->img_stride[level];
+   if (res->nr_samples > 1) {
+      g->samples = res->nr_samples;
+      g->sample_stride = lpr->sample_stride;
+   }
+   return true;
+}
+
+/* True while `res` has a device-resident copy of a render pass ahead of it. */
+static bool
+vp_res_in_resident_fb(const struct vp_context *vp, const struct pipe_resource *res)
+{
+   if (res == vp->rfb_res || res == vp->rfb_zres)
+      return true;
+   for (unsigned k = 0; k < GFX_OM_MAX_RT; k++) {
+      if (res == vp->rmrt_res[k])
+         return true;
+   }
+   return false;
+}
+
+/* resource_copy_region on the device's DMA engine. The two resources share a
+ * block size (a gallium requirement), so the copy is a byte rect over block
+ * rows. A 1D array's rows and layers are equally pitched, so its layers may
+ * sit in either y or z. Returns false for a copy the rect cannot express;
+ * a failure part-way through leaves the samples before it copied. */
+static bool
+vp_copy_region_device(struct pipe_context *pipe, struct vp_context *vp,
+                      struct pipe_resource *dst, unsigned dst_level,
+                      unsigned dstx, unsigned dsty, unsigned dstz,
+                      struct pipe_resource *src, unsigned src_level,
+                      const struct pipe_box *box)
+{
+   struct vp_copy_geom sg, dg;
+   if (!vp->dev || !box || box->width <= 0 || box->height <= 0 || box->depth <= 0 ||
+       !vp_copy_geom_of(pipe, src, src_level, false, &sg) ||
+       !vp_copy_geom_of(pipe, dst, dst_level, true, &dg))
+      return false;
+   if ((src->target == PIPE_BUFFER) != (dst->target == PIPE_BUFFER) ||
+       sg.samples != dg.samples)
+      return false;
+   const unsigned bpp = util_format_get_blocksize(src->format);
+   if (!bpp || bpp != util_format_get_blocksize(dst->format))
+      return false;
+
+   /* Block sizes match but block dimensions need not (BC1 <-> R32G32_UINT):
+    * each offset is in its own resource's texels. */
+   const unsigned bw = util_format_get_blockwidth(src->format);
+   const unsigned bh = util_format_get_blockheight(src->format);
+   const unsigned dbw = util_format_get_blockwidth(dst->format);
+   const unsigned dbh = util_format_get_blockheight(dst->format);
+   const unsigned w = box->width, h = box->height, d = box->depth;
+   const uint64_t row_bytes = (uint64_t)DIV_ROUND_UP(w, bw) * bpp;
+   const uint64_t rows = DIV_ROUND_UP(h, bh);
+   const uint64_t s_first = box->z * sg.slice_pitch + (box->y / bh) * (uint64_t)sg.row_pitch +
+                            (box->x / bw) * (uint64_t)bpp;
+   const uint64_t d_first = dstz * dg.slice_pitch + (dsty / dbh) * (uint64_t)dg.row_pitch +
+                            (dstx / dbw) * (uint64_t)bpp;
+   const uint64_t s_span = (d - 1) * sg.slice_pitch + (rows - 1) * sg.row_pitch + row_bytes;
+   const uint64_t d_span = (d - 1) * dg.slice_pitch + (rows - 1) * dg.row_pitch + row_bytes;
+   if (s_span > UINT32_MAX || d_span > UINT32_MAX)
+      return false;
+
+   /* A resident render target is ahead of its resource; bring it back first. */
+   if (vp_res_in_resident_fb(vp, src) || vp_res_in_resident_fb(vp, dst))
+      vp_fb_invalidate(pipe, vp);
+
+   vx_rect_info_t rect;
+   memset(&rect, 0, sizeof rect);
+   rect.struct_size = sizeof rect;
+   rect.region[0] = row_bytes;
+   rect.region[1] = rows;
+   rect.region[2] = d;
+   rect.buffer_row_pitch = dg.row_pitch;
+   rect.buffer_slice_pitch = dg.slice_pitch;
+   rect.host_row_pitch = sg.row_pitch;
+   rect.host_slice_pitch = sg.slice_pitch;
+   bool ok = true;
+   for (unsigned s = 0; ok && s < sg.samples; s++)
+      ok = vp_dev_copy_rect(vp->dev, sg.base + s * sg.sample_stride + s_first,
+                            (uint32_t)s_span,
+                            dg.base + s * dg.sample_stride + d_first,
+                            (uint32_t)d_span, &rect);
+   return ok;
+}
+
+/* For an operation that honours the render condition: true when the bound
+ * memory predicate says to skip it. A query predicate has no host-visible word,
+ * so only llvmpipe can test it (*needs_cpu). */
+static bool
+vp_render_cond_skips(struct pipe_context *pipe, struct vp_context *vp,
+                     bool *needs_cpu)
+{
+   *needs_cpu = vp->render_cond_query;
+   if (!vp->render_cond_buf)
+      return false;
+   uint32_t pred = 0;
+   pipe_buffer_read(pipe, vp->render_cond_buf, vp->render_cond_offset,
+                    sizeof(pred), &pred);
+   return (pred == 0) != vp->render_cond_cond;
+}
+
+/* Fill a box of one level on the device: every texel takes `value` under
+ * `mask`. The box is in texels; a 1D array's layers may sit in y or z (its
+ * rows and layers are equally pitched). Returns false for a fill the device
+ * kernel cannot express. */
+static bool
+vp_fill_box_device(struct pipe_context *pipe, struct vp_context *vp,
+                   struct pipe_resource *res, unsigned level,
+                   const struct pipe_box *box,
+                   const uint32_t value[4], const uint32_t mask[4])
+{
+   struct vp_copy_geom g;
+   const unsigned tb = util_format_get_blocksize(res->format);
+   if (!vp->dev || !vp->raster_pool || !box || box->width <= 0 ||
+       box->height <= 0 || box->depth <= 0 || !tb || tb > 16 ||
+       util_format_get_blockwidth(res->format) != 1 ||
+       util_format_get_blockheight(res->format) != 1 ||
+       !vp_copy_geom_of(pipe, res, level, true, &g) || g.slice_pitch > UINT32_MAX)
+      return false;
+   const unsigned x = box->x, y = box->y, z = box->z;
+   const unsigned w = box->width, h = box->height, d = box->depth;
+   const uint64_t first = z * g.slice_pitch + y * (uint64_t)g.row_pitch +
+                          x * (uint64_t)tb;
+   const uint64_t span = (d - 1) * g.slice_pitch + (h - 1) * (uint64_t)g.row_pitch +
+                         w * (uint64_t)tb;
+   if (span > UINT32_MAX)
+      return false;
+
+   if (vp_res_in_resident_fb(vp, res))
+      vp_fb_invalidate(pipe, vp);
+
+   clear_arg_t a;
+   memset(&a, 0, sizeof a);
+   a.texel_bytes = tb;
+   a.w = w;
+   a.h = h;
+   a.d = d;
+   a.row_pitch = g.row_pitch;
+   a.slice_pitch = (uint32_t)g.slice_pitch;
+   memcpy(a.value, value, sizeof a.value);
+   memcpy(a.mask, mask, sizeof a.mask);
+   bool ok = true;
+   for (unsigned s = 0; ok && s < g.samples; s++) {
+      clear_arg_t as = a;
+      ok = vp_raster_clear(vp->dev, vp->raster_pool, &as,
+                           g.base + s * g.sample_stride + first, (uint32_t)span);
+   }
+   return ok;
+}
+
+static bool
+vp_clear_texture_device(struct pipe_context *pipe, struct vp_context *vp,
+                        struct pipe_resource *res, unsigned level,
+                        const struct pipe_box *box, const void *data)
+{
+   const unsigned tb = res ? util_format_get_blocksize(res->format) : 0;
+   if (!res || !data || !tb || tb > 16)
+      return false;
+   uint32_t value[4] = { 0 }, mask[4] = { 0 };
+   memcpy(value, data, tb);
+   memset(mask, 0xff, tb);
+   return vp_fill_box_device(pipe, vp, res, level, box, value, mask);
+}
+
+static bool
+vp_clear_buffer_device(struct pipe_context *pipe, struct vp_context *vp,
+                       struct pipe_resource *res, unsigned offset, unsigned size,
+                       const void *value, int value_size)
+{
+   struct vp_copy_geom g;
+   if (!vp->dev || !vp->raster_pool || !res || !value || value_size <= 0 ||
+       value_size > 16 || !size || size % value_size ||
+       !vp_copy_geom_of(pipe, res, 0, true, &g))
+      return false;
+   clear_arg_t a;
+   memset(&a, 0, sizeof a);
+   a.texel_bytes = value_size;
+   a.w = size / value_size;
+   a.h = 1;
+   a.d = 1;
+   a.row_pitch = size;
+   a.slice_pitch = size;
+   memcpy(a.value, value, value_size);
+   memset(a.mask, 0xff, value_size);
+   return vp_raster_clear(vp->dev, vp->raster_pool, &a, g.base + offset, size);
+}
+
+/* The box of its level a surface's rectangle covers, every layer (or 3D slice)
+ * of the surface included. */
+static void
+vp_surface_box(const struct pipe_surface *s, unsigned x, unsigned y,
+               unsigned w, unsigned h, struct pipe_box *b)
+{
+   const unsigned layers = s->u.tex.last_layer - s->u.tex.first_layer + 1;
+   u_box_3d(x, y, s->u.tex.first_layer, w, h, layers, b);
+}
+
+static bool
+vp_clear_rt_device(struct pipe_context *pipe, struct vp_context *vp,
+                   struct pipe_surface *dst, const union pipe_color_union *color,
+                   unsigned x, unsigned y, unsigned w, unsigned h)
+{
+   if (!dst || !dst->texture || !color || !w || !h)
+      return false;
+   union util_color uc;
+   util_pack_color_union(dst->format, &uc, color);
+   uint32_t mask[4];
+   memset(mask, 0xff, sizeof mask);
+   struct pipe_box b;
+   vp_surface_box(dst, x, y, w, h, &b);
+   return vp_fill_box_device(pipe, vp, dst->texture, dst->u.tex.level, &b,
+                             uc.ui, mask);
+}
+
+/* The bits of a depth/stencil texel holding its depth (which == 0) or stencil
+ * (which == 1) channel. */
+static uint64_t
+vp_zs_bits(enum pipe_format format, unsigned which)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   const unsigned c = desc->swizzle[which];
+   if (c >= 4)
+      return 0;
+   const unsigned size = desc->channel[c].size;
+   return (size >= 64 ? ~0ull : ((1ull << size) - 1)) << desc->channel[c].shift;
+}
+
+static bool
+vp_clear_zs_device(struct pipe_context *pipe, struct vp_context *vp,
+                   struct pipe_surface *dst, unsigned flags,
+                   double depth, unsigned stencil,
+                   unsigned x, unsigned y, unsigned w, unsigned h)
+{
+   if (!dst || !dst->texture || !w || !h ||
+       !util_format_is_depth_or_stencil(dst->format))
+      return false;
+   const uint64_t packed = util_pack64_z_stencil(dst->format, depth, (uint8_t)stencil);
+   const uint64_t m = ((flags & PIPE_CLEAR_DEPTH) ? vp_zs_bits(dst->format, 0) : 0) |
+                      ((flags & PIPE_CLEAR_STENCIL) ? vp_zs_bits(dst->format, 1) : 0);
+   if (!m)
+      return true;
+   const uint32_t value[4] = { (uint32_t)packed, (uint32_t)(packed >> 32), 0, 0 };
+   const uint32_t mask[4] = { (uint32_t)m, (uint32_t)(m >> 32), 0, 0 };
+   struct pipe_box b;
+   vp_surface_box(dst, x, y, w, h, &b);
+   return vp_fill_box_device(pipe, vp, dst->texture, dst->u.tex.level, &b,
+                             value, mask);
 }
 
 static void
@@ -4405,10 +4728,147 @@ vp_resource_copy_region(struct pipe_context *pipe,
                         const struct pipe_box *src_box)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   vp_cpu_work(vp, "resource_copy_region", VP_CPU_COPY, false);
-   vp->lp_resource_copy_region(pipe, dst, dst_level, dstx, dsty, dstz,
-                               src, src_level, src_box);
+   if (!vp_copy_region_device(pipe, vp, dst, dst_level, dstx, dsty, dstz,
+                              src, src_level, src_box)) {
+      if (!vp_cpu_work(vp, "resource_copy_region", VP_CPU_COPY, true)) {
+         vp->lp_resource_copy_region(pipe, dst, dst_level, dstx, dsty, dstz,
+                                     src, src_level, src_box);
+      }
+   }
    vp_dirty_resource(pipe, dst);
+}
+
+/* The buffer<->texture copy hooks. A copy keeping the texture's format is a DMA
+ * rect; one moving a single aspect of a depth/stencil texture runs the texel
+ * copy kernel over that aspect's bytes, writing only its bits into a texture. */
+static bool
+vp_copy_buffer_texture(struct pipe_context *pipe, struct vp_context *vp,
+                       struct pipe_resource *tex, unsigned level,
+                       const struct pipe_box *box, struct pipe_resource *buf,
+                       uint64_t offset, unsigned row_stride, uint64_t image_stride,
+                       enum pipe_format bfmt, bool to_texture)
+{
+   struct vp_copy_geom tg, bg;
+   if (!vp->dev || !vp->raster_pool || !box || box->width <= 0 || box->height <= 0 ||
+       box->depth <= 0 || !vp_copy_geom_of(pipe, tex, level, to_texture, &tg) ||
+       !vp_copy_geom_of(pipe, buf, 0, !to_texture, &bg) || tg.samples > 1)
+      return false;
+   const enum pipe_format tfmt = tex->format;
+   const unsigned tt = util_format_get_blocksize(tfmt);
+   const unsigned tb = util_format_get_blocksize(bfmt);
+   const unsigned bw = util_format_get_blockwidth(tfmt);
+   const unsigned bh = util_format_get_blockheight(tfmt);
+   unsigned so = 0;
+   uint64_t m = ~0ull;
+   if (bfmt != tfmt) {
+      if (!util_format_is_depth_or_stencil(tfmt) || bw != 1 || bh != 1 || tb > 8)
+         return false;
+      const uint64_t bits = vp_zs_bits(tfmt, bfmt == PIPE_FORMAT_S8_UINT ? 1 : 0);
+      if (!bits)
+         return false;
+      so = tb == tt ? 0 : (unsigned)(ffsll((long long)bits) - 1) / 8;
+      m = bits >> (so * 8);
+   } else if (!tt || tt != tb) {
+      return false;
+   }
+
+   const uint64_t row_bytes = (uint64_t)DIV_ROUND_UP(box->width, bw) * tt;
+   const uint64_t rows = DIV_ROUND_UP(box->height, bh);
+   const uint64_t bx = DIV_ROUND_UP(box->width, bw);
+   const uint64_t t_first = box->z * tg.slice_pitch + (box->y / bh) * (uint64_t)tg.row_pitch +
+                            (box->x / bw) * (uint64_t)tt;
+   const uint64_t t_span = (box->depth - 1) * tg.slice_pitch + (rows - 1) * tg.row_pitch +
+                           row_bytes;
+   const uint64_t b_span = (box->depth - 1) * image_stride + (rows - 1) * row_stride +
+                           bx * tb;
+   if (t_span > UINT32_MAX || b_span > UINT32_MAX || tg.slice_pitch > UINT32_MAX ||
+       image_stride > UINT32_MAX)
+      return false;
+
+   if (vp_res_in_resident_fb(vp, tex))
+      vp_fb_invalidate(pipe, vp);
+
+   uint8_t *tp = tg.base + t_first, *bp = bg.base + offset;
+   if (bfmt == tfmt) {
+      vx_rect_info_t rect;
+      memset(&rect, 0, sizeof rect);
+      rect.struct_size = sizeof rect;
+      rect.region[0] = row_bytes;
+      rect.region[1] = rows;
+      rect.region[2] = box->depth;
+      rect.buffer_row_pitch = to_texture ? tg.row_pitch : row_stride;
+      rect.buffer_slice_pitch = to_texture ? tg.slice_pitch : image_stride;
+      rect.host_row_pitch = to_texture ? row_stride : tg.row_pitch;
+      rect.host_slice_pitch = to_texture ? image_stride : tg.slice_pitch;
+      return to_texture
+         ? vp_dev_copy_rect(vp->dev, bp, (uint32_t)b_span, tp, (uint32_t)t_span, &rect)
+         : vp_dev_copy_rect(vp->dev, tp, (uint32_t)t_span, bp, (uint32_t)b_span, &rect);
+   }
+
+   texel_copy_arg_t a;
+   memset(&a, 0, sizeof a);
+   a.w = box->width;
+   a.h = box->height;
+   a.d = box->depth;
+   a.bytes = tb;
+   if (to_texture) {
+      a.src_texel = tb;
+      a.src_row = row_stride;
+      a.src_slice = (uint32_t)image_stride;
+      a.dst_texel = tt;
+      a.dst_row = tg.row_pitch;
+      a.dst_slice = (uint32_t)tg.slice_pitch;
+      a.dst_byte = so;
+      for (unsigned k = 0; k < tb; k++)
+         ((uint8_t *)a.mask)[k] = (uint8_t)(m >> (8 * k));
+      return vp_raster_texel_copy(vp->dev, vp->raster_pool, &a, bp, (uint32_t)b_span,
+                                  tp, (uint32_t)t_span);
+   }
+   a.src_texel = tt;
+   a.src_row = tg.row_pitch;
+   a.src_slice = (uint32_t)tg.slice_pitch;
+   a.dst_texel = tb;
+   a.dst_row = row_stride;
+   a.dst_slice = (uint32_t)image_stride;
+   a.src_byte = so;
+   memset(a.mask, 0xff, tb);
+   return vp_raster_texel_copy(vp->dev, vp->raster_pool, &a, tp, (uint32_t)t_span,
+                               bp, (uint32_t)b_span);
+}
+
+static bool
+vp_copy_buffer_to_texture(struct pipe_context *pipe, struct pipe_resource *dst,
+                          unsigned level, const struct pipe_box *box,
+                          struct pipe_resource *src, uint64_t offset,
+                          unsigned row_stride, uint64_t image_stride,
+                          enum pipe_format buffer_format)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   if (!vp_copy_buffer_texture(pipe, vp, dst, level, box, src, offset, row_stride,
+                               image_stride, buffer_format, true)) {
+      /* Under STRICT the copy is refused: report it done so the caller does
+       * not run it on the CPU instead. */
+      return vp_cpu_work(vp, "copy_buffer_to_texture", VP_CPU_COPY, true);
+   }
+   vp_dirty_resource(pipe, dst);
+   return true;
+}
+
+static bool
+vp_copy_texture_to_buffer(struct pipe_context *pipe, struct pipe_resource *dst,
+                          uint64_t offset, unsigned row_stride, uint64_t image_stride,
+                          enum pipe_format buffer_format, struct pipe_resource *src,
+                          unsigned level, const struct pipe_box *box)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   if (!vp_copy_buffer_texture(pipe, vp, src, level, box, dst, offset, row_stride,
+                               image_stride, buffer_format, false)) {
+      /* Under STRICT the copy is refused: report it done so the caller does
+       * not run it on the CPU instead. */
+      return vp_cpu_work(vp, "copy_texture_to_buffer", VP_CPU_COPY, true);
+   }
+   vp_dirty_resource(pipe, dst);
+   return true;
 }
 
 /* Whether `info` is the resolve that carries the current multisample pass out.
@@ -4495,24 +4955,155 @@ vp_box_rw(struct pipe_context *pipe, struct pipe_resource *res, unsigned level,
    return true;
 }
 
+/* A blit that moves texels unchanged: same format, no scaling or mirroring, all
+ * of the format's channels written, nothing clipped, blended or swizzled. It is
+ * then a copy, which the DMA path takes for any format and layer count. */
+static bool
+vp_blit_as_copy(struct pipe_context *pipe, struct vp_context *vp,
+                const struct pipe_blit_info *info)
+{
+   const struct pipe_box *sb = &info->src.box, *db = &info->dst.box;
+   const unsigned full = util_format_is_depth_or_stencil(info->dst.format)
+      ? ((util_format_has_depth(util_format_description(info->dst.format)) ? PIPE_MASK_Z : 0) |
+         (util_format_has_stencil(util_format_description(info->dst.format)) ? PIPE_MASK_S : 0))
+      : PIPE_MASK_RGBA;
+   if (info->src.format != info->dst.format ||
+       info->src.resource->format != info->dst.resource->format ||
+       info->mask != full || info->scissor_enable || info->alpha_blend ||
+       info->swizzle_enable || info->num_window_rectangles ||
+       sb->width != db->width || sb->height != db->height || sb->depth != db->depth ||
+       sb->width <= 0 || sb->height <= 0 || sb->depth <= 0)
+      return false;
+   return vp_copy_region_device(pipe, vp, info->dst.resource, info->dst.level,
+                                db->x, db->y, db->z, info->src.resource,
+                                info->src.level, sb);
+}
+
+/* An unfiltered blit between two resources of one integer or depth/stencil
+ * format: each destination texel takes the bytes of its nearest source texel,
+ * under the blit mask, slice by slice. Scaling, mirroring (in z too) and the
+ * scissor are honoured. Returns false, having done nothing, for anything else. */
+static bool
+vp_blit_raw_device(struct pipe_context *pipe, struct vp_context *vp,
+                   const struct pipe_blit_info *info)
+{
+   struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
+   const enum pipe_format fmt = info->dst.format;
+   const bool zs = util_format_is_depth_or_stencil(fmt);
+   if (!vp->dev || !vp->raster_pool || !src || !dst ||
+       info->src.format != fmt || src->format != dst->format ||
+       !(zs || util_format_is_pure_integer(fmt)) ||
+       info->alpha_blend || info->swizzle_enable || info->num_window_rectangles ||
+       src->nr_samples > 1 || dst->nr_samples > 1 ||
+       src->target == PIPE_BUFFER || dst->target == PIPE_BUFFER ||
+       src->target == PIPE_TEXTURE_1D_ARRAY || dst->target == PIPE_TEXTURE_1D_ARRAY ||
+       !info->src.box.width || !info->src.box.height || !info->src.box.depth ||
+       !info->dst.box.depth)
+      return false;
+   const unsigned tb = util_format_get_blocksize(fmt);
+   if (!tb || tb > 16)
+      return false;
+   uint32_t mask[4] = { 0 };
+   if (zs) {
+      const uint64_t m = ((info->mask & PIPE_MASK_Z) ? vp_zs_bits(fmt, 0) : 0) |
+                         ((info->mask & PIPE_MASK_S) ? vp_zs_bits(fmt, 1) : 0);
+      mask[0] = (uint32_t)m;
+      mask[1] = (uint32_t)(m >> 32);
+   } else if ((info->mask & PIPE_MASK_RGBA) == PIPE_MASK_RGBA) {
+      memset(mask, 0xff, tb);
+   } else {
+      return false;
+   }
+
+   struct vp_copy_geom sg;
+   if (!vp_copy_geom_of(pipe, src, info->src.level, false, &sg))
+      return false;
+   const unsigned sw = u_minify(src->width0, info->src.level);
+   const unsigned sh = u_minify(src->height0, info->src.level);
+   const unsigned sd = src->target == PIPE_TEXTURE_3D
+                     ? u_minify(src->depth0, info->src.level) : src->array_size;
+   const uint64_t slice_bytes = (uint64_t)(sh - 1) * sg.row_pitch + (uint64_t)sw * tb;
+   if (slice_bytes > UINT32_MAX)
+      return false;
+
+   int dx0 = info->dst.box.x, dy0 = info->dst.box.y, dz0 = info->dst.box.z;
+   int dw = info->dst.box.width, dh = info->dst.box.height, dd = info->dst.box.depth;
+   if (dw < 0) { dx0 += dw; dw = -dw; }
+   if (dh < 0) { dy0 += dh; dh = -dh; }
+   if (dd < 0) { dz0 += dd; dd = -dd; }
+   if (info->scissor_enable) {
+      const int x1 = MIN2(dx0 + dw, (int)info->scissor.maxx);
+      const int y1 = MIN2(dy0 + dh, (int)info->scissor.maxy);
+      dx0 = MAX2(dx0, (int)info->scissor.minx);
+      dy0 = MAX2(dy0, (int)info->scissor.miny);
+      dw = x1 - dx0;
+      dh = y1 - dy0;
+   }
+   if (dw <= 0 || dh <= 0)
+      return true;
+   const float kx = (float)info->src.box.width / (float)info->dst.box.width;
+   const float ky = (float)info->src.box.height / (float)info->dst.box.height;
+   const float kz = (float)info->src.box.depth / (float)info->dst.box.depth;
+
+   if (vp_res_in_resident_fb(vp, src) || vp_res_in_resident_fb(vp, dst))
+      vp_fb_invalidate(pipe, vp);
+
+   blit_raw_arg_t a;
+   memset(&a, 0, sizeof a);
+   a.texel_bytes = tb;
+   a.src_w = sw;
+   a.src_h = sh;
+   a.src_pitch = sg.row_pitch;
+   a.dst_w = (uint32_t)dw;
+   a.dst_h = (uint32_t)dh;
+   a.dst_pitch = (uint32_t)dw * tb;
+   a.src_x0 = (float)info->src.box.x + (float)(dx0 - info->dst.box.x) * kx;
+   a.src_y0 = (float)info->src.box.y + (float)(dy0 - info->dst.box.y) * ky;
+   a.scale_x = kx;
+   a.scale_y = ky;
+   memcpy(a.mask, mask, sizeof a.mask);
+
+   const uint64_t bytes64 = (uint64_t)dw * (uint64_t)dh * tb;
+   if (bytes64 > UINT32_MAX)
+      return false;
+   const uint32_t bytes = (uint32_t)bytes64;
+   uint8_t *plane = malloc(bytes);
+   bool ok = plane != NULL;
+   for (int k = 0; ok && k < dd; k++) {
+      const int dz = dz0 + k;
+      const float pz = (float)info->src.box.z + ((float)(dz - info->dst.box.z) + 0.5f) * kz;
+      int sz = (int)pz;
+      if ((float)sz > pz)
+         sz--;
+      sz = CLAMP(sz, 0, (int)sd - 1);
+      ok = vp_box_rw(pipe, dst, info->dst.level, dz, dx0, dy0, dw, dh, tb, plane, false) &&
+           vp_raster_blit_raw(vp->dev, vp->raster_pool, &a,
+                              sg.base + (uint64_t)sz * sg.slice_pitch,
+                              (uint32_t)slice_bytes, plane, bytes) &&
+           vp_box_rw(pipe, dst, info->dst.level, dz, dx0, dy0, dw, dh, tb, plane, true);
+   }
+   free(plane);
+   return ok;
+}
+
 /* A colour blit on the device: every destination pixel samples the source level
  * through the software sampler and is encoded into the destination format by the
- * merger's encoders. Returns false, having done nothing, for a blit outside that:
- * depth/stencil, integer, multisample, 3D, scissored, blended, swizzled,
- * windowed or conditional. */
+ * merger's encoders, slice by slice, within the scissor. A 3D source is sampled
+ * at each destination slice's depth, filtered between source slices; an array
+ * source takes the layer that depth lands on. Returns false, having done
+ * nothing, for a blit outside that: depth/stencil, integer, multisample,
+ * blended, swizzled or windowed. */
 static bool
 vp_blit_device(struct pipe_context *pipe, struct vp_context *vp,
                const struct pipe_blit_info *info)
 {
    struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
-   if (!vp->dev || !src || !dst || info->scissor_enable ||
-       info->render_condition_enable || info->alpha_blend ||
+   if (!vp->dev || !src || !dst || info->alpha_blend ||
        info->swizzle_enable || info->num_window_rectangles ||
        (info->mask & ~PIPE_MASK_RGBA) ||
        !(info->mask & PIPE_MASK_RGBA) || src->nr_samples > 1 || dst->nr_samples > 1 ||
        src->target == PIPE_BUFFER || dst->target == PIPE_BUFFER ||
-       src->target == PIPE_TEXTURE_3D || dst->target == PIPE_TEXTURE_3D ||
-       info->src.box.depth != 1 || info->dst.box.depth != 1 ||
+       !info->src.box.depth || !info->dst.box.depth ||
        util_format_is_pure_integer(info->src.format) ||
        util_format_is_pure_integer(info->dst.format) ||
        util_format_is_depth_or_stencil(info->src.format) ||
@@ -4533,9 +5124,8 @@ vp_blit_device(struct pipe_context *pipe, struct vp_context *vp,
       return false;
 
    /* A resident render target is ahead of its resource; bring it back first. */
-   if (vp->rfb_res == src || vp->rfb_res == dst) {
+   if (vp_res_in_resident_fb(vp, src) || vp_res_in_resident_fb(vp, dst))
       vp_fb_invalidate(pipe, vp);
-   }
 
    struct vp_sampler_cso smp;
    memset(&smp, 0, sizeof smp);
@@ -4562,7 +5152,17 @@ vp_blit_device(struct pipe_context *pipe, struct vp_context *vp,
    int dw = info->dst.box.width, dh = info->dst.box.height;
    if (dw < 0) { dx0 += dw; dw = -dw; }
    if (dh < 0) { dy0 += dh; dh = -dh; }
-   if (dw == 0 || dh == 0)
+   /* The source position is affine in the destination pixel, so clipping the
+    * destination box to the scissor needs no other change. */
+   if (info->scissor_enable) {
+      const int x1 = MIN2(dx0 + dw, (int)info->scissor.maxx);
+      const int y1 = MIN2(dy0 + dh, (int)info->scissor.maxy);
+      dx0 = MAX2(dx0, (int)info->scissor.minx);
+      dy0 = MAX2(dy0, (int)info->scissor.miny);
+      dw = x1 - dx0;
+      dh = y1 - dy0;
+   }
+   if (dw <= 0 || dh <= 0)
       return true;
    const float kx = (float)info->src.box.width / (float)info->dst.box.width;
    const float ky = (float)info->src.box.height / (float)info->dst.box.height;
@@ -4576,8 +5176,6 @@ vp_blit_device(struct pipe_context *pipe, struct vp_context *vp,
    a.dst_bgra = bgra ? 1u : 0u;
    a.dst_mask = info->mask & PIPE_MASK_RGBA;
    a.filter = smp.filter;
-   a.layer = (src->target == PIPE_TEXTURE_2D || src->target == PIPE_TEXTURE_RECT)
-           ? 0u : (uint32_t)info->src.box.z;
    a.src_x0 = (float)info->src.box.x + (float)(dx0 - info->dst.box.x) * kx;
    a.src_y0 = (float)info->src.box.y + (float)(dy0 - info->dst.box.y) * ky;
    a.scale_x = kx;
@@ -4585,18 +5183,39 @@ vp_blit_device(struct pipe_context *pipe, struct vp_context *vp,
    a.inv_src_w = 1.0f / (float)tp.width;
    a.inv_src_h = 1.0f / (float)tp.height;
 
-   const uint32_t bytes = (uint32_t)dw * (uint32_t)dh * dbpp;
+   const uint64_t bytes64 = (uint64_t)dw * (uint64_t)dh * dbpp;
+   if (bytes64 > UINT32_MAX)
+      return false;
+   const uint32_t bytes = (uint32_t)bytes64;
+   const bool layered = !(src->target == PIPE_TEXTURE_2D || src->target == PIPE_TEXTURE_RECT);
+   const bool src3d = src->target == PIPE_TEXTURE_3D;
+   const float kz = (float)info->src.box.depth / (float)info->dst.box.depth;
+   const unsigned sd = src3d ? u_minify(src->depth0, info->src.level) : src->array_size;
+   int dz0 = info->dst.box.z, dd = info->dst.box.depth;
+   if (dd < 0) { dz0 += dd; dd = -dd; }
+   a.src_3d = src3d ? 1u : 0u;
    uint8_t *plane = malloc(bytes);
-   bool ok = plane != NULL &&
-      vp_box_rw(pipe, dst, info->dst.level, info->dst.box.z, dx0, dy0, dw, dh,
-                dbpp, plane, false) &&
-      vp_raster_blit(vp->dev, vp->raster_pool, &ts, &a, plane, bytes) &&
-      vp_box_rw(pipe, dst, info->dst.level, info->dst.box.z, dx0, dy0, dw, dh,
-                dbpp, plane, true);
-   free(plane);
-   if (ok) {
-      vp_dirty_resource(pipe, dst);
+   bool ok = plane != NULL;
+   for (int k = 0; ok && k < dd; k++) {
+      const int dz = dz0 + k;
+      const float pz = (float)info->src.box.z + ((float)(dz - info->dst.box.z) + 0.5f) * kz;
+      if (src3d) {
+         a.src_r = (int32_t)(pz / (float)sd * (float)(1 << (VX_TEX_DIM_BITS + VX_TEX_SUBPIXEL_BITS)));
+      } else if (layered) {
+         int sz = (int)pz;
+         if ((float)sz > pz)
+            sz--;
+         a.layer = (uint32_t)CLAMP(sz, 0, (int)sd - 1);
+      } else {
+         a.layer = 0u;
+      }
+      ok = vp_box_rw(pipe, dst, info->dst.level, dz, dx0, dy0, dw, dh,
+                     dbpp, plane, false) &&
+           vp_raster_blit(vp->dev, vp->raster_pool, &ts, &a, plane, bytes) &&
+           vp_box_rw(pipe, dst, info->dst.level, dz, dx0, dy0, dw, dh,
+                     dbpp, plane, true);
    }
+   free(plane);
    return ok;
 }
 
@@ -4608,11 +5227,19 @@ vp_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       vp_blit_resolve_resident(pipe, vp, info);
       return;
    }
-   if (info && vp_blit_device(pipe, vp, info)) {
+   bool needs_cpu = false;
+   if (info && info->render_condition_enable &&
+       vp_render_cond_skips(pipe, vp, &needs_cpu))
+      return;
+   if (info && !(info->render_condition_enable && needs_cpu) &&
+       (vp_blit_as_copy(pipe, vp, info) || vp_blit_raw_device(pipe, vp, info) ||
+        vp_blit_device(pipe, vp, info))) {
+      vp_dirty_resource(pipe, info->dst.resource);
       return;
    }
-   vp_cpu_work(vp, "blit", VP_CPU_BLIT, false);
-   vp->lp_blit(pipe, info);
+   if (!vp_cpu_work(vp, "blit", VP_CPU_BLIT, true)) {
+      vp->lp_blit(pipe, info);
+   }
    vp_dirty_resource(pipe, info ? info->dst.resource : NULL);
 }
 
@@ -4622,8 +5249,12 @@ vp_clear_buffer(struct pipe_context *pipe, struct pipe_resource *res,
                 int clear_value_size)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   vp_cpu_work(vp, "clear_buffer", VP_CPU_CLEAR, false);
-   vp->lp_clear_buffer(pipe, res, offset, size, clear_value, clear_value_size);
+   if (!vp_clear_buffer_device(pipe, vp, res, offset, size, clear_value,
+                               clear_value_size)) {
+      if (!vp_cpu_work(vp, "clear_buffer", VP_CPU_CLEAR, true)) {
+         vp->lp_clear_buffer(pipe, res, offset, size, clear_value, clear_value_size);
+      }
+   }
    const uint8_t *base = NULL;
    uint32_t total = 0;
    if (vp_resource_host_range(res, &base, &total)) {
@@ -4631,21 +5262,49 @@ vp_clear_buffer(struct pipe_context *pipe, struct pipe_resource *res,
    }
 }
 
-/* The render-pass load-op clear: llvmpipe clears the bound attachments. */
+/* The render-pass load-op clear of the bound attachments, within the scissor
+ * when one is given. Every attachment is cleared on the device or, if any one
+ * cannot be, all of them on llvmpipe (clearing twice to one value is harmless). */
 static void
 vp_clear(struct pipe_context *pipe, unsigned buffers,
          const struct pipe_scissor_state *scissor_state,
          const union pipe_color_union *color, double depth, unsigned stencil)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   vp_cpu_work(vp, "clear", VP_CPU_CLEAR, false);
-   vp->lp_clear(pipe, buffers, scissor_state, color, depth, stencil);
-   for (unsigned i = 0; i < vp->fb_nr_cbufs && i < GFX_OM_MAX_RT; i++) {
-      if (buffers & (PIPE_CLEAR_COLOR0 << i))
-         vp_dirty_resource(pipe, vp->fb_cbufs[i]);
+   const struct pipe_framebuffer_state *fb = &vp->fb_state;
+   bool needs_cpu = false;
+   if (vp_render_cond_skips(pipe, vp, &needs_cpu))
+      return;
+
+   unsigned x0 = 0, y0 = 0, x1 = fb->width, y1 = fb->height;
+   if (scissor_state) {
+      x0 = MIN2(scissor_state->minx, x1);
+      y0 = MIN2(scissor_state->miny, y1);
+      x1 = MIN2(scissor_state->maxx, x1);
+      y1 = MIN2(scissor_state->maxy, y1);
    }
-   if (buffers & PIPE_CLEAR_DEPTHSTENCIL)
-      vp_dirty_resource(pipe, vp->fb_depth);
+   bool ok = !needs_cpu;
+   if (x1 > x0 && y1 > y0) {
+      for (unsigned i = 0; ok && i < fb->nr_cbufs; i++) {
+         if ((buffers & (PIPE_CLEAR_COLOR0 << i)) && fb->cbufs[i])
+            ok = vp_clear_rt_device(pipe, vp, fb->cbufs[i], color,
+                                    x0, y0, x1 - x0, y1 - y0);
+      }
+      if (ok && (buffers & PIPE_CLEAR_DEPTHSTENCIL) && fb->zsbuf)
+         ok = vp_clear_zs_device(pipe, vp, fb->zsbuf, buffers & PIPE_CLEAR_DEPTHSTENCIL,
+                                 depth, stencil, x0, y0, x1 - x0, y1 - y0);
+   }
+   if (!ok) {
+      if (!vp_cpu_work(vp, "clear", VP_CPU_CLEAR, true)) {
+         vp->lp_clear(pipe, buffers, scissor_state, color, depth, stencil);
+      }
+   }
+   for (unsigned i = 0; i < fb->nr_cbufs; i++) {
+      if ((buffers & (PIPE_CLEAR_COLOR0 << i)) && fb->cbufs[i])
+         vp_dirty_resource(pipe, fb->cbufs[i]->texture);
+   }
+   if ((buffers & PIPE_CLEAR_DEPTHSTENCIL) && fb->zsbuf)
+      vp_dirty_resource(pipe, fb->zsbuf->texture);
 }
 
 static void
@@ -4755,6 +5414,8 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    pipe->clear_depth_stencil   = vp_clear_depth_stencil;
    pipe->resource_copy_region  = vp_resource_copy_region;
    pipe->blit                  = vp_blit;
+   pipe->copy_buffer_to_texture = vp_copy_buffer_to_texture;
+   pipe->copy_texture_to_buffer = vp_copy_texture_to_buffer;
    if (vp->lp_clear)
       pipe->clear              = vp_clear;
    if (vp->lp_draw_mesh_tasks)

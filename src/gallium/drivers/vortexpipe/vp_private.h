@@ -633,6 +633,9 @@ struct vp_context {
                                     const struct pipe_framebuffer_state *);
    struct pipe_resource *fb_color;
    struct pipe_resource *fb_depth;       /* depth/stencil attachment, or NULL */
+   /* The bound framebuffer, surfaces referenced: a load-op clear needs each
+    * attachment's level and layers, which the resources above do not carry. */
+   struct pipe_framebuffer_state fb_state;
    unsigned              fb_width, fb_height;
    uint8_t               fb_viewmask;         /* multiview: one bit per view */
    unsigned              fb_samples;     /* samples per pixel; 1 = single-sample */

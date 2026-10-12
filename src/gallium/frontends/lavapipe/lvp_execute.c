@@ -2158,6 +2158,19 @@ subresource_layercount(const struct lvp_image *image, const VkImageSubresourceLa
    return image->vk.array_layers - sub->baseArrayLayer;
 }
 
+/* The format a buffer<->image copy of `aspects` uses on the buffer side. */
+static enum pipe_format
+lvp_buffer_image_copy_format(enum pipe_format image_format, VkImageAspectFlags aspects)
+{
+   if (util_format_is_depth_or_stencil(image_format)) {
+      if (aspects == VK_IMAGE_ASPECT_DEPTH_BIT)
+         return util_format_get_depth_only(image_format);
+      if (aspects == VK_IMAGE_ASPECT_STENCIL_BIT)
+         return PIPE_FORMAT_S8_UINT;
+   }
+   return image_format;
+}
+
 static void handle_copy_image_to_buffer2(struct vk_cmd_queue_entry *cmd,
                                              struct rendering_state *state)
 {
@@ -2178,6 +2191,18 @@ static void handle_copy_image_to_buffer2(struct vk_cmd_queue_entry *cmd,
       box.width = region->imageExtent.width;
       box.height = region->imageExtent.height;
       box.depth = src_image->vk.image_type == VK_IMAGE_TYPE_3D ? region->imageExtent.depth : subresource_layercount(src_image, &region->imageSubresource);
+
+      if (state->pctx->copy_texture_to_buffer) {
+         const struct vk_image_buffer_layout layout =
+            vk_image_buffer_copy_layout(&src_image->vk, region);
+         if (state->pctx->copy_texture_to_buffer(
+                state->pctx, lvp_buffer_from_handle(copycmd->dstBuffer)->bo,
+                region->bufferOffset, layout.row_stride_B, layout.image_stride_B,
+                lvp_buffer_image_copy_format(src_image->planes[plane].bo->format,
+                                             region->imageSubresource.aspectMask),
+                src_image->planes[plane].bo, region->imageSubresource.mipLevel, &box))
+            continue;
+      }
 
       src_data = state->pctx->texture_map(state->pctx,
                                            src_image->planes[plane].bo,
@@ -2200,14 +2225,8 @@ static void handle_copy_image_to_buffer2(struct vk_cmd_queue_entry *cmd,
                                            &dst_t);
 
       enum pipe_format src_format = src_image->planes[plane].bo->format;
-      enum pipe_format dst_format = src_format;
-      if (util_format_is_depth_or_stencil(src_format)) {
-         if (region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT) {
-            dst_format = util_format_get_depth_only(src_format);
-         } else if (region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT) {
-            dst_format = PIPE_FORMAT_S8_UINT;
-         }
-      }
+      enum pipe_format dst_format =
+         lvp_buffer_image_copy_format(src_format, region->imageSubresource.aspectMask);
 
       const struct vk_image_buffer_layout buffer_layout =
          vk_image_buffer_copy_layout(&src_image->vk, &copycmd->pRegions[i]);
@@ -2249,6 +2268,26 @@ static void handle_copy_buffer_to_image(struct vk_cmd_queue_entry *cmd,
       const VkImageAspectFlagBits aspects = copycmd->pRegions[i].imageSubresource.aspectMask;
       uint8_t plane = lvp_image_aspects_to_plane(dst_image, aspects);
 
+      box.x = region->imageOffset.x;
+      box.y = region->imageOffset.y;
+      box.z = dst_image->vk.image_type == VK_IMAGE_TYPE_3D ? region->imageOffset.z : region->imageSubresource.baseArrayLayer;
+      box.width = region->imageExtent.width;
+      box.height = region->imageExtent.height;
+      box.depth = dst_image->vk.image_type == VK_IMAGE_TYPE_3D ? region->imageExtent.depth : subresource_layercount(dst_image, &region->imageSubresource);
+
+      if (state->pctx->copy_buffer_to_texture) {
+         const struct vk_image_buffer_layout layout =
+            vk_image_buffer_copy_layout(&dst_image->vk, region);
+         if (state->pctx->copy_buffer_to_texture(
+                state->pctx, dst_image->planes[plane].bo,
+                region->imageSubresource.mipLevel, &box,
+                lvp_buffer_from_handle(copycmd->srcBuffer)->bo, region->bufferOffset,
+                layout.row_stride_B, layout.image_stride_B,
+                lvp_buffer_image_copy_format(dst_image->planes[plane].bo->format,
+                                             region->imageSubresource.aspectMask)))
+            continue;
+      }
+
       sbox.x = region->bufferOffset;
       sbox.y = 0;
       sbox.z = 0;
@@ -2262,14 +2301,6 @@ static void handle_copy_buffer_to_image(struct vk_cmd_queue_entry *cmd,
                                            &sbox,
                                            &src_t);
 
-
-      box.x = region->imageOffset.x;
-      box.y = region->imageOffset.y;
-      box.z = dst_image->vk.image_type == VK_IMAGE_TYPE_3D ? region->imageOffset.z : region->imageSubresource.baseArrayLayer;
-      box.width = region->imageExtent.width;
-      box.height = region->imageExtent.height;
-      box.depth = dst_image->vk.image_type == VK_IMAGE_TYPE_3D ? region->imageExtent.depth : subresource_layercount(dst_image, &region->imageSubresource);
-
       dst_data = state->pctx->texture_map(state->pctx,
                                            dst_image->planes[plane].bo,
                                            region->imageSubresource.mipLevel,
@@ -2278,14 +2309,8 @@ static void handle_copy_buffer_to_image(struct vk_cmd_queue_entry *cmd,
                                            &dst_t);
 
       enum pipe_format dst_format = dst_image->planes[plane].bo->format;
-      enum pipe_format src_format = dst_format;
-      if (util_format_is_depth_or_stencil(dst_format)) {
-         if (region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT) {
-            src_format = util_format_get_depth_only(dst_image->planes[plane].bo->format);
-         } else if (region->imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT) {
-            src_format = PIPE_FORMAT_S8_UINT;
-         }
-      }
+      enum pipe_format src_format =
+         lvp_buffer_image_copy_format(dst_format, region->imageSubresource.aspectMask);
 
       const struct vk_image_buffer_layout buffer_layout =
          vk_image_buffer_copy_layout(&dst_image->vk, &copycmd->pRegions[i]);
@@ -2529,9 +2554,23 @@ static void handle_blit_image(struct vk_cmd_queue_entry *cmd,
          }
       } else {
          info.src.box.z = blitcmd->pRegions[i].srcSubresource.baseArrayLayer;
-         info.dst.box.z = blitcmd->pRegions[i].dstSubresource.baseArrayLayer;
          info.src.box.depth = subresource_layercount(src_image, &blitcmd->pRegions[i].srcSubresource);
-         info.dst.box.depth = subresource_layercount(dst_image, &blitcmd->pRegions[i].dstSubresource);
+         /* A 3D destination addresses its slices by offset, not by layer; a
+          * reversed slice range mirrors the layers onto it. */
+         if (dst_image->planes[0].bo->target == PIPE_TEXTURE_3D) {
+            if (dstZ0 < dstZ1) {
+               info.dst.box.z = dstZ0;
+               info.dst.box.depth = dstZ1 - dstZ0;
+            } else {
+               info.dst.box.z = dstZ1;
+               info.dst.box.depth = dstZ0 - dstZ1;
+               info.src.box.z += info.src.box.depth;
+               info.src.box.depth = -info.src.box.depth;
+            }
+         } else {
+            info.dst.box.z = blitcmd->pRegions[i].dstSubresource.baseArrayLayer;
+            info.dst.box.depth = subresource_layercount(dst_image, &blitcmd->pRegions[i].dstSubresource);
+         }
       }
 
       info.src.level = blitcmd->pRegions[i].srcSubresource.mipLevel;
