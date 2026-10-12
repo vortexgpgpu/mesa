@@ -30,6 +30,7 @@
 #include "VX_types.h"        /* VX_MEM_OM_BASE_ADDR */
 
 #include <assert.h>          /* static_assert */
+#include <math.h>            /* ldexp */
 #include <stddef.h>          /* offsetof */
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,7 @@
 #include "compiler/glsl_types.h"
 #include "util/log.h"
 #include "util/format/u_formats.h"
+#include "util/format/u_format.h"
 
 #include <llvm-c/Core.h>
 #include <llvm-c/Analysis.h>
@@ -172,6 +174,9 @@ struct vp_tr {
    unsigned       nval;
    /* vertex-shader state (is_vs only) */
    bool           is_vs;
+   /* Vertex-buffer format of each input location; NULL fetches raw 32-bit
+    * components everywhere. */
+   const struct vp_vs_fetch_key *vs_fetch;
    LLVMValueRef   vid;          /* i32 vertex id (index-resolved): gl_VertexIndex
                                  * + attribute fetch use this. */
    LLVMValueRef   vraw;         /* i32 sequential global id: VS output slot. For a
@@ -715,41 +720,245 @@ emit_vx_barrier(struct vp_tr *t)
                             LLVMCreateEnumAttribute(t->ctx, conv, 0));
 }
 
-/* VS vertex-input fetch: the device address of attribute `loc` for the
- * current vertex. The attribute table (arg slot 1) holds, per VS input
- * driver_location, a { base, stride, divisor } entry; the attribute lives at
- * base + index*stride (vp_launch_vs builds the table). The index is the vertex
- * id, or for a non-zero divisor the instance id divided by it, so an
- * instance-rate attribute advances once every `divisor` instances rather than
- * once per instance. The fields are i32 on the wire even on rv64 (the table
- * layout is the same), so widen base to iptr before address arithmetic. */
+/* The address of input `loc`'s attribute for this invocation, from its
+ * attribute-table entry (VP_ATTR_ENTRY_WORDS). An index at or past the entry's
+ * limit lies (at least partly) outside its buffer: *oob is set and the address
+ * is redirected to the table entry itself, which is always readable, so the
+ * caller can fetch unconditionally and zero the result. The fields are i32 on
+ * the wire even on rv64, so base is widened to iptr before the arithmetic. */
 static LLVMValueRef
-emit_vs_attr_addr(struct vp_tr *t, unsigned loc)
+emit_vs_attr_addr(struct vp_tr *t, unsigned loc, LLVMValueRef *oob)
 {
    LLVMValueRef ent = LLVMBuildAdd(t->b, t->attr_table,
       vp_iptr_const(t, loc * VP_ATTR_ENTRY_BYTES), "");
-   LLVMValueRef base = LLVMBuildLoad2(t->b, t->i32,
-      LLVMBuildIntToPtr(t->b, ent, t->ptr, ""), "attrbase");
-   LLVMValueRef stride = LLVMBuildLoad2(t->b, t->i32,
-      LLVMBuildIntToPtr(t->b,
-         LLVMBuildAdd(t->b, ent, vp_iptr_const(t, 4), ""),
-         t->ptr, ""), "attrstride");
-   LLVMValueRef divisor = LLVMBuildLoad2(t->b, t->i32,
-      LLVMBuildIntToPtr(t->b,
-         LLVMBuildAdd(t->b, ent, vp_iptr_const(t, 8), ""),
-         t->ptr, ""), "attrdiv");
+   LLVMValueRef word[VP_ATTR_ENTRY_WORDS];
+   static const char *const name[VP_ATTR_ENTRY_WORDS] = {
+      "attrbase", "attrstride", "attrdiv", "attrlimit" };
+   for (unsigned k = 0; k < VP_ATTR_ENTRY_WORDS; k++) {
+      word[k] = LLVMBuildLoad2(t->b, t->i32,
+         LLVMBuildIntToPtr(t->b, LLVMBuildAdd(t->b, ent, vp_iptr_const(t, 4 * k), ""),
+                           t->ptr, ""), name[k]);
+   }
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
-   LLVMValueRef per_vertex = LLVMBuildICmp(t->b, LLVMIntEQ, divisor, zero, "");
+   LLVMValueRef per_vertex = LLVMBuildICmp(t->b, LLVMIntEQ, word[2], zero, "");
    /* The divide is guarded to 1 on the per-vertex path: it is dead there, but
     * a udiv by the zero that marks that path is poison, not an ignored value. */
    LLVMValueRef safe_div = LLVMBuildSelect(t->b, per_vertex,
-      LLVMConstInt(t->i32, 1, false), divisor, "");
-   LLVMValueRef inst = t->instance ? t->instance : zero;
+      LLVMConstInt(t->i32, 1, false), word[2], "");
+   /* An instance-rate attribute indexes from the first instance: divisor d
+    * gives first + instance/d, and Vulkan's divisor 0 arrives as UINT32_MAX,
+    * which leaves every instance on the first. */
+   LLVMValueRef inst  = t->instance ? t->instance : zero;
+   LLVMValueRef first = t->first_instance ? t->first_instance : zero;
    LLVMValueRef index = LLVMBuildSelect(t->b, per_vertex, t->vid,
-      LLVMBuildUDiv(t->b, inst, safe_div, ""), "attridx");
-   LLVMValueRef offset = LLVMBuildMul(t->b, index, stride, "");
-   return LLVMBuildAdd(t->b, vp_to_iptr(t, base),
-                              vp_to_iptr(t, offset), "vsin");
+      LLVMBuildAdd(t->b, first, LLVMBuildUDiv(t->b, inst, safe_div, ""), ""), "attridx");
+   *oob = LLVMBuildICmp(t->b, LLVMIntUGE, index, word[3], "attroob");
+   LLVMValueRef offset = LLVMBuildMul(t->b, index, word[1], "");
+   LLVMValueRef addr = LLVMBuildAdd(t->b, vp_to_iptr(t, word[0]),
+                                    vp_to_iptr(t, offset), "vsin");
+   return LLVMBuildSelect(t->b, *oob, ent, addr, "vsin_safe");
+}
+
+/* Load `bytes` (1, 2, 4 or 8) at addr + off, widened to i32 (i64 for 8). */
+static LLVMValueRef
+emit_vs_ld(struct vp_tr *t, LLVMValueRef addr, unsigned off, unsigned bytes, bool sgn)
+{
+   LLVMTypeRef ty = bytes == 1 ? t->i8 :
+                    bytes == 2 ? LLVMInt16TypeInContext(t->ctx) :
+                    bytes == 4 ? t->i32 : t->i64;
+   LLVMValueRef p = LLVMBuildIntToPtr(t->b,
+      LLVMBuildAdd(t->b, addr, vp_iptr_const(t, off), ""), t->ptr, "");
+   LLVMValueRef v = LLVMBuildLoad2(t->b, ty, p, "vin");
+   LLVMSetAlignment(v, bytes);
+   if (bytes >= 4)
+      return v;
+   return sgn ? LLVMBuildSExt(t->b, v, t->i32, "") : LLVMBuildZExt(t->b, v, t->i32, "");
+}
+
+/* An unsigned small float (5-bit exponent, `mbits` mantissa, optional sign at
+ * bit `mbits`+5) to f32 bits: half floats and the 11/10-bit packed floats. */
+static LLVMValueRef
+emit_small_float(struct vp_tr *t, LLVMValueRef v, unsigned mbits, bool has_sign)
+{
+   LLVMValueRef e = LLVMBuildAnd(t->b, LLVMBuildLShr(t->b, v,
+      LLVMConstInt(t->i32, mbits, false), ""), LLVMConstInt(t->i32, 31, false), "");
+   LLVMValueRef m = LLVMBuildAnd(t->b, v, LLVMConstInt(t->i32, (1u << mbits) - 1, false), "");
+   LLVMValueRef mhi = LLVMBuildShl(t->b, m, LLVMConstInt(t->i32, 23 - mbits, false), "");
+   LLVMValueRef norm = LLVMBuildOr(t->b, LLVMBuildShl(t->b,
+      LLVMBuildAdd(t->b, e, LLVMConstInt(t->i32, 127 - 15, false), ""),
+      LLVMConstInt(t->i32, 23, false), ""), mhi, "");
+   LLVMValueRef inf = LLVMBuildOr(t->b, LLVMConstInt(t->i32, 0x7f800000, false), mhi, "");
+   /* A denormal is m * 2^(-14 - mbits), exact in f32. */
+   LLVMValueRef den = LLVMBuildBitCast(t->b, LLVMBuildFMul(t->b,
+      LLVMBuildUIToFP(t->b, m, t->f32, ""),
+      LLVMConstReal(t->f32, ldexp(1.0, -14 - (int)mbits)), ""), t->i32, "");
+   LLVMValueRef r = LLVMBuildSelect(t->b,
+      LLVMBuildICmp(t->b, LLVMIntEQ, e, LLVMConstInt(t->i32, 0, false), ""), den,
+      LLVMBuildSelect(t->b,
+         LLVMBuildICmp(t->b, LLVMIntEQ, e, LLVMConstInt(t->i32, 31, false), ""), inf,
+         norm, ""), "");
+   if (has_sign) {
+      LLVMValueRef sbit = LLVMBuildShl(t->b, LLVMBuildAnd(t->b, LLVMBuildLShr(t->b, v,
+         LLVMConstInt(t->i32, mbits + 5, false), ""), LLVMConstInt(t->i32, 1, false), ""),
+         LLVMConstInt(t->i32, 31, false), "");
+      r = LLVMBuildOr(t->b, r, sbit, "");
+   }
+   return r;
+}
+
+/* One format channel, already widened to i32 (sign-extended for a signed
+ * channel), converted to what the shader reads: f32 bits for a float input,
+ * the integer for a pure-integer one. */
+static LLVMValueRef
+emit_vs_convert(struct vp_tr *t, const struct util_format_channel_description *ch,
+                LLVMValueRef v)
+{
+   const unsigned n = ch->size;
+   switch (ch->type) {
+   case UTIL_FORMAT_TYPE_FLOAT:
+      if (n == 16)
+         return emit_small_float(t, v, 10, true);
+      if (n == 11 || n == 10)
+         return emit_small_float(t, v, n - 5, false);
+      if (n != 32 && n != 64)
+         VP_FAIL(t);
+      return v;
+   case UTIL_FORMAT_TYPE_UNSIGNED:
+   case UTIL_FORMAT_TYPE_SIGNED: {
+      const bool sgn = ch->type == UTIL_FORMAT_TYPE_SIGNED;
+      if (ch->pure_integer)
+         return v;
+      LLVMValueRef f = sgn ? LLVMBuildSIToFP(t->b, v, t->f32, "")
+                           : LLVMBuildUIToFP(t->b, v, t->f32, "");
+      if (ch->normalized) {
+         const double max = sgn ? ldexp(1.0, n - 1) - 1.0 : ldexp(1.0, n) - 1.0;
+         f = LLVMBuildFDiv(t->b, f, LLVMConstReal(t->f32, max), "");
+         if (sgn) {
+            /* The most negative code maps below -1; snorm clamps it. */
+            LLVMValueRef m1 = LLVMConstReal(t->f32, -1.0);
+            f = LLVMBuildSelect(t->b,
+               LLVMBuildFCmp(t->b, LLVMRealOLT, f, m1, ""), m1, f, "");
+         }
+      }
+      return LLVMBuildBitCast(t->b, f, t->i32, "");
+   }
+   default:
+      VP_FAIL(t);
+      return v;
+   }
+}
+
+/* load_input of a vertex attribute stored as `fmt`: every channel the shader
+ * reads is fetched at its own width, converted, and placed by the format's
+ * swizzle; components the format lacks read 0, except the fourth, which reads
+ * 1 (1.0 for a float input). An out-of-range fetch reads zeros. */
+static void
+emit_vs_fetch(struct vp_tr *t, unsigned loc, unsigned comp, unsigned ncomp,
+              unsigned bits, unsigned def_index)
+{
+   const enum pipe_format fmt = (t->vs_fetch && loc < VP_MAX_VERTEX_ATTRIBS)
+      ? (enum pipe_format)t->vs_fetch->format[loc] : PIPE_FORMAT_NONE;
+   LLVMValueRef oob;
+   LLVMValueRef addr = emit_vs_attr_addr(t, loc, &oob);
+   LLVMTypeRef  ty   = bits == 64 ? t->i64 : t->i32;
+   LLVMValueRef zero = LLVMConstInt(ty, 0, false);
+
+   if (fmt == PIPE_FORMAT_NONE) {
+      /* Raw components: 32-bit, or 64-bit with `comp` in 32-bit units. */
+      for (unsigned c = 0; c < ncomp; c++) {
+         const unsigned off = bits == 64 ? (comp + 2 * c) * 4u : (comp + c) * 4u;
+         LLVMValueRef v = emit_vs_ld(t, addr, off, bits / 8, false);
+         ssa_set(t, def_index, c, LLVMBuildSelect(t->b, oob, zero, v, "in"));
+      }
+      return;
+   }
+
+   const struct util_format_description *desc = util_format_description(fmt);
+   if (!desc || (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN &&
+                 fmt != PIPE_FORMAT_R9G9B9E5_FLOAT)) {
+      VP_FAIL(t);
+      return;
+   }
+   const bool is_int = util_format_is_pure_integer(fmt);
+   LLVMValueRef chan[4] = { NULL };
+   LLVMValueRef word = NULL;
+   if (!desc->is_array)
+      word = emit_vs_ld(t, addr, 0, desc->block.bits / 8, false);
+   if (fmt == PIPE_FORMAT_R9G9B9E5_FLOAT) {
+      /* Three 9-bit mantissas share the 5-bit exponent in bits 31:27, and a
+       * channel is m * 2^(e - 15 - 9). 2^(e - 24) is a normal f32 for every e. */
+      LLVMValueRef e = LLVMBuildLShr(t->b, word, LLVMConstInt(t->i32, 27, false), "");
+      LLVMValueRef scale = LLVMBuildBitCast(t->b, LLVMBuildShl(t->b,
+         LLVMBuildAdd(t->b, e, LLVMConstInt(t->i32, 127 - 24, false), ""),
+         LLVMConstInt(t->i32, 23, false), ""), t->f32, "");
+      for (unsigned c = 0; c < 3; c++) {
+         LLVMValueRef m = LLVMBuildAnd(t->b,
+            LLVMBuildLShr(t->b, word, LLVMConstInt(t->i32, 9 * c, false), ""),
+            LLVMConstInt(t->i32, 0x1ff, false), "");
+         chan[c] = LLVMBuildBitCast(t->b,
+            LLVMBuildFMul(t->b, LLVMBuildUIToFP(t->b, m, t->f32, ""), scale, ""),
+            t->i32, "");
+      }
+   }
+   for (unsigned c = 0; c < ncomp; c++) {
+      const unsigned want = (bits == 64 ? comp / 2 : comp) + c;
+      const unsigned sw = desc->swizzle[want];
+      LLVMValueRef v;
+      if (sw <= PIPE_SWIZZLE_W) {
+         if (!chan[sw]) {
+            const struct util_format_channel_description *ch = &desc->channel[sw];
+            const bool sgn = ch->type == UTIL_FORMAT_TYPE_SIGNED;
+            LLVMValueRef raw;
+            if (word) {
+               raw = LLVMBuildLShr(t->b, word, LLVMConstInt(t->i32, ch->shift, false), "");
+               if (ch->size < 32) {
+                  const unsigned up = 32 - ch->size;
+                  raw = LLVMBuildShl(t->b, raw, LLVMConstInt(t->i32, up, false), "");
+                  raw = sgn ? LLVMBuildAShr(t->b, raw, LLVMConstInt(t->i32, up, false), "")
+                            : LLVMBuildLShr(t->b, raw, LLVMConstInt(t->i32, up, false), "");
+               }
+            } else {
+               raw = emit_vs_ld(t, addr, ch->shift / 8, ch->size / 8, sgn);
+            }
+            chan[sw] = emit_vs_convert(t, ch, raw);
+         }
+         v = chan[sw];
+         if (LLVMTypeOf(v) != ty)
+            v = bits == 64 ? LLVMBuildZExt(t->b, v, ty, "") : LLVMBuildTrunc(t->b, v, ty, "");
+         v = LLVMBuildSelect(t->b, oob, zero, v, "in");
+      } else if (sw == PIPE_SWIZZLE_1) {
+         v = is_int ? LLVMConstInt(ty, 1, false)
+           : bits == 64 ? LLVMConstInt(ty, 0x3ff0000000000000ull, false)
+                        : LLVMConstInt(ty, 0x3f800000u, false);
+      } else {
+         v = zero;
+      }
+      ssa_set(t, def_index, c, v);
+   }
+}
+
+/* A vertex-shader input deref resolved to its attribute location: a variable,
+ * or a constant element of an input array or matrix (one location each).
+ * False for anything else. */
+static bool
+vp_vs_input_deref_loc(nir_deref_instr *d, unsigned *loc, unsigned *comp)
+{
+   unsigned extra = 0;
+   while (d->deref_type == nir_deref_type_array) {
+      if (!nir_src_is_const(d->arr.index))
+         return false;
+      nir_deref_instr *parent = nir_deref_instr_parent(d);
+      if (glsl_type_is_vector(parent->type))
+         return false;
+      extra += (unsigned)nir_src_as_uint(d->arr.index) *
+               glsl_count_attribute_slots(d->type, true);
+      d = parent;
+   }
+   if (d->deref_type != nir_deref_type_var || d->var->data.mode != nir_var_shader_in)
+      return false;
+   *loc  = d->var->data.driver_location + extra;
+   *comp = d->var->data.location_frac;
+   return true;
 }
 
 /* byte size of a glsl type (32- or 64-bit scalars/vectors, arrays). */
@@ -1610,9 +1819,9 @@ emit_deref(struct vp_tr *t, nir_deref_instr *d)
          addr = LLVMBuildAdd(t->b, t->fs_in_base,
             vp_iptr_const(t, (unsigned)e->out_off), "fsin");
       } else if (v->data.mode == nir_var_shader_in && t->is_vs) {
-         /* vertex shader input: a per-vertex attribute fetched from
-          * the bound vertex buffer (deref-based NIR path). */
-         addr = emit_vs_attr_addr(t, v->data.driver_location);
+         /* vertex shader input: load_deref fetches it by location
+          * (emit_vs_fetch), so the deref carries no address. */
+         addr = vp_iptr_const(t, 0);
       } else if (v->data.mode == nir_var_uniform) {
          /* a combined image-sampler handle. gfx-v1 binds a single
           * texture to TEX stage 0 through DCRs, so the deref carries
@@ -1995,15 +2204,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    /* vertex-attribute fetch (lowered-IO NIR path): read each component
     * from the bound vertex buffer at attr base + component offset. */
    case nir_intrinsic_load_input: {
-      unsigned loc  = nir_intrinsic_base(in);
-      unsigned comp = nir_intrinsic_component(in);
-      LLVMValueRef attr = emit_vs_attr_addr(t, loc);
-      for (unsigned c = 0; c < in->def.num_components; c++) {
-         LLVMValueRef a = LLVMBuildAdd(t->b, attr,
-            vp_iptr_const(t, (comp + c) * 4u), "");
-         LLVMValueRef p = LLVMBuildIntToPtr(t->b, a, t->ptr, "");
-         ssa_set(t, in->def.index, c, LLVMBuildLoad2(t->b, t->i32, p, "in"));
-      }
+      emit_vs_fetch(t, nir_intrinsic_base(in), nir_intrinsic_component(in),
+                    in->def.num_components, in->def.bit_size, in->def.index);
       break;
    }
    case nir_intrinsic_load_const_buf_base_addr_lvp: {
@@ -2572,6 +2774,17 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    /* deref load/store: the deref operand is an iptr byte address; each
     * component is a separate scalar load/store, width from bit size. */
    case nir_intrinsic_load_deref: {
+      nir_deref_instr *vd = nir_src_as_deref(in->src[0]);
+      if (t->is_vs && nir_deref_mode_is(vd, nir_var_shader_in)) {
+         unsigned vloc, vcomp;
+         if (!vp_vs_input_deref_loc(vd, &vloc, &vcomp)) {
+            VP_FAIL(t);
+            break;
+         }
+         emit_vs_fetch(t, vloc, vcomp, in->def.num_components, in->def.bit_size,
+                       in->def.index);
+         break;
+      }
       LLVMValueRef addr = intr_src(t, in, 0);
       if (!addr) { VP_FAIL(t); break; }
       unsigned    esz = in->def.bit_size / 8u;
@@ -5929,11 +6142,12 @@ emit_fs_wrapper_sw_raster(struct vp_tr *t, LLVMValueRef fs_main,
    return fn;
 }
 
-bool
-vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
-               struct vp_vs_layout *out_vs,
-               const struct vp_sw_routing *routing,
-               unsigned samples, uint8_t bgra_mask, uint8_t wide_mask)
+static bool
+vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
+                    struct vp_vs_layout *out_vs,
+                    const struct vp_sw_routing *routing,
+                    unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
+                    const struct vp_vs_fetch_key *vs_fetch)
 {
    if (out_ir)
       *out_ir = NULL;
@@ -5983,6 +6197,7 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
    t.ok    = true;
    t.is_vs = (nir->info.stage == MESA_SHADER_VERTEX);
    t.is_fs = (nir->info.stage == MESA_SHADER_FRAGMENT);
+   t.vs_fetch = t.is_vs ? vs_fetch : NULL;
    /* Per-unit SW routing (FS only). */
    t.sw_tex    = (t.is_fs && routing && routing->sw_tex);
    t.sw_om     = (t.is_fs && routing && routing->sw_om);
@@ -6314,6 +6529,24 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
    LLVMDisposeModule(t.mod);
    LLVMContextDispose(t.ctx);
    return ok;
+}
+
+bool
+vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
+               struct vp_vs_layout *out_vs,
+               const struct vp_sw_routing *routing,
+               unsigned samples, uint8_t bgra_mask, uint8_t wide_mask)
+{
+   return vp_nir_to_llvm_impl(nir, out_ir, out_vs, routing, samples, bgra_mask,
+                              wide_mask, NULL);
+}
+
+bool
+vp_nir_to_llvm_vs(struct nir_shader *nir, char **out_ir,
+                  struct vp_vs_layout *out_vs,
+                  const struct vp_vs_fetch_key *fetch)
+{
+   return vp_nir_to_llvm_impl(nir, out_ir, out_vs, NULL, 1, 0, 0, fetch);
 }
 
 void

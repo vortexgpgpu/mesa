@@ -282,6 +282,17 @@ struct vp_fs_variant {
  * array needs no recency bookkeeping. */
 #define VP_MAX_FS_VARIANTS 4
 
+/* One compiled vertex shader, for one set of vertex-buffer formats. */
+struct vp_vs_variant {
+   struct vp_vs_fetch_key key;
+   void  *vxbin;
+   size_t vxbin_size;
+};
+
+/* lavapipe creates a vertex shader per pipeline, so one shader usually meets
+ * one format set; dynamic vertex-input state can bring more, which recycle. */
+#define VP_MAX_VS_VARIANTS 8
+
 struct vp_cso {
    void  *lp_cso;          /* llvmpipe's shader-state object */
    void  *vxbin;           /* compiled Vortex kernel image, or NULL */
@@ -292,6 +303,15 @@ struct vp_cso {
     * whose embedded SBT shader-record pointers need device relocation. */
    uint32_t trace_cmd_slots;
    struct vp_vs_layout vs_layout;  /* vertex shaders: output record layout */
+   /* Vertex shaders: the device NIR the variants translate, the components
+    * each input location reads, and the compiled variants. `vxbin` points at
+    * the active variant's image, which the variant owns. */
+   struct nir_shader   *vs_nir;
+   uint8_t              vs_input_comps[VP_MAX_VERTEX_ATTRIBS];
+   struct vp_vs_variant vs_variants[VP_MAX_VS_VARIANTS];
+   unsigned             num_vs_variants;
+   unsigned             vs_next_victim;
+   int                  vs_active;
    struct vp_desc descs[VP_MAX_DESCS];  /* descriptors the kernel uses */
    unsigned        num_descs;
    /* compute: the kernel samples textures through bindless handles, so every
@@ -421,22 +441,17 @@ struct vp_tex_view {
 };
 
 /* Captured vertex-input layout. The VS kernel fetches one thread's
- * vertex attributes from device memory, so vortexpipe needs the
- * per-attribute byte offset + stride; like the depth/blend csos it is
- * registered (keyed by the llvmpipe cso, via vp_reg). gfx-v1 supports
- * a single interleaved vertex buffer with 32-bit (float) components --
- * what tests/vulkan/draw3d feeds. */
-#define VP_MAX_ATTR 8
+ * vertex attributes from device memory, so vortexpipe needs each attribute's
+ * byte offset, stride and format; like the depth/blend csos it is registered
+ * (keyed by the llvmpipe cso, via vp_reg). */
 struct vp_velems_cso {
    unsigned num;
-   uint32_t src_offset[VP_MAX_ATTR];   /* attribute byte offset in a vertex */
-   uint32_t src_stride[VP_MAX_ATTR];   /* bytes between consecutive vertices */
-   uint8_t  buffer_index[VP_MAX_ATTR]; /* which bound vertex buffer */
-   /* Instance-rate divisor per attribute (0 = per-vertex). The device VS
-    * fetches attributes per-vertex only; an instanced draw that binds an
-    * instance-rate attribute falls back to llvmpipe (gl_InstanceIndex-driven
-    * instancing IS on-device). */
-   uint32_t instance_divisor[VP_MAX_ATTR];
+   uint32_t src_offset[VP_MAX_VERTEX_ATTRIBS];   /* attribute byte offset in a vertex */
+   uint32_t src_stride[VP_MAX_VERTEX_ATTRIBS];   /* bytes between consecutive vertices */
+   uint8_t  buffer_index[VP_MAX_VERTEX_ATTRIBS]; /* which bound vertex buffer */
+   uint16_t src_format[VP_MAX_VERTEX_ATTRIBS];   /* enum pipe_format */
+   /* Instance-rate divisor per attribute (0 = per-vertex). */
+   uint32_t instance_divisor[VP_MAX_VERTEX_ATTRIBS];
 };
 
 /* Why a piece of work ran on llvmpipe instead of the device. Counted per
@@ -782,7 +797,7 @@ struct vp_context {
     * so the VS kernel can fetch per-vertex attributes from device
     * memory (see vp_launch_vs / the VS load_input path). */
    struct vp_velems_cso     *cur_velems;
-   struct pipe_vertex_buffer vbufs[VP_MAX_ATTR];
+   struct pipe_vertex_buffer vbufs[VP_MAX_VERTEX_ATTRIBS];
    unsigned                  num_vbufs;
    void *(*lp_create_vertex_elements_state)(struct pipe_context *, unsigned,
                                             const struct pipe_vertex_element *);

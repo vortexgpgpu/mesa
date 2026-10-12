@@ -49,6 +49,7 @@ static_assert(sizeof(((struct lp_jit_buffer *)0)->num_elements) == 4,
 #include "vp_gfx_frontend.h"     /* embedded setup_k + binning_k .vxbin */
 #include "VX_types.h"            /* VX_DCR_RASTER_*, VX_DCR_OM_*, VX_OM_* */
 #include "util/log.h"
+#include "util/simple_mtx.h"
 
 namespace graphics = vortex::graphics;
 
@@ -65,12 +66,6 @@ namespace graphics = vortex::graphics;
  * every field of the ABI struct, not only the planes RASTER itself fetches. */
 static_assert(VP_RAST_PRIM_STRIDE == sizeof(vortex::graphics::rast_prim_t),
               "RASTER primitive stride must be the whole rast_prim_t record");
-
-/* Folded-in VS stage arg layout (mirrors vp_launch.c): arg slot 0 = VS output
- * buffer device address, slot 1 = attribute table indexed by VS input
- * driver_location with { device base, stride } entries. VP_ARG_SLOTS is the
- * shared kernel-ABI slot count from vp_nir_to_llvm.h. */
-#define VP_ATTR_TABLE_LOCS  8
 
 /* Hard error from the Vortex runtime — log as mesa_loge so the host /
  * test harness can detect it. Soft "feature not implemented" notices
@@ -160,9 +155,7 @@ struct vp_raster_pool {
    uint32_t    cap_bins;
    uint32_t    cap_keys;
    uint32_t    cap_T;
-   /* Residency: the embedded front end (setup/binning) loaded onto
-    * the device once and reused across every draw (it never changes), instead
-    * of reloaded per draw. */
+   /* The device's shared front end (vp_frontend_get); borrowed, not owned. */
    vx_module_h fe_module;
    vx_kernel_h k_setup, k_binning, k_resolve, k_blit, k_blit_raw, k_clear, k_texel_copy;
    /* SW sampler / output-merger: small resident descriptors the FS reads
@@ -189,47 +182,106 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
       if (b) vx_buffer_release(b);
    if (pool->texstate_buf) vx_buffer_release(pool->texstate_buf);
    if (pool->omstate_buf)  vx_buffer_release(pool->omstate_buf);
-   if (pool->k_texel_copy) vx_kernel_release(pool->k_texel_copy);
-   if (pool->k_clear)   vx_kernel_release(pool->k_clear);
-   if (pool->k_blit_raw) vx_kernel_release(pool->k_blit_raw);
-   if (pool->k_blit)    vx_kernel_release(pool->k_blit);
-   if (pool->k_resolve) vx_kernel_release(pool->k_resolve);
-   if (pool->k_binning) vx_kernel_release(pool->k_binning);
-   if (pool->k_setup)   vx_kernel_release(pool->k_setup);
-   if (pool->fe_module) vx_module_release(pool->fe_module);
    delete pool;
 }
 
-/* Load the embedded front-end module onto the device once per context and cache
- * its kernel handles. Both the draw and the pass-end resolve reach for it, and
- * a multisample pass that clears without drawing still has samples to fold, so
- * the resolve cannot assume a draw already loaded it. */
+/* The embedded front end, loaded once per device. It links at a fixed device
+ * address, so every context of the device -- lavapipe opens one per VkDevice,
+ * and several can be alive at once -- must share the one image; a second load
+ * would collide with the first. It never changes, so sharing needs no
+ * eviction: it stays resident until the device goes away. */
+enum vp_frontend_kernel {
+   VP_FE_SETUP, VP_FE_BINNING, VP_FE_RESOLVE, VP_FE_BLIT, VP_FE_BLIT_RAW, VP_FE_CLEAR,
+   VP_FE_TEXEL_COPY, VP_FE_COUNT,
+};
+static const char *const vp_frontend_kernels[VP_FE_COUNT] = {
+   "setup_k", "binning_k", "msaa_resolve_k", "blit_k", "blit_raw_k", "clear_k",
+   "texel_copy_k",
+};
+struct vp_frontend {
+   vx_device_h dev;
+   vx_module_h module;
+   vx_kernel_h k[VP_FE_COUNT];
+};
+static simple_mtx_t vp_frontend_lock = SIMPLE_MTX_INITIALIZER;
+static std::vector<vp_frontend> vp_frontends;
+
+/* Copies the device's entry into *out, loading it on first use. A copy, not a
+ * pointer: another device's first use or teardown reshapes the table. */
+static bool
+vp_frontend_get(vx_device_h dev, vp_frontend *out)
+{
+   simple_mtx_lock(&vp_frontend_lock);
+   bool found = false;
+   for (const vp_frontend &f : vp_frontends) {
+      if (f.dev == dev) {
+         *out = f;
+         found = true;
+         break;
+      }
+   }
+   if (!found) {
+      vp_frontend f{};
+      f.dev = dev;
+      size_t fe_size = 0;
+      const void *fe_bytes = vp_gfx_frontend_vxbin(vp_xlen_is_64(), &fe_size);
+      bool ok = vx_module_load_bytes(dev, fe_bytes, fe_size, &f.module) == VX_SUCCESS;
+      if (!ok)
+         mesa_loge("vortexpipe: raster: front-end module load failed");
+      for (unsigned i = 0; ok && i < ARRAY_SIZE(f.k); i++)
+         ok = vx_module_get_kernel(f.module, vp_frontend_kernels[i], &f.k[i]) == VX_SUCCESS;
+      if (ok) {
+         vp_frontends.push_back(f);
+         *out = f;
+         found = true;
+      } else {
+         if (f.module)
+            mesa_loge("vortexpipe: raster: front-end module is missing a kernel entry");
+         for (vx_kernel_h k : f.k)
+            if (k) vx_kernel_release(k);
+         if (f.module)
+            vx_module_release(f.module);
+      }
+   }
+   simple_mtx_unlock(&vp_frontend_lock);
+   return found;
+}
+
+extern "C" void
+vp_raster_frontend_release(vx_device_h dev)
+{
+   simple_mtx_lock(&vp_frontend_lock);
+   for (size_t i = 0; i < vp_frontends.size(); i++) {
+      if (vp_frontends[i].dev != dev)
+         continue;
+      for (vx_kernel_h k : vp_frontends[i].k)
+         if (k) vx_kernel_release(k);
+      vx_module_release(vp_frontends[i].module);
+      vp_frontends.erase(vp_frontends.begin() + i);
+      break;
+   }
+   simple_mtx_unlock(&vp_frontend_lock);
+}
+
+/* Point the pool at the device's front-end kernels. Both the draw and the
+ * pass-end resolve reach for them, and a multisample pass that clears without
+ * drawing still has samples to fold, so the resolve cannot assume a draw did. */
 static bool
 vp_pool_module(vx_device_h dev, struct vp_raster_pool *pool)
 {
    if (pool->fe_module != NULL)
       return true;
-   size_t fe_size = 0;
-   const void *fe_bytes = vp_gfx_frontend_vxbin(vp_xlen_is_64(), &fe_size);
-   if (vx_module_load_bytes(dev, fe_bytes, fe_size, &pool->fe_module) != VX_SUCCESS) {
-      mesa_loge("vortexpipe: raster: front-end module load failed");
-      pool->fe_module = NULL;
+   vp_frontend f;
+   if (!vp_frontend_get(dev, &f))
       return false;
-   }
-   if (vx_module_get_kernel(pool->fe_module, "setup_k", &pool->k_setup) != VX_SUCCESS ||
-       vx_module_get_kernel(pool->fe_module, "binning_k", &pool->k_binning) != VX_SUCCESS ||
-       vx_module_get_kernel(pool->fe_module, "msaa_resolve_k", &pool->k_resolve) != VX_SUCCESS ||
-       vx_module_get_kernel(pool->fe_module, "blit_k", &pool->k_blit) != VX_SUCCESS ||
-       vx_module_get_kernel(pool->fe_module, "blit_raw_k", &pool->k_blit_raw) != VX_SUCCESS ||
-       vx_module_get_kernel(pool->fe_module, "clear_k", &pool->k_clear) != VX_SUCCESS ||
-       vx_module_get_kernel(pool->fe_module, "texel_copy_k", &pool->k_texel_copy) != VX_SUCCESS) {
-      /* Drop the module rather than leave it cached: a later call would find
-       * fe_module set, return success, and launch through a null kernel. */
-      mesa_loge("vortexpipe: raster: front-end module is missing a kernel entry");
-      vx_module_release(pool->fe_module);
-      pool->fe_module = NULL;
-      return false;
-   }
+   pool->k_setup      = f.k[VP_FE_SETUP];
+   pool->k_binning    = f.k[VP_FE_BINNING];
+   pool->k_resolve    = f.k[VP_FE_RESOLVE];
+   pool->k_blit       = f.k[VP_FE_BLIT];
+   pool->k_blit_raw   = f.k[VP_FE_BLIT_RAW];
+   pool->k_clear      = f.k[VP_FE_CLEAR];
+   pool->k_texel_copy = f.k[VP_FE_TEXEL_COPY];
+   pool->fe_module    = f.module;
    return true;
 }
 
@@ -695,7 +747,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    vx_buffer_h vsbuf = NULL, tbuf = NULL, fabuf = NULL;
    /* Borrowed from the screen's residency table -- one per distinct vertex
     * buffer, resident for the resource's life rather than the draw's. */
-   vx_buffer_h vbufs_dev[8] = { NULL };
+   vx_buffer_h vbufs_dev[VP_MAX_VERTEX_ATTRIBS] = { NULL };
    /* Per-draw FS descriptor table + one device buffer per bound fragment
     * constant buffer (push constants / UBOs / descriptor blob). */
    vx_buffer_h fs_desc_buf = NULL;
@@ -743,7 +795,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * embedded front end (0x80200000) co-reside in three distinct slots, so
        * one OP_DRAW sequences VS -> setup -> binning -> raster -> FS
        * with no host module swap. The VS/FS modules cache in caller-owned CSO
-       * slots (*_module_io); the front end caches on the pool. compile-once,
+       * slots (*_module_io); the front end is shared by the device's contexts
+       * (vp_frontend_get). compile-once,
        * upload-resident-once — no /tmp round-trip, no per-draw reload. */
       if (*fs_module_io == NULL) {
          VP_CHECK(vx_module_load_bytes(dev, fs_vxbin, fs_vxbin_size, fs_module_io),
@@ -1221,14 +1274,14 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * output). The table is indexed by VS input driver_location. Both the
        * table and the VS arg block are declared here so they outlive
        * vx_enqueue_draw (async uploads + submit-time arg copy). */
-      uint32_t vs_attr_table[VP_ATTR_TABLE_LOCS * VP_ATTR_ENTRY_WORDS] = { 0 };
+      uint32_t vs_attr_table[VP_ATTR_TABLE_WORDS] = { 0 };
       uint64_t vs_argblk[VP_ARG_SLOTS] = { 0 };
       vs_argblk[0] = vs_out_dev;
       if (vin && vin->num_attrs) {
          /* Upload each distinct vertex-buffer resource once; an attribute then
           * points at its own buffer's device base + its byte offset. */
-         uint64_t buf_dev[8] = { 0 };
-         uint32_t buf_off[8] = { 0 };
+         uint64_t buf_dev[VP_MAX_VERTEX_ATTRIBS] = { 0 };
+         uint32_t buf_off[VP_MAX_VERTEX_ATTRIBS] = { 0 };
          for (uint32_t j = 0; j < vin->num_bufs; j++) {
             /* Resident: buf_data[j] is the whole vertex-buffer resource, so the
              * entry keys on exactly the resource's range and every later draw
@@ -1251,14 +1304,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                vp_dbg("vortexpipe: raster: vbuf upload skipped (clean)");
             }
          }
-         for (uint32_t i = 0; i < vin->num_attrs; i++) {
-            uint32_t loc = vin->attr_loc[i];
-            if (loc >= VP_ATTR_TABLE_LOCS) continue;
-            uint32_t *e = &vs_attr_table[loc * VP_ATTR_ENTRY_WORDS];
-            e[0] = (uint32_t)buf_dev[vin->attr_buf[i]] + vin->attr_offset[i];
-            e[1] = vin->attr_stride[i];
-            e[2] = vin->attr_divisor[i];
-         }
+         vp_attr_table_fill(vs_attr_table, vin, buf_dev);
          VP_CHECK(vx_buffer_create(dev, sizeof(vs_attr_table), 0, &tbuf),
                   "vx_buffer_create(attrtab)");
          uint64_t tbuf_dev = 0;

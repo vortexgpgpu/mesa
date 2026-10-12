@@ -1501,9 +1501,22 @@ done:
    return ok;
 }
 
-/* How many VS input driver_locations the attribute table covers. The entry
- * layout itself is VP_ATTR_ENTRY_WORDS, shared with the fetch lowering. */
-#define VP_ATTR_TABLE_LOCS  8
+void
+vp_attr_table_fill(uint32_t *table, const struct vp_vertex_input *vin,
+                   const uint64_t *buf_dev)
+{
+   memset(table, 0, VP_ATTR_TABLE_WORDS * sizeof(uint32_t));
+   for (uint32_t i = 0; i < vin->num_attrs; i++) {
+      const uint32_t loc = vin->attr_loc[i];
+      if (loc >= VP_MAX_VERTEX_ATTRIBS)
+         continue;
+      uint32_t *e = &table[loc * VP_ATTR_ENTRY_WORDS];
+      e[0] = (uint32_t)buf_dev[vin->attr_buf[i]] + vin->attr_offset[i];
+      e[1] = vin->attr_stride[i];
+      e[2] = vin->attr_divisor[i];
+      e[3] = vin->attr_limit[i];
+   }
+}
 
 bool
 vp_launch_vs(struct pipe_screen *screen, vx_device_h dev,
@@ -1519,7 +1532,7 @@ vp_launch_vs(struct pipe_screen *screen, vx_device_h dev,
    vx_buffer_h obuf = NULL, tbuf = NULL, dtbuf = NULL;
    /* Borrowed from the screen's residency table -- one per distinct vertex
     * buffer, resident for the resource's life rather than the draw's. */
-   vx_buffer_h vbufs_dev[8] = { NULL };
+   vx_buffer_h vbufs_dev[VP_MAX_VERTEX_ATTRIBS] = { NULL };
    char vxpath[512];
    const char *vs_tmpdir = getenv("TMPDIR");
    if (!vs_tmpdir || !*vs_tmpdir)
@@ -1628,22 +1641,19 @@ vp_launch_vs(struct pipe_screen *screen, vx_device_h dev,
                              0, NULL, NULL), "vx_enqueue_write(vs_desc)");
    argblk[VP_ARG_DESC] = vs_desc_dev;
 
-   /* Vertex buffer + attribute table: upload the interleaved vertex
-    * buffer, then a table indexed by driver_location holding the
-    * device base address + stride of each attribute. The VS kernel
-    * fetches input `loc` at table[loc].base + index*table[loc].stride, the
-    * index taken from the vertex or, for a non-zero divisor, from
-    * instance/divisor.
+   /* Vertex buffers + attribute table: upload each bound vertex buffer, then
+    * a table indexed by driver_location of VP_ATTR_ENTRY_WORDS entries
+    * (vp_attr_table_fill).
     *
     * `table` is declared at function scope: vx_enqueue_write is
     * asynchronous (the source is read at vx_queue_finish), so it must
     * outlive the `if` block -- the same lifetime rule as argblk. */
-   uint32_t table[VP_ATTR_TABLE_LOCS * VP_ATTR_ENTRY_WORDS] = { 0 };
+   uint32_t table[VP_ATTR_TABLE_WORDS] = { 0 };
    if (vin && vin->num_attrs) {
       /* Upload each distinct vertex-buffer resource once; an attribute points at
        * its own buffer's device base + its byte offset. */
-      uint64_t buf_dev[8] = { 0 };
-      uint32_t buf_off[8] = { 0 };
+      uint64_t buf_dev[VP_MAX_VERTEX_ATTRIBS] = { 0 };
+      uint32_t buf_off[VP_MAX_VERTEX_ATTRIBS] = { 0 };
       for (uint32_t j = 0; j < vin->num_bufs; j++) {
          bool vdirty = true;
          buf_dev[j] = vp_screen_resident_addr(screen, vin->buf_data[j],
@@ -1661,15 +1671,7 @@ vp_launch_vs(struct pipe_screen *screen, vx_device_h dev,
          }
       }
 
-      for (uint32_t i = 0; i < vin->num_attrs; i++) {
-         uint32_t loc = vin->attr_loc[i];
-         if (loc >= VP_ATTR_TABLE_LOCS)
-            continue;
-         uint32_t *e = &table[loc * VP_ATTR_ENTRY_WORDS];
-         e[0] = (uint32_t)buf_dev[vin->attr_buf[i]] + vin->attr_offset[i];
-         e[1] = vin->attr_stride[i];
-         e[2] = vin->attr_divisor[i];
-      }
+      vp_attr_table_fill(table, vin, buf_dev);
       VP_CHECK(vx_buffer_create(dev, sizeof(table), 0, &tbuf),
                "vx_buffer_create(attrtab)");
       uint64_t tbuf_dev = 0;

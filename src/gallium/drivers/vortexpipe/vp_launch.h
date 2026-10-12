@@ -115,17 +115,29 @@ bool vp_launch(struct pipe_screen *screen, vx_device_h dev,
  * baked in -- gl_VertexIndex only, no vertex buffer). */
 struct vp_vertex_input {
    uint32_t    num_bufs;         /* distinct bound vertex-buffer resources */
-   const void *buf_data[8];      /* host bytes of each distinct buffer */
-   uint32_t    buf_size[8];      /* length of each buffer in bytes */
+   const void *buf_data[VP_MAX_VERTEX_ATTRIBS]; /* host bytes of each distinct buffer */
+   uint32_t    buf_size[VP_MAX_VERTEX_ATTRIBS]; /* length of each buffer in bytes */
    uint32_t    num_attrs;
-   uint32_t    attr_loc[8];      /* VS input driver_location */
-   uint32_t    attr_buf[8];      /* which buf_data[] this attribute fetches from */
-   uint32_t    attr_offset[8];   /* byte offset of the attribute in its buffer */
-   uint32_t    attr_stride[8];   /* bytes between consecutive vertices */
+   uint32_t    attr_loc[VP_MAX_VERTEX_ATTRIBS];    /* VS input driver_location */
+   uint32_t    attr_buf[VP_MAX_VERTEX_ATTRIBS];    /* which buf_data[] it fetches from */
+   uint32_t    attr_offset[VP_MAX_VERTEX_ATTRIBS]; /* byte offset in its buffer */
+   uint32_t    attr_stride[VP_MAX_VERTEX_ATTRIBS]; /* bytes between consecutive vertices */
    /* 0 = per-vertex; otherwise the attribute advances once every `divisor`
     * instances (VK_EXT_vertex_attribute_divisor). */
-   uint32_t    attr_divisor[8];
+   uint32_t    attr_divisor[VP_MAX_VERTEX_ATTRIBS];
+   uint32_t    attr_limit[VP_MAX_VERTEX_ATTRIBS];  /* see vp_attr_limit */
 };
+
+/* Entries past the last location: an out-of-range fetch reads its own table
+ * entry instead of the buffer, up to 32 bytes (R64G64B64A64), so the table
+ * extends that far past the final entry. */
+#define VP_ATTR_TABLE_PAD 1
+#define VP_ATTR_TABLE_WORDS ((VP_MAX_VERTEX_ATTRIBS + VP_ATTR_TABLE_PAD) * VP_ATTR_ENTRY_WORDS)
+
+/* Fill a VS attribute table (VP_ATTR_TABLE_WORDS words) from `vin`, given each
+ * distinct buffer's device base. */
+void vp_attr_table_fill(uint32_t *table, const struct vp_vertex_input *vin,
+                        const uint64_t *buf_dev);
 
 /* Run a compiled Vortex vertex-shader kernel (.vxbin) on `dev`. One
  * thread per vertex; the kernel writes one transformed record per vertex

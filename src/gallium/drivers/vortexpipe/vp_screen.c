@@ -19,6 +19,7 @@
 
 #include "vp_public.h"
 #include "vp_private.h"
+#include "vp_raster.h"            /* vp_raster_frontend_release */
 #include "llvmpipe/lp_public.h"
 #include "llvmpipe/lp_texture.h"   /* struct llvmpipe_resource: a resource's host base */
 #include "nir.h"
@@ -487,6 +488,7 @@ vp_screen_destroy(struct pipe_screen *screen)
        * pocl-vortex.c:373 pattern. Output is gated by $VORTEX_PROFILING
        * inside the runtime; a no-op when unset. */
       vx_device_dump_perf(vps->dev, stdout);
+      vp_raster_frontend_release(vps->dev);
       vx_device_release(vps->dev);
    }
    if (vps->dev_nir) {

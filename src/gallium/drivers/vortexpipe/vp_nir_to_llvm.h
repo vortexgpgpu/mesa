@@ -124,15 +124,45 @@ struct vp_bda_table {
 };
 
 /* Vertex-attribute table (VS arg slot 1): one entry per VS input
- * driver_location, holding { device base, stride, divisor, - }. The attribute
- * for a draw lives at base + index*stride, where a zero divisor indexes by
- * vertex and a non-zero one by instance/divisor -- an instance-rate attribute
- * advances once every `divisor` instances, not once per instance. The unused
- * fourth word keeps the entry a power of two wide so the address is a shift.
- * Both table builders (vp_raster_draw, vp_launch_vs) and the fetch lowering
+ * driver_location, holding { device base, stride, divisor, limit }. The
+ * attribute for a draw lives at base + index*stride, where a zero divisor
+ * indexes by vertex and a non-zero one by instance/divisor -- an instance-rate
+ * attribute advances once every `divisor` instances, not once per instance.
+ * `limit` is the number of indices whose attribute lies wholly inside its
+ * buffer; a fetch at or past it reads zeros (robust buffer access). Both table
+ * builders (vp_raster_draw, vp_launch_vs) and the fetch lowering
  * (emit_vs_attr_addr) share this layout. */
 #define VP_ATTR_ENTRY_WORDS 4
 #define VP_ATTR_ENTRY_BYTES (VP_ATTR_ENTRY_WORDS * 4)
+#define VP_MAX_VERTEX_ATTRIBS 32
+
+/* The attribute index past which a fetch reads zeros: attributes of
+ * `fmt_bytes` at byte `offset` of a `buf_size`-byte buffer, `stride` apart. */
+static inline uint32_t
+vp_attr_limit(uint64_t buf_size, uint64_t offset, uint32_t stride, uint32_t fmt_bytes)
+{
+   if (offset + fmt_bytes > buf_size)
+      return 0;
+   if (stride == 0)
+      return UINT32_MAX;
+   const uint64_t n = (buf_size - offset - fmt_bytes) / stride + 1;
+   return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+}
+
+/* How a vertex shader fetches each input location: the vertex-buffer format,
+ * or PIPE_FORMAT_NONE for raw 32-bit components, which is what a 32-bit
+ * attribute holding every component the shader reads needs. The fetch is
+ * compiled for the formats rather than decoded at run time: a shader meets
+ * few format sets, and the draw selects the variant for the bound one. */
+struct vp_vs_fetch_key {
+   uint16_t format[VP_MAX_VERTEX_ATTRIBS];
+};
+
+/* vp_nir_to_llvm for a vertex shader whose inputs are fetched as `fetch`
+ * describes (NULL: raw 32-bit components). */
+bool vp_nir_to_llvm_vs(struct nir_shader *nir, char **out_ir,
+                       struct vp_vs_layout *out_vs,
+                       const struct vp_vs_fetch_key *fetch);
 
 /* Vertex stage: how many vertex invocations the draw actually has. Warps and
  * CTAs are filled, so more threads launch than that, and a thread past the end

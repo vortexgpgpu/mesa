@@ -72,6 +72,9 @@ struct vp_raster_pool;
 struct vp_raster_pool *vp_raster_pool_create(void);
 void                   vp_raster_pool_destroy(struct vp_raster_pool *pool);
 
+/* Release the front end shared by every context of `dev`; at device teardown. */
+void vp_raster_frontend_release(vx_device_h dev);
+
 /* Output-merger state for a draw -- the Gallium depth-stencil + blend
  * state, translated to the Vortex OM encoding (see vp_context.c). */
 struct vp_om_params {

@@ -546,6 +546,142 @@ vp_set_shader_buffers(struct pipe_context *pipe, enum pipe_shader_type shader,
 
 /* ---- graphics: vertex-shader hooks ------------------------ */
 
+/* The components each input location of `nir` reads, in its own units (a
+ * 64-bit input counts 64-bit components): from the input variables, whose
+ * array elements and matrix columns take a location each, and from any
+ * lowered load_input. */
+static void
+vp_vs_scan_inputs(struct nir_shader *nir, uint8_t comps[VP_MAX_VERTEX_ATTRIBS])
+{
+   memset(comps, 0, VP_MAX_VERTEX_ATTRIBS);
+   nir_foreach_shader_in_variable(var, nir) {
+      const struct glsl_type *t = glsl_without_array(var->type);
+      if (glsl_type_is_matrix(t))
+         t = glsl_get_column_type(t);
+      const unsigned slots = glsl_count_attribute_slots(var->type, true);
+      const unsigned frac = glsl_type_is_64bit(t) ? var->data.location_frac / 2
+                                                  : var->data.location_frac;
+      const unsigned n = frac + glsl_get_vector_elements(t);
+      for (unsigned i = 0; i < slots; i++) {
+         const unsigned loc = var->data.driver_location + i;
+         if (loc < VP_MAX_VERTEX_ATTRIBS)
+            comps[loc] = MAX2(comps[loc], n);
+      }
+   }
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_load_input)
+               continue;
+            const unsigned loc = nir_intrinsic_base(in);
+            if (loc >= VP_MAX_VERTEX_ATTRIBS)
+               continue;
+            unsigned c = nir_intrinsic_component(in);
+            if (in->def.bit_size == 64)
+               c /= 2;
+            comps[loc] = MAX2(comps[loc], c + in->def.num_components);
+         }
+      }
+   }
+}
+
+/* How input `loc` must be fetched from `fmt`: PIPE_FORMAT_NONE when the raw
+ * 32-bit (or 64-bit) components already are what the shader reads. */
+static enum pipe_format
+vp_vs_fetch_format(enum pipe_format fmt, unsigned comps_read)
+{
+   if (comps_read == 0)
+      return PIPE_FORMAT_NONE;
+   const struct util_format_description *desc = util_format_description(fmt);
+   if (!desc || !desc->is_array || desc->nr_channels < comps_read)
+      return fmt;
+   for (unsigned c = 0; c < desc->nr_channels; c++) {
+      const struct util_format_channel_description *ch = &desc->channel[c];
+      if ((ch->size != 32 && ch->size != 64) || ch->normalized ||
+          desc->swizzle[c] != c ||
+          !(ch->type == UTIL_FORMAT_TYPE_FLOAT || ch->pure_integer))
+         return fmt;
+   }
+   return PIPE_FORMAT_NONE;
+}
+
+static bool
+vp_vs_variant_compile(struct vp_cso *cso, struct vp_vs_variant *v)
+{
+   /* The layout does not depend on the formats; a failed compile must not
+    * clear the one the cached variants share. */
+   struct vp_vs_layout layout;
+   char *ir = NULL;
+   if (!vp_nir_to_llvm_vs(cso->vs_nir, &ir, &layout, &v->key)) {
+      mesa_logw("vortexpipe: VS NIR->LLVM unavailable; vertex stage runs on llvmpipe");
+      return false;
+   }
+   /* VS links at a distinct base so it co-resides with the FS (0x80000000) and
+    * the front end (0x80200000) in one OP_DRAW. */
+   const bool ok = vp_compile_vxbin(ir, VP_STARTUP_VS, false, &v->vxbin, &v->vxbin_size);
+   vp_free_ir(ir);
+   if (!ok) {
+      mesa_loge("vortexpipe: VS .vxbin compile failed; vertex stage runs on llvmpipe");
+      return false;
+   }
+   cso->vs_layout = layout;
+   return true;
+}
+
+/* Make the variant for `key` the shader's active image, compiling it on first
+ * use. The VS loads at a fixed device address, so switching images releases
+ * the resident one first. Leaves vxbin NULL when there is no device path. */
+static void
+vp_vs_variant_select(struct vp_cso *cso, const struct vp_vs_fetch_key *key)
+{
+   int found = -1;
+   for (unsigned i = 0; i < cso->num_vs_variants; i++) {
+      if (!memcmp(&cso->vs_variants[i].key, key, sizeof *key)) {
+         found = (int)i;
+         break;
+      }
+   }
+   if (found < 0 && cso->vs_nir) {
+      /* A full table recycles a slot other than the active one: with dynamic
+       * vertex-input state one shader can meet any number of format sets. */
+      if (cso->num_vs_variants < VP_MAX_VS_VARIANTS) {
+         found = (int)cso->num_vs_variants++;
+      } else {
+         found = (int)(cso->vs_next_victim++ % VP_MAX_VS_VARIANTS);
+         if (found == cso->vs_active)
+            found = (found + 1) % VP_MAX_VS_VARIANTS;
+         vp_free_blob(cso->vs_variants[found].vxbin);
+      }
+      struct vp_vs_variant *v = &cso->vs_variants[found];
+      memset(v, 0, sizeof *v);
+      v->key = *key;
+      if (vp_vs_variant_compile(cso, v))
+         vp_dbg("vortexpipe: compiled VS variant %d -> %zu bytes", found, v->vxbin_size);
+   }
+   if (found == cso->vs_active)
+      return;
+   vp_cso_evict_module(cso);
+   cso->vs_active = found;
+   cso->vxbin = found >= 0 ? cso->vs_variants[found].vxbin : NULL;
+   cso->vxbin_size = found >= 0 ? cso->vs_variants[found].vxbin_size : 0;
+}
+
+/* The fetch the bound vertex elements need from the current vertex shader. */
+static void
+vp_vs_fetch_key_make(const struct vp_context *vp, const struct vp_cso *vs,
+                     struct vp_vs_fetch_key *key)
+{
+   memset(key, 0, sizeof *key);
+   const struct vp_velems_cso *ve = vp->cur_velems;
+   for (unsigned i = 0; ve && i < ve->num && i < VP_MAX_VERTEX_ATTRIBS; i++) {
+      key->format[i] = (uint16_t)vp_vs_fetch_format((enum pipe_format)ve->src_format[i],
+                                                    vs->vs_input_comps[i]);
+   }
+}
+
 /* create_vs_state returns a struct vp_cso* (llvmpipe's cso + the
  * compiled Vortex vertex-shader kernel); bind/delete unwrap it. */
 static void *
@@ -582,27 +718,19 @@ vp_create_vs_state(struct pipe_context *pipe,
 
    cso->lp_cso = vp->lp_create_vs_state(pipe, state);
 
-   /* Translate the vertex shader NIR -> LLVM IR -> Vortex .vxbin. */
+   /* Translate the raw-fetch variant now, so a pipeline whose formats need no
+    * conversion pays its compile at creation rather than in its first draw. */
+   cso->vs_active = -1;
    if (vs_nir) {
-      char *ir = NULL;
-      if (vp_nir_to_llvm(vs_nir, &ir,
-                         &cso->vs_layout, NULL, 1, 0, 0)) {
-         /* VS links at a distinct base so it co-resides with the FS
-          * (0x80000000) + front end (0x80200000) in one OP_DRAW. */
-         if (vp_compile_vxbin(ir, VP_STARTUP_VS, false, &cso->vxbin, &cso->vxbin_size))
-            vp_dbg("vortexpipe: compiled vertex shader -> %zu-byte .vxbin",
-                   cso->vxbin_size);
-         else
-            /* Toolchain ran but failed — hard error, same rationale as
-             * the compute path above. */
-            mesa_loge("vortexpipe: VS .vxbin compile failed; "
-                      "vertex stage runs on llvmpipe");
-         vp_free_ir(ir);
-      } else {
-         mesa_logw("vortexpipe: VS NIR->LLVM unavailable; "
-                   "vertex stage runs on llvmpipe");
+      cso->vs_nir = vs_nir;
+      vp_vs_scan_inputs(vs_nir, cso->vs_input_comps);
+      const struct vp_vs_fetch_key raw = { { 0 } };
+      vp_vs_variant_select(cso, &raw);
+      /* What fails the raw variant fails every other, so stop retrying. */
+      if (!cso->vxbin) {
+         ralloc_free(cso->vs_nir);
+         cso->vs_nir = NULL;
       }
-      ralloc_free(vs_nir);
    }
    return cso;
 }
@@ -670,7 +798,9 @@ vp_delete_vs_state(struct pipe_context *pipe, void *p)
       vp->cur_vs = NULL;
    vp_cso_evict_module(cso);
    vp->lp_delete_vs_state(pipe, cso->lp_cso);
-   vp_free_blob(cso->vxbin);
+   for (unsigned i = 0; i < cso->num_vs_variants; i++)
+      vp_free_blob(cso->vs_variants[i].vxbin);
+   ralloc_free(cso->vs_nir);
    FREE(cso);
 }
 
@@ -1283,17 +1413,18 @@ vp_create_vertex_elements_state(struct pipe_context *pipe, unsigned num,
    void *lp_cso = vp->lp_create_vertex_elements_state(pipe, num, elements);
 
    struct vp_velems_cso *cso = CALLOC_STRUCT(vp_velems_cso);
-   if (cso && num <= VP_MAX_ATTR) {
+   if (cso && num <= VP_MAX_VERTEX_ATTRIBS) {
       cso->num = num;
       for (unsigned i = 0; i < num; i++) {
          cso->src_offset[i]      = elements[i].src_offset;
          cso->src_stride[i]      = elements[i].src_stride;
          cso->buffer_index[i]    = elements[i].vertex_buffer_index;
+         cso->src_format[i]      = (uint16_t)elements[i].src_format;
          cso->instance_divisor[i] = elements[i].instance_divisor;
       }
       vp_reg_put(lp_cso, cso);
    } else {
-      /* >VP_MAX_ATTR attributes: leave unregistered -> the draw sees
+      /* >VP_MAX_VERTEX_ATTRIBS attributes: leave unregistered -> the draw sees
        * cur_velems == NULL and falls back to llvmpipe. */
       FREE(cso);
    }
@@ -1328,7 +1459,7 @@ vp_set_vertex_buffers(struct pipe_context *pipe, unsigned count,
 {
    struct vp_context *vp = vp_reg_get(pipe);
    vp->num_vbufs = 0;
-   if (buffers && count <= VP_MAX_ATTR) {
+   if (buffers && count <= VP_MAX_VERTEX_ATTRIBS) {
       for (unsigned i = 0; i < count; i++)
          vp->vbufs[i] = buffers[i];
       vp->num_vbufs = count;
@@ -3252,10 +3383,10 @@ vp_gather_vertex_input(struct pipe_context *pipe, struct vp_context *vp,
                        const struct pipe_draw_start_count_bias *draws,
                        bool indexed,
                        struct vp_vertex_input *vin,
-                       struct pipe_transfer *xfers[VP_MAX_ATTR])
+                       struct pipe_transfer *xfers[VP_MAX_VERTEX_ATTRIBS])
 {
    struct vp_velems_cso *ve = vp->cur_velems;
-   if (!ve || ve->num == 0 || ve->num > VP_MAX_ATTR || vp->num_vbufs == 0)
+   if (!ve || ve->num == 0 || ve->num > VP_MAX_VERTEX_ATTRIBS || vp->num_vbufs == 0)
       return false;
 
    /* Collect the distinct vertex-buffer resources the attributes reference. An
@@ -3263,7 +3394,7 @@ vp_gather_vertex_input(struct pipe_context *pipe, struct vp_context *vp,
     * texcoord / ... bindings into distinct buffers) or share one buffer across
     * several bindings; each distinct resource is uploaded once and every
     * attribute records which one it fetches from. */
-   struct pipe_resource *res_list[VP_MAX_ATTR];
+   struct pipe_resource *res_list[VP_MAX_VERTEX_ATTRIBS];
    unsigned nbufs = 0;
    for (unsigned i = 0; i < ve->num; i++) {
       unsigned bi = ve->buffer_index[i];
@@ -3275,7 +3406,7 @@ vp_gather_vertex_input(struct pipe_context *pipe, struct vp_context *vp,
       for (unsigned j = 0; j < nbufs; j++)
          if (res_list[j] == res) { bufidx = j; break; }
       if (bufidx == nbufs) {
-         if (nbufs >= VP_MAX_ATTR)
+         if (nbufs >= VP_MAX_VERTEX_ATTRIBS)
             return false;   /* more distinct buffers than the table holds */
          res_list[nbufs++] = res;
       }
@@ -3286,17 +3417,21 @@ vp_gather_vertex_input(struct pipe_context *pipe, struct vp_context *vp,
        * 0-based draw position; for an INDEXED draw the vid is the index value
        * (already the absolute vertex) and draws[0].start offsets the INDEX buffer
        * (in vp_gather_index_u32), so folding it here too would double-offset. */
-      vin->attr_loc[i]    = i;
-      vin->attr_buf[i]    = bufidx;
-      vin->attr_offset[i] = vp->vbufs[bi].buffer_offset + ve->src_offset[i]
-                          + (indexed ? 0u : draws[0].start * ve->src_stride[i]);
-      vin->attr_stride[i] = ve->src_stride[i];
       /* An instance-rate attribute ignores draws[0].start entirely -- it is
        * indexed by instance, not by draw position -- so the per-vertex start
-       * fold above must not apply to it. */
+       * fold must not apply to it. The fold is done in 64 bits: a large first
+       * vertex must land past the buffer, where the limit makes every fetch
+       * read zeros, not wrap back into it. */
       vin->attr_divisor[i] = ve->instance_divisor[i];
-      if (vin->attr_divisor[i])
-         vin->attr_offset[i] = vp->vbufs[bi].buffer_offset + ve->src_offset[i];
+      const uint64_t offset = (uint64_t)vp->vbufs[bi].buffer_offset + ve->src_offset[i]
+         + ((indexed || vin->attr_divisor[i]) ? 0u
+                                              : (uint64_t)draws[0].start * ve->src_stride[i]);
+      vin->attr_loc[i]    = i;
+      vin->attr_buf[i]    = bufidx;
+      vin->attr_offset[i] = (uint32_t)offset;
+      vin->attr_stride[i] = ve->src_stride[i];
+      vin->attr_limit[i]  = vp_attr_limit(res->width0, offset, vin->attr_stride[i],
+         util_format_get_blocksize((enum pipe_format)ve->src_format[i]));
    }
 
    /* Map each distinct resource; unmap what we mapped if any map fails. */
@@ -3321,7 +3456,7 @@ vp_gather_vertex_input(struct pipe_context *pipe, struct vp_context *vp,
  * distinct bound buffer). A no-op when nothing was gathered (num_bufs == 0). */
 static void
 vp_unmap_vertex_input(struct pipe_context *pipe,
-                      struct pipe_transfer *xfers[VP_MAX_ATTR], unsigned num_bufs)
+                      struct pipe_transfer *xfers[VP_MAX_VERTEX_ATTRIBS], unsigned num_bufs)
 {
    for (unsigned j = 0; j < num_bufs; j++)
       if (xfers[j]) pipe_buffer_unmap(pipe, xfers[j]);
@@ -3614,15 +3749,22 @@ vp_draw_vbo(struct pipe_context *pipe,
     * verts-per-instance vertices). Instance-RATE attributes ride the same path:
     * the divisor travels in the attribute table and the VS indexes by
     * instance/divisor. */
-   bool simple =
+   bool device_draw =
       /* a query-based render condition has no host-visible predicate word, and
        * only llvmpipe's own draw loop can test it */
-      !vp->render_cond_query &&
-      vp->dev && vs && vs->vxbin && vs->vs_layout.stride &&
+      !vp->render_cond_query && vp->dev && vs &&
       !indirect && num_draws == 1 &&
       restart_ok && info->instance_count >= 1 &&
       (info->mode == MESA_PRIM_TRIANGLES || tristrip) &&
       draws[0].count > 0;
+   /* The VS variant for the bound vertex formats, resolved only for a draw the
+    * device would take: selecting one may compile and evict the resident VS. */
+   if (device_draw && vs->vs_nir) {
+      struct vp_vs_fetch_key key;
+      vp_vs_fetch_key_make(vp, vs, &key);
+      vp_vs_variant_select(vs, &key);
+   }
+   bool simple = device_draw && vs->vxbin && vs->vs_layout.stride;
 
    enum vp_cpu_reason why = VP_CPU_DEVICE_ERROR;
    if (!simple) {
@@ -3722,7 +3864,7 @@ vp_draw_vbo(struct pipe_context *pipe,
       /* Gather the vertex-buffer geometry if the VS fetches inputs;
        * if it needs them and we can't supply them, fall back wholly. */
       struct vp_vertex_input vin = { 0 };
-      struct pipe_transfer  *vxfers[VP_MAX_ATTR] = { NULL };
+      struct pipe_transfer  *vxfers[VP_MAX_VERTEX_ATTRIBS] = { NULL };
       bool vin_ok = !vs->vs_layout.needs_vertex_input ||
                     vp_gather_vertex_input(pipe, vp, draws, indexed, &vin, vxfers);
 
@@ -4174,9 +4316,11 @@ vp_draw_vbo(struct pipe_context *pipe,
        * state / no hardware raster). Indexed draws skip this path — the
        * standalone VS launch does not resolve the index buffer — and drop
        * straight to the llvmpipe indexed draw. Instanced draws also skip it (the
-       * standalone launch runs one instance only); llvmpipe handles instancing.
-       * STRICT refuses it, since llvmpipe still rasterizes. */
-      if (vin_ok && !dev_indexed && info->instance_count == 1 && !vp_strict_mode()) {
+       * standalone launch runs one instance only, with no base instance);
+       * llvmpipe handles instancing. STRICT refuses it, since llvmpipe still
+       * rasterizes. */
+      if (vin_ok && !dev_indexed && info->instance_count == 1 &&
+          info->start_instance == 0 && !vp_strict_mode()) {
          vx_buffer_h vsbuf  = NULL;
          uint64_t    vsaddr = 0;
          if (vp_launch_vs(pipe->screen, vp->dev, vs->vxbin, vs->vxbin_size,
