@@ -108,6 +108,20 @@ struct vp_om_params {
    bool     earlyz_safe;    /* the rasterizer may cull provably-occluded quads */
 };
 
+/* Rasterizer state for a draw, as setup and the fragment wrapper consume it. */
+struct vp_rast_state {
+   uint32_t cull_mode;          /* SETUP_CULL_* (0 = none / two-sided) */
+   uint32_t front_face;         /* SETUP_FRONT_*: which winding is front */
+   bool     halfz;              /* clip z in [0,w] (Vulkan), else [-w,w] */
+   bool     near_clip_off;      /* the near plane does not clip */
+   setup_depth_bias_t depth_bias;
+   /* Raw depth-plane bounds (window z in Q7.24): outside zkill a fragment is
+    * dropped, and its depth is clamped into zclamp. */
+   int32_t  zkill_lo, zkill_hi;
+   int32_t  zclamp_lo, zclamp_hi;
+   uint32_t provoke;            /* record a flat input reads: 0 or 2 */
+};
+
 /* Per-attachment output-merger state for a draw targeting >1 colour
  * attachment. num_color <= 1 (or a NULL pointer) selects the single-RT fast
  * path (the FF/SW OM writes one attachment via `om` + color_dev). num_color > 1
@@ -185,9 +199,8 @@ void vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev,
  *   om            depth/blend state for the OM unit.
  *   tex           the texture bound to TEX stage 0, or NULL for an
  *                 untextured draw.
- *   cull_mode     device SETUP_CULL_* face-cull mode (0 = none / two-sided),
- *                 translated from the bound rasterizer state.
- *   front_face    device SETUP_FRONT_* winding that is front-facing.
+ *   rs            rasterizer state: face cull, clip-z convention, depth clamp,
+ *                 bias and clipping, provoking vertex.
  *   view_index    gl_ViewIndex of this draw (the multiview view, else 0).
  *   draw_id       gl_DrawID of this draw within its multi-draw or indirect command.
  *   first_vertex_param  gl_BaseVertex: firstVertex, or vertexOffset when indexed.
@@ -223,7 +236,7 @@ bool vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                     uint32_t width, uint32_t height,
                     const struct vp_om_params *om,
                     uint64_t tex_dev, const struct vp_tex_params *tex,
-                    uint32_t cull_mode, uint32_t front_face, uint32_t view_index,
+                    const struct vp_rast_state *rs, uint32_t view_index,
                     uint32_t draw_id, int32_t first_vertex_param,
                     bool sw_tex, bool sw_om, bool sw_raster,
                     float vp_sx, float vp_tx, float vp_sy, float vp_ty,

@@ -87,16 +87,20 @@ VX_LDFLAGS := -Wl,-Bstatic,--gc-sections,-T,$(VORTEX_HOME)/sw/kernel/scripts/$(L
 all: $(OUTDIR)/gfx_frontend$(XLEN).vxbin
 
 # Kernel sources are owned by the Vortex SDK (sw/gfx + sw/common), not copied
-# here — this driver compiles them, the SDK is the single source of truth.
-GFX_HDRS := $(wildcard $(VORTEX_HOME)/sw/gfx/*.h) $(VORTEX_HOME)/sw/common/gfx_frontend_abi.h
+# here — this driver compiles them, the SDK is the single source of truth. The
+# compiler records every header it reads, so an edit to any of them rebuilds
+# the image.
+DEPFILE := $(OUTDIR)/gfx_frontend$(XLEN).d
 
-$(OUTDIR)/gfx_frontend$(XLEN).elf: gfx_frontend_kernel.cpp $(GFX_HDRS) Makefile
-	$(CLANG) $(VX_CFLAGS) gfx_frontend_kernel.cpp $(VX_LDFLAGS) -o $@
+$(OUTDIR)/gfx_frontend$(XLEN).elf: gfx_frontend_kernel.cpp Makefile
+	$(CLANG) $(VX_CFLAGS) -MMD -MP -MF $(DEPFILE) -MT $@ gfx_frontend_kernel.cpp $(VX_LDFLAGS) -o $@
+
+-include $(DEPFILE)
 
 $(OUTDIR)/gfx_frontend$(XLEN).vxbin: $(OUTDIR)/gfx_frontend$(XLEN).elf
 	OBJCOPY=$(OBJCOPY) python3 $(VORTEX_HOME)/sw/kernel/scripts/vxbin.py $< $@
 
 clean:
-	rm -f $(OUTDIR)/gfx_frontend*.elf $(OUTDIR)/gfx_frontend*.vxbin
+	rm -f $(OUTDIR)/gfx_frontend*.elf $(OUTDIR)/gfx_frontend*.vxbin $(OUTDIR)/gfx_frontend*.d
 
 .PHONY: all clean

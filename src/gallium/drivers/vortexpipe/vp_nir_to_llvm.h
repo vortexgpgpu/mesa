@@ -28,6 +28,14 @@ struct vp_vs_layout {
    unsigned nslots;                     /* record slots in use */
    int      slot_loc[VP_VS_MAX_SLOTS];  /* VARYING_SLOT_* per slot, -1 if unused */
    bool     needs_vertex_input;         /* VS fetches vertex attributes */
+   /* gl_ClipDistance / gl_CullDistance: byte offset of element 0 in the record
+    * (elements 4 bytes apart) and the element count, 0 when not written. A
+    * cull array the compiler merged after the clip array shares its location,
+    * so clip_present says the array exists even when clip_count is 0 -- a
+    * fragment shader reads the merged array from clip_off. */
+   bool     clip_present;
+   unsigned clip_off, clip_count;
+   unsigned cull_off, cull_count;
 };
 
 /* Per-unit software-fallback routing (compile-time). When a unit is

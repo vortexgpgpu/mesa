@@ -64,6 +64,11 @@ namespace graphics = vortex::graphics;
 /* The stride the RASTER PBUF_STRIDE DCR and the fragment kernel both index
  * primitives by (vp_nir_to_llvm.h). It is the record pitch, so it has to track
  * every field of the ABI struct, not only the planes RASTER itself fetches. */
+/* The depth plane and the depth bias the fragment wrapper reads
+ * (VP_RAST_ATTR_Z / VP_RAST_ATTR_BIAS in vp_nir_to_llvm.c). */
+static_assert(offsetof(vortex::graphics::rast_prim_t, attribs.z) == 36 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.r) == 48,
+              "rast_prim_t plane offsets moved");
 static_assert(VP_RAST_PRIM_STRIDE == sizeof(vortex::graphics::rast_prim_t),
               "RASTER primitive stride must be the whole rast_prim_t record");
 
@@ -658,6 +663,37 @@ done:
    return ok;
 }
 
+/* The rect the coverage walk is confined to: the viewport's screen rect
+ * (bias +- |scale|, clamped to the framebuffer) intersected with the app's
+ * scissor. It is a second, independent rectangle: a draw may scissor strictly
+ * inside its viewport, and every fragment outside the intersection must be
+ * discarded. An empty result collapses to a zero-area rect rather than going
+ * negative, which the coverage walk reads as "no pixels". */
+static void
+vp_raster_scissor_rect(uint32_t width, uint32_t height,
+                       float vp_sx, float vp_tx, float vp_sy, float vp_ty,
+                       const struct vp_scissor_rect *scissor,
+                       int32_t *xmin, int32_t *xmax, int32_t *ymin, int32_t *ymax)
+{
+   const float asx = vp_sx < 0 ? -vp_sx : vp_sx, asy = vp_sy < 0 ? -vp_sy : vp_sy;
+   int32_t sxmin = (int32_t)(vp_tx - asx + 0.5f), sxmax = (int32_t)(vp_tx + asx + 0.5f);
+   int32_t symin = (int32_t)(vp_ty - asy + 0.5f), symax = (int32_t)(vp_ty + asy + 0.5f);
+   sxmin = MAX2(sxmin, 0);
+   sxmax = MIN2(sxmax, (int32_t)width);
+   symin = MAX2(symin, 0);
+   symax = MIN2(symax, (int32_t)height);
+   if (scissor) {
+      sxmin = MAX2(sxmin, (int32_t)scissor->minx);
+      sxmax = MIN2(sxmax, (int32_t)scissor->maxx);
+      symin = MAX2(symin, (int32_t)scissor->miny);
+      symax = MIN2(symax, (int32_t)scissor->maxy);
+   }
+   *xmin = sxmin;
+   *xmax = MAX2(sxmax, sxmin);
+   *ymin = symin;
+   *ymax = MAX2(symax, symin);
+}
+
 extern "C" bool
 vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                struct vp_raster_pool *pool,
@@ -675,7 +711,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                uint32_t width, uint32_t height,
                const struct vp_om_params *om,
                uint64_t tex_dev, const struct vp_tex_params *tex,
-               uint32_t cull_mode, uint32_t front_face, uint32_t view_index,
+               const struct vp_rast_state *rs, uint32_t view_index,
                uint32_t draw_id, int32_t first_vertex_param,
                bool sw_tex, bool sw_om, bool sw_raster,
                float vp_sx, float vp_tx, float vp_sy, float vp_ty,
@@ -869,14 +905,18 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       arg.bin_stripe = (num_bins + G - 1) / G;   /* bins per CTA (HIST/SCATTER) */
       arg.bin_cols   = bin_cols;
       arg.num_bins   = num_bins;
-      arg.cull_mode  = cull_mode;                /* SETUP_CULL_* from the rasterizer state */
-      arg.front_face = front_face;               /* SETUP_FRONT_*: which winding is front */
+      arg.cull_mode  = rs->cull_mode;
+      arg.front_face = rs->front_face;
       arg.vp_sx = vp_sx; arg.vp_tx = vp_tx;      /* app viewport transform (screen = ndc*scale+bias) */
       arg.vp_sy = vp_sy; arg.vp_ty = vp_ty;      /* negative vp_sy = Vulkan y-flip */
       arg.vp_minz = vp_min_z; arg.vp_maxz = vp_max_z;
-      /* Vulkan clip z spans [0,w], so the front end must use the Vulkan near
-       * plane and depth map rather than the GL ones the native path feeds it. */
-      arg.vp_halfz = 1u;
+      /* Vulkan clip z spans [0,w] unless VK_EXT_depth_clip_control asks for
+       * [-w,w]; the near plane and the depth map both follow it. */
+      arg.vp_halfz    = rs->halfz ? 1u : 0u;
+      arg.depth_bias  = rs->depth_bias;
+      arg.near_clip_off = rs->near_clip_off ? 1u : 0u;
+      arg.cull_dist   = layout->cull_count
+                      ? SETUP_CULL_DIST_PACK(layout->cull_off, layout->cull_count) : 0u;
 
       /* Setup reads positions straight from the resident VS records; the
        * fragment stage interpolates its inputs out of the same records. */
@@ -895,12 +935,17 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * texstate/omstate descriptors (arg[1]/[2]); SW raster adds the tile-walk
        * counts (arg[3..8]); and the resident FS descriptor table
        * (arg[GFX_FS_ARG_DESC]). The HW path reaches colour/depth via the OM DCRs. */
-      uint64_t argblk[GFX_FS_ARG_VSTRIDE + 1] = { 0 };
+      uint64_t argblk[GFX_FS_ARG_COUNT] = { 0 };
       argblk[0] = prim_dev;
       argblk[GFX_FS_ARG_VARY]    = arg.vary_addr;
       argblk[GFX_FS_ARG_VSREC]   = vs_out_dev;
       argblk[GFX_FS_ARG_VSTRIDE] = layout->stride;
       argblk[GFX_FS_ARG_VIEW] = view_index;
+      argblk[GFX_FS_ARG_ZKILL]   = GFX_FS_ZPAIR(rs->zkill_lo, rs->zkill_hi);
+      argblk[GFX_FS_ARG_ZCLAMP]  = GFX_FS_ZPAIR(rs->zclamp_lo, rs->zclamp_hi);
+      argblk[GFX_FS_ARG_CLIP]    = layout->clip_present
+                                 ? GFX_FS_CLIP_PACK(layout->clip_off, layout->clip_count) : 0u;
+      argblk[GFX_FS_ARG_PROVOKE] = rs->provoke;
 
       /* OM aperture geometry: pad the render target to a power of two on each axis
        * so a fragment export's address is a shift, not a multiply. record_shift 3 =
@@ -1550,8 +1595,11 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          argblk[4] = nx_sw;
          argblk[5] = num_tiles_sw;
          argblk[6] = SW_TILE_LOG;
-         argblk[7] = width;
-         argblk[8] = height;
+         int32_t sxmin, sxmax, symin, symax;
+         vp_raster_scissor_rect(width, height, vp_sx, vp_tx, vp_sy, vp_ty, scissor,
+                                &sxmin, &sxmax, &symin, &symax);
+         argblk[7] = ((uint64_t)(uint32_t)sxmax << 32) | (uint32_t)sxmin;
+         argblk[8] = ((uint64_t)(uint32_t)symax << 32) | (uint32_t)symin;
       } else {
          /* Grid-less kick: no host fragment grid. The RASTER fragment work
           * distributor (armed below via VX_DCR_RASTER_FRAG_ENTRY/PARAM) injects
@@ -1608,37 +1656,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       DCRW(VX_DCR_RASTER_PBUF_STRIDE, VP_RAST_PRIM_STRIDE);
       /* Scissor to the viewport's screen rect so an offset/partial viewport
        * rasters only within its rectangle (the device applies the vp scale/bias
-       * transform, but the coverage walk must be clamped to the vp rect too). A
-       * full-framebuffer viewport yields [0,W]x[0,H] — identical to the old
-       * hardcoded scissor. rect = bias ± |scale|, clamped to the framebuffer. */
-      float asx = vp_sx < 0 ? -vp_sx : vp_sx, asy = vp_sy < 0 ? -vp_sy : vp_sy;
-      int32_t sxmin = (int32_t)(vp_tx - asx + 0.5f), sxmax = (int32_t)(vp_tx + asx + 0.5f);
-      int32_t symin = (int32_t)(vp_ty - asy + 0.5f), symax = (int32_t)(vp_ty + asy + 0.5f);
-      if (sxmin < 0) {
-         sxmin = 0;
-      }
-      if (sxmax > (int32_t)width) {
-         sxmax = (int32_t)width;
-      }
-      if (symin < 0) {
-         symin = 0;
-      }
-      if (symax > (int32_t)height) {
-         symax = (int32_t)height;
-      }
-      /* Intersect the app's scissor. It is a second, independent rectangle:
-       * a draw may scissor strictly inside its viewport, and every fragment
-       * outside the intersection must be discarded. An empty result collapses
-       * to a zero-area rect rather than going negative, which the coverage
-       * walk reads as "no pixels". */
-      if (scissor) {
-         if ((int32_t)scissor->minx > sxmin) { sxmin = (int32_t)scissor->minx; }
-         if ((int32_t)scissor->maxx < sxmax) { sxmax = (int32_t)scissor->maxx; }
-         if ((int32_t)scissor->miny > symin) { symin = (int32_t)scissor->miny; }
-         if ((int32_t)scissor->maxy < symax) { symax = (int32_t)scissor->maxy; }
-         if (sxmax < sxmin) { sxmax = sxmin; }
-         if (symax < symin) { symax = symin; }
-      }
+       * transform, but the coverage walk must be clamped to the vp rect too). */
+      int32_t sxmin, sxmax, symin, symax;
+      vp_raster_scissor_rect(width, height, vp_sx, vp_tx, vp_sy, vp_ty, scissor,
+                             &sxmin, &sxmax, &symin, &symax);
       DCRW(VX_DCR_RASTER_SCISSOR_X,   ((uint32_t)sxmax << 16) | (uint32_t)sxmin);
       DCRW(VX_DCR_RASTER_SCISSOR_Y,   ((uint32_t)symax << 16) | (uint32_t)symin);
       /* Arm the fragment work distributor: FS entry PC + device args pointer.

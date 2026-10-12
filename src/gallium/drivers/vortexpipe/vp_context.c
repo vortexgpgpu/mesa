@@ -12,6 +12,7 @@
  */
 
 #include <assert.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -3196,6 +3197,16 @@ vp_create_rasterizer_state(struct pipe_context *pipe,
       cso->cull_face = s->cull_face;
       cso->front_ccw = s->front_ccw;
       cso->scissor   = s->scissor;
+      cso->clip_halfz         = s->clip_halfz;
+      cso->depth_clamp        = s->depth_clamp;
+      cso->depth_clip_near    = s->depth_clip_near;
+      cso->depth_clip_far     = s->depth_clip_far;
+      cso->flatshade_first    = s->flatshade_first;
+      cso->rasterizer_discard = s->rasterizer_discard;
+      cso->offset_tri         = s->offset_tri;
+      cso->offset_units       = s->offset_units;
+      cso->offset_scale       = s->offset_scale;
+      cso->offset_clamp       = s->offset_clamp;
       vp_reg_put(lp_cso, cso);
    }
    return lp_cso;
@@ -3252,14 +3263,8 @@ vp_set_viewport_states(struct pipe_context *pipe, unsigned start_slot,
       vp->vp_trans_x = vps[0].translate[0];
       vp->vp_scale_y = vps[0].scale[1];
       vp->vp_trans_y = vps[0].translate[1];
-      /* Gallium reduces minDepth/maxDepth to scale/translate. lavapipe sets
-       * clip_halfz, so z_window = z_ndc*scale + translate with z_ndc already in
-       * [0,1] -- the range is translate..translate+scale, not the GL
-       * translate±scale. Reading it the GL way happens to give the right
-       * mapping back for the default 0..1 range and silently wrong depth for
-       * any other. */
-      vp->vp_min_z   = vps[0].translate[2];
-      vp->vp_max_z   = vps[0].translate[2] + vps[0].scale[2];
+      vp->vp_scale_z = vps[0].scale[2];
+      vp->vp_trans_z = vps[0].translate[2];
       vp->vp_valid   = true;
       vp_dbg("vortexpipe: viewport scale=(%g,%g) translate=(%g,%g)",
              vp->vp_scale_x, vp->vp_scale_y, vp->vp_trans_x, vp->vp_trans_y);
@@ -3313,6 +3318,74 @@ static uint32_t
 vp_front_face(const struct vp_rast_cso *r)
 {
    return (!r || r->front_ccw) ? SETUP_FRONT_NEGATIVE : SETUP_FRONT_POSITIVE;
+}
+
+/* A window depth as a raw depth-plane value (Q7.24), saturated to int32. */
+static int32_t
+vp_zraw(double z)
+{
+   const double v = z * 16777216.0;
+   if (v <= (double)INT32_MIN)
+      return INT32_MIN;
+   if (v >= (double)INT32_MAX)
+      return INT32_MAX;
+   return (int32_t)lround(v);
+}
+
+/* The draw's rasterizer state as setup and the fragment wrapper take it. A draw
+ * without a rasterizer state (the blitter's) clips like Vulkan's default. */
+static struct vp_rast_state
+vp_rast_state_make(const struct vp_context *vp, uint32_t cull_mode,
+                   float vp_min_z, float vp_max_z)
+{
+   const struct vp_rast_cso *r = vp->cur_rast;
+   struct vp_rast_state rs = { 0 };
+   rs.cull_mode  = cull_mode;
+   rs.front_face = vp_front_face(r);
+   rs.halfz      = !r || r->clip_halfz;
+   const bool clip_near = !r || r->depth_clip_near;
+   const bool clip_far  = !r || r->depth_clip_far;
+   const bool clamp     = r && r->depth_clamp;
+   /* Setup clips the near plane geometrically only when it clips at all; past
+    * it only w > 0 is required. */
+   rs.near_clip_off = !clip_near;
+   rs.provoke     = (r && !r->flatshade_first) ? 2u : 0u;
+
+   /* The depth range the viewport maps onto; an inverted range runs high to low.
+    * The kill bounds carry a few LSBs of slack, so geometry on a clip plane is
+    * not lost to the rounding of the interpolated plane. A range of one value
+    * maps every depth there, which no window-depth test can clip: setup then
+    * interpolates the plane over [0, 1] instead, the clip tests that, and the
+    * clamp moves every fragment to the one depth. */
+   const int32_t slack = 16;
+   if (vp_min_z == vp_max_z) {
+      rs.zkill_lo  = clip_near ? vp_zraw(0.0) - slack : INT32_MIN;
+      rs.zkill_hi  = clip_far  ? vp_zraw(1.0) + slack : INT32_MAX;
+      rs.zclamp_lo = rs.zclamp_hi = vp_zraw(vp_min_z);
+   } else {
+      const double zlo = MIN2(vp_min_z, vp_max_z), zhi = MAX2(vp_min_z, vp_max_z);
+      rs.zkill_lo  = clip_near ? vp_zraw(zlo) - slack : INT32_MIN;
+      rs.zkill_hi  = clip_far  ? vp_zraw(zhi) + slack : INT32_MAX;
+      rs.zclamp_lo = clamp ? vp_zraw(zlo) : INT32_MIN;
+      rs.zclamp_hi = clamp ? vp_zraw(zhi) : INT32_MAX;
+   }
+
+   /* Depth bias, scaled as llvmpipe scales it: a UNORM depth folds its minimum
+    * resolvable difference in here, a float depth has setup derive it per
+    * primitive. */
+   if (r && r->offset_tri && (r->offset_units != 0.0f || r->offset_scale != 0.0f)) {
+      const enum pipe_format zf = vp->fb_depth ? vp->fb_depth->format : PIPE_FORMAT_NONE;
+      const struct util_format_description *zd = util_format_description(zf);
+      rs.depth_bias.enable      = 1u;
+      rs.depth_bias.float_depth = zd && util_format_has_depth(zd) &&
+                                  zd->channel[zd->swizzle[0]].type == UTIL_FORMAT_TYPE_FLOAT;
+      rs.depth_bias.constant = rs.depth_bias.float_depth
+         ? r->offset_units
+         : (float)(r->offset_units * (zd ? util_get_depth_format_mrd(zd) : 0.0) * 2.0);
+      rs.depth_bias.slope = r->offset_scale;
+      rs.depth_bias.clamp = r->offset_clamp;
+   }
+   return rs;
 }
 
 /* A passthrough vertex shader: copies N input attributes straight to
@@ -3572,6 +3645,7 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
    const unsigned isz = info->index_size;
    const bool indexed = isz == 1 || isz == 2 || isz == 4;
    const int32_t bias = draws[0].index_bias;   /* base vertex */
+   const bool provoking_last = vp->cur_rast && !vp->cur_rast->flatshade_first;
 
    /* Map a strip position -> source vertex index (post-bias). */
    struct pipe_transfer *xfer = NULL;
@@ -3623,18 +3697,28 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
       if (in_run < 2) {
          continue;
       }
-      /* Each triangle starts at Vulkan's first-vertex provoking vertex (flat
-       * inputs read record 0) and keeps the facing Vulkan defines for it. */
+      /* Each triangle keeps the facing Vulkan defines for it and puts its
+       * provoking vertex where flat inputs read it: first, or last when the
+       * last-vertex mode is on, which is i+2 for both a strip and a fan. A
+       * rotation keeps the winding. */
       if (info->mode == MESA_PRIM_TRIANGLE_STRIP) {
-         if (in_run & 1u) {          /* (i, i+2, i+1) */
-            u32[w++] = VP_SRC_VERT(pos - 2);
-            u32[w++] = VP_SRC_VERT(pos);
-            u32[w++] = VP_SRC_VERT(pos - 1);
-         } else {                    /* (i, i+1, i+2) */
+         if (!(in_run & 1u)) {       /* (i, i+1, i+2) either way */
             u32[w++] = VP_SRC_VERT(pos - 2);
             u32[w++] = VP_SRC_VERT(pos - 1);
             u32[w++] = VP_SRC_VERT(pos);
+         } else if (provoking_last) { /* (i+1, i, i+2) */
+            u32[w++] = VP_SRC_VERT(pos - 1);
+            u32[w++] = VP_SRC_VERT(pos - 2);
+            u32[w++] = VP_SRC_VERT(pos);
+         } else {                    /* (i, i+2, i+1) */
+            u32[w++] = VP_SRC_VERT(pos - 2);
+            u32[w++] = VP_SRC_VERT(pos);
+            u32[w++] = VP_SRC_VERT(pos - 1);
          }
+      } else if (provoking_last) {   /* MESA_PRIM_TRIANGLE_FAN: (0, i+1, i+2) */
+         u32[w++] = VP_SRC_VERT(run);
+         u32[w++] = VP_SRC_VERT(pos - 1);
+         u32[w++] = VP_SRC_VERT(pos);
       } else {                       /* MESA_PRIM_TRIANGLE_FAN: (i+1, i+2, 0) */
          u32[w++] = VP_SRC_VERT(pos - 1);
          u32[w++] = VP_SRC_VERT(pos);
@@ -3976,7 +4060,12 @@ vp_draw_vbo(struct pipe_context *pipe,
       if (vp->vp_valid) {
          vp_sx = vp->vp_scale_x; vp_tx = vp->vp_trans_x;
          vp_sy = vp->vp_scale_y; vp_ty = vp->vp_trans_y;
-         vp_min_z = vp->vp_min_z; vp_max_z = vp->vp_max_z;
+         /* Gallium reduces minDepth/maxDepth to scale/translate. Under
+          * Vulkan's [0,w] clip z the range is translate..translate+scale; under
+          * the [-w,w] of VK_EXT_depth_clip_control it is translate±scale. */
+         const bool halfz = !vp->cur_rast || vp->cur_rast->clip_halfz;
+         vp_min_z = halfz ? vp->vp_trans_z : vp->vp_trans_z - vp->vp_scale_z;
+         vp_max_z = vp->vp_trans_z + vp->vp_scale_z;
       }
 
       /* The scissor is a second rectangle the coverage walk must respect, and
@@ -4007,16 +4096,19 @@ vp_draw_vbo(struct pipe_context *pipe,
       if (hw_path) {
          uint32_t w = vp->fb_width, h = vp->fb_height;
 
-         /* Face cull. PIPE_FACE_FRONT_AND_BACK culls every triangle, so the
-          * draw produces nothing — skip the device dispatch (the colour
-          * buffer stays at the render-pass clear) rather than emit a device
-          * "cull all" mode the front end lacks. */
          uint32_t cull_mode = vp_cull_mode(vp->cur_rast);
-         if (vp->cur_rast && vp->cur_rast->cull_face == PIPE_FACE_FRONT_AND_BACK) {
-            vp_dbg("vortexpipe: draw_vbo -> cull FRONT_AND_BACK, nothing drawn");
-            vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-            if (ibuf) vx_buffer_release(ibuf);
-            return;
+         /* Culling every face and discarding the rasterizer both produce no
+          * fragment; the vertex shader still runs when it has side effects, with
+          * setup dropping every primitive, and the draw is skipped otherwise. */
+         if (vp->cur_rast && (vp->cur_rast->cull_face == PIPE_FACE_FRONT_AND_BACK ||
+                              vp->cur_rast->rasterizer_discard)) {
+            if (!(vs->vs_nir && vs->vs_nir->info.writes_memory)) {
+               vp_dbg("vortexpipe: draw_vbo -> no primitive survives, nothing drawn");
+               vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
+               if (ibuf) vx_buffer_release(ibuf);
+               return;
+            }
+            cull_mode = SETUP_CULL_ALL;
          }
 
          /* gather the OM state from the bound depth/blend csos */
@@ -4056,6 +4148,13 @@ vp_draw_vbo(struct pipe_context *pipe,
                            && om.stencil_writemask == 0u
                            && !(fs && fs->fs_writes_depth);
          }
+         const struct vp_rast_state rs = vp_rast_state_make(vp, cull_mode, vp_min_z, vp_max_z);
+         vp_dbg("vortexpipe: rast halfz=%d near_clip=%d zkill=[%d,%d] zclamp=[%d,%d] "
+                "bias=%d provoke=%u", rs.halfz, !rs.near_clip_off, rs.zkill_lo, rs.zkill_hi,
+                rs.zclamp_lo, rs.zclamp_hi, rs.depth_bias.enable, rs.provoke);
+         /* Early-Z tests the plane depth, which a clamp then changes. */
+         if (rs.zclamp_lo != INT32_MIN)
+            om.earlyz_safe = false;
          if (vp->cur_blend) {
             om.blend_const = vp_om_color_order(vp->cur_blend_color,
                                                vp->fb_color_bgra_mask & 1u);
@@ -4289,14 +4388,14 @@ vp_draw_vbo(struct pipe_context *pipe,
                                      color_dev, depth_dev, w, h, &om,
                                      tex_used ? tex_dev : 0,
                                      tex_used ? &tex : NULL,
-                                     cull_mode, vp_front_face(vp->cur_rast),
-                                     vmask ? v : 0u, drawid_offset,
+                                     &rs, vmask ? v : 0u, drawid_offset,
                                      info->index_size ? draws[0].index_bias
                                                       : (int32_t)draws[0].start,
                                      fs_sw_tex, fs_sw_om,
                                      fs_sw_raster,
                                      vp_sx, vp_tx, vp_sy, vp_ty,
-                                     vp_min_z, vp_max_z,
+                                     vp_min_z == vp_max_z ? 0.0f : vp_min_z,
+                                     vp_min_z == vp_max_z ? 1.0f : vp_max_z,
                                      sc_used ? &sc_rect : NULL,
                                      &fs_consts, &vs_consts,
                                      use_mrt ? &mrt : NULL);

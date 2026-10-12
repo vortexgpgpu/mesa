@@ -408,6 +408,13 @@ struct vp_rast_cso {
    unsigned cull_face;         /* PIPE_FACE_{NONE,FRONT,BACK,FRONT_AND_BACK} */
    bool     front_ccw;         /* front face is counter-clockwise */
    bool     scissor;           /* clip to the bound scissor rect */
+   bool     clip_halfz;        /* clip z in [0,w], else [-w,w] */
+   bool     depth_clamp;
+   bool     depth_clip_near, depth_clip_far;
+   bool     flatshade_first;   /* flat inputs take the first vertex, else the last */
+   bool     rasterizer_discard;
+   bool     offset_tri;        /* depth bias on filled triangles */
+   float    offset_units, offset_scale, offset_clamp;
 };
 
 /* Captured texture-sampler state, VX TEX-encoded. lavapipe
@@ -768,7 +775,9 @@ struct vp_context {
    bool  vp_valid;
    float vp_scale_x, vp_trans_x;
    float vp_scale_y, vp_trans_y;
-   float vp_min_z, vp_max_z;   /* depth range (VkViewport minDepth..maxDepth) */
+   /* z_window = z_ndc*scale + translate. The depth range it maps onto depends
+    * on the clip-z convention of the draw, so it is derived at draw time. */
+   float vp_scale_z, vp_trans_z;
    void  (*lp_set_viewport_states)(struct pipe_context *, unsigned, unsigned,
                                    const struct pipe_viewport_state *);
    /* Scissor rect captured from the app's bound VkScissor. The device bounds
