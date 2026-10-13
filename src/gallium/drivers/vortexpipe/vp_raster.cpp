@@ -977,10 +977,15 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
 
       /* OM aperture geometry: pad the render target to a power of two on each axis
        * so a fragment export's address is a shift, not a multiply. record_shift 3 =
-       * an 8-byte {colour, depth} record. vp_log2u rounds up. */
+       * an 8-byte {colour, depth} record; a draw whose colour is masked off
+       * (a depth prepass, a shadow map, no fragment shader) exports a one-word
+       * depth record instead, half the aperture traffic. vp_log2u rounds up. */
       const uint32_t ap_xbits = vp_log2u(width);
       const uint32_t ap_ybits = vp_log2u(height);
-      const uint32_t ap_shift = 3u;
+      const bool     depth_only = !sw_om && !mrt_active && (om->colormask & 0xfu) == 0u;
+      const uint32_t ap_shift = depth_only ? 2u : 3u;
+      if (depth_only)
+         vp_dbg("vortexpipe: OM takes depth-only records (colour masked off)");
       argblk[GFX_FS_ARG_APERTURE] =
          GFX_FS_APERTURE_PACK(ap_xbits, ap_ybits, ap_shift);
 
@@ -1752,7 +1757,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       DCRW(VX_DCR_OM_APERTURE_XBITS,        ap_xbits);
       DCRW(VX_DCR_OM_APERTURE_YBITS,        ap_ybits);
       DCRW(VX_DCR_OM_APERTURE_RECORD_SHIFT, ap_shift);
-      DCRW(VX_DCR_OM_APERTURE_DEPTH_ONLY,   0);
+      DCRW(VX_DCR_OM_APERTURE_DEPTH_ONLY,   depth_only ? 1u : 0u);
       }
 
       /* TEX unit (stage 0): the texels are residency-cached at tex_dev (A8R8G8B8

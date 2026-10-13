@@ -362,6 +362,9 @@ struct vp_cso {
    unsigned fs_num_color;
    /* The shader supplies gl_FragDepth, which rules out early-Z. */
    bool     fs_writes_depth;
+   /* The shader writes some colour output; without one no attachment is
+    * written. */
+   bool     fs_writes_color;
 };
 
 /* Captured + VX-encoded output-merger state. create_*_state
@@ -475,8 +478,7 @@ enum vp_cpu_reason {
    VP_CPU_NO_DEVICE,       /* no Vortex device opened */
    VP_CPU_NO_KERNEL,       /* shader not translated, or no variant for this key */
    VP_CPU_TOPOLOGY,        /* adjacency, patches */
-   VP_CPU_RESTART,         /* primitive restart outside indexed strips/fans */
-   VP_CPU_INDIRECT,        /* draw count or stream-output count from a buffer */
+   VP_CPU_INDIRECT,        /* stream-output vertex count, or an unmappable indirect buffer */
    VP_CPU_SAMPLES,         /* sample count other than 1 or 4 */
    VP_CPU_QUERY,           /* occlusion/statistics/primitives query open */
    VP_CPU_RENDER_COND,     /* query-based conditional rendering */

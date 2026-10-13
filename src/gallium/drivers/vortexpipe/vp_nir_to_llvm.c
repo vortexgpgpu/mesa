@@ -254,6 +254,7 @@ struct vp_tr {
     * be a JIT constant). A fragment export's address is formed by shifting. */
    LLVMValueRef   om_ap_xbits;
    LLVMValueRef   om_ap_shift;
+   LLVMValueRef   om_ap_ybits;
    /* Number of colour attachments the FS writes (1 = single RT, the
     * byte-identical fast path). Colour output k occupies out slot k*16 in the
     * FS output area; the wrapper packs slots 0..num_color-1 into a src_colors[]
@@ -5270,14 +5271,16 @@ emit_quad_deriv(struct vp_tr *t, LLVMValueRef value, unsigned dir)
 
 /* vx_om_export: emit one fragment as a STORE into the OM aperture (custom-1
  * funct3=3, R4-type, rd=x0). rs1=aperture address, rs2=colour, rs3=depth;
- * funct2 = {has_depth, has_colour} = 3 (both). The cluster's OM steer peels the
- * store off the L1->L2 trunk and the OM ingress turns it back into a fragment,
- * so the LSU never learns that OM exists. */
+ * funct2 = {has_depth, has_colour}: 3 (both), or 2 for a depth-only record.
+ * The cluster's OM steer peels the store off the L1->L2 trunk and the OM
+ * ingress turns it back into a fragment, so the LSU never learns that OM
+ * exists. */
 static void
 emit_vx_om_export(struct vp_tr *t, LLVMValueRef addr, LLVMValueRef colour,
-                  LLVMValueRef depth)
+                  LLVMValueRef depth, bool depth_only)
 {
-   const char *s = ".insn r4 43, 3, 3, x0, $0, $1, $2";
+   const char *s = depth_only ? ".insn r4 43, 3, 2, x0, $0, $1, $2"
+                              : ".insn r4 43, 3, 3, x0, $0, $1, $2";
    /* The address is pointer-wide: the LSU decodes the aperture by comparing the
     * whole address against the aperture range, and rv64 holds a 32-bit value in
     * a register SIGN-extended -- so an i32 base of 0xE0000000 would arrive as
@@ -5319,10 +5322,11 @@ emit_vx_frag_order(struct vp_tr *t, bool release)
                             LLVMCreateEnumAttribute(t->ctx, conv, 0));
 }
 
-/* Aperture address of one pixel for a colour+depth pair, the record the driver
- * always programs: base + ((y << xbits) | x) << record_shift. xbits and
- * record_shift are unpacked from the FS arg block (per-draw). The attachment
- * and face ride the depth word (emit_om_depth_word), not the address. */
+/* Aperture address of one pixel: base + ((y << xbits) | x) << record_shift,
+ * with xbits and record_shift unpacked from the FS arg block (per-draw). A
+ * colour+depth pair carries the attachment and face in its depth word
+ * (emit_om_depth_word); a one-word depth record takes the face in y, above
+ * the row bits. */
 static LLVMValueRef
 emit_om_aperture_addr(struct vp_tr *t, LLVMValueRef xbits, LLVMValueRef shift,
                       LLVMValueRef x, LLVMValueRef y)
@@ -5639,7 +5643,7 @@ static void
 emit_om_aperture_load(struct vp_tr *t, LLVMValueRef arg)
 {
    if (t->sw_om) {
-      t->om_ap_xbits = t->om_ap_shift = NULL;
+      t->om_ap_xbits = t->om_ap_shift = t->om_ap_ybits = NULL;
       return;
    }
    /* The aperture word is a packed 32-bit geometry field, not a pointer, so
@@ -5652,6 +5656,8 @@ emit_om_aperture_load(struct vp_tr *t, LLVMValueRef arg)
       w = LLVMBuildTrunc(t->b, w, t->i32, "ap_word");
    LLVMValueRef m8 = LLVMConstInt(t->i32, 0xffu, false);
    t->om_ap_xbits = LLVMBuildAnd(t->b, w, m8, "ap_xbits");
+   t->om_ap_ybits = LLVMBuildAnd(t->b,
+      LLVMBuildLShr(t->b, w, LLVMConstInt(t->i32, 8, false), ""), m8, "ap_ybits");
    t->om_ap_shift = LLVMBuildAnd(t->b,
       LLVMBuildLShr(t->b, w, LLVMConstInt(t->i32, 16, false), ""), m8, "ap_shift");
 }
@@ -6150,8 +6156,32 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          LLVMPositionBuilderAtEnd(t->b, bb_do);
          LLVMValueRef om_addr = emit_om_aperture_addr(t, t->om_ap_xbits, t->om_ap_shift,
                                                       pxc, pyc);
-         for (unsigned rt = 0; rt < num_color && rt < GFX_OM_MAX_RT; rt++)
-            emit_vx_om_export(t, om_addr, rgba_rt[rt], emit_om_depth_word(t, depth_i, face, rt));
+         if (num_color == 1) {
+            /* A draw with its colour masked off takes one-word depth records
+             * (record shift 2): the face moves into the address, above y, and
+             * the word is the depth alone. The choice is the draw's, so the
+             * branch is uniform. */
+            LLVMBasicBlockRef bb_z  = LLVMAppendBasicBlockInContext(t->ctx, fn, "om_z");
+            LLVMBasicBlockRef bb_cz = LLVMAppendBasicBlockInContext(t->ctx, fn, "om_cz");
+            LLVMBuildCondBr(t->b,
+               LLVMBuildICmp(t->b, LLVMIntEQ, t->om_ap_shift,
+                             LLVMConstInt(t->i32, 2, false), "depth_only"),
+               bb_z, bb_cz);
+            LLVMPositionBuilderAtEnd(t->b, bb_z);
+            LLVMValueRef fy = LLVMBuildOr(t->b,
+               LLVMBuildShl(t->b, face, t->om_ap_ybits, ""), pyc, "face_y");
+            emit_vx_om_export(t, emit_om_aperture_addr(t, t->om_ap_xbits, t->om_ap_shift,
+                                                       pxc, fy),
+                              rgba_rt[0], depth_i, true);
+            LLVMBuildBr(t->b, bb_skip);
+            LLVMPositionBuilderAtEnd(t->b, bb_cz);
+            emit_vx_om_export(t, om_addr, rgba_rt[0],
+                              emit_om_depth_word(t, depth_i, face, 0), false);
+         } else {
+            for (unsigned rt = 0; rt < num_color && rt < GFX_OM_MAX_RT; rt++)
+               emit_vx_om_export(t, om_addr, rgba_rt[rt],
+                                 emit_om_depth_word(t, depth_i, face, rt), false);
+         }
          LLVMBuildBr(t->b, bb_skip);
 
          LLVMPositionBuilderAtEnd(t->b, bb_skip);

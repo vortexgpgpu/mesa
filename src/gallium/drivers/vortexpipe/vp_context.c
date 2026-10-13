@@ -236,8 +236,7 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_NO_DEVICE]     = "no-device",
    [VP_CPU_NO_KERNEL]     = "no-kernel",
    [VP_CPU_TOPOLOGY]      = "topology",
-   [VP_CPU_RESTART]       = "primitive-restart",
-   [VP_CPU_INDIRECT]      = "indirect-count",
+   [VP_CPU_INDIRECT]      = "indirect",
    [VP_CPU_SAMPLES]       = "sample-count",
    [VP_CPU_QUERY]         = "open-query",
    [VP_CPU_RENDER_COND]   = "query-render-condition",
@@ -874,6 +873,17 @@ vp_fs_num_color_outputs(struct nir_shader *nir)
    return n ? n : 1;
 }
 
+static bool
+vp_fs_writes_color(struct nir_shader *nir)
+{
+   nir_foreach_shader_out_variable(var, nir) {
+      if (var->data.location == FRAG_RESULT_COLOR ||
+          var->data.location >= FRAG_RESULT_DATA0)
+         return true;
+   }
+   return false;
+}
+
 /* True if the fragment shader uses a texture op that always samples in software
  * (textureGather, texelFetch, sampler2DShadow). Those go through the SW sampler,
  * which addresses NPOT textures natively, so such an FS must be flagged sw_tex —
@@ -1047,6 +1057,7 @@ vp_create_fs_state(struct pipe_context *pipe,
    cso->lp_cso = vp->lp_create_fs_state(pipe, state);
    cso->fs_routing = vp_fs_routing(pipe);
    cso->fs_num_color = 1;
+   cso->fs_writes_color = true;
    cso->fs_resident = -1;   /* no variant holds the FS device address yet */
 
    if (state->type == PIPE_SHADER_IR_NIR) {
@@ -1064,6 +1075,8 @@ vp_create_fs_state(struct pipe_context *pipe,
          cso->fs_routing.sw_tex = true;
       cso->fs_writes_depth =
          vp_fs_writes_depth((struct nir_shader *)state->ir.nir);
+      cso->fs_writes_color =
+         vp_fs_writes_color((struct nir_shader *)state->ir.nir);
       /* The descriptors the FS reaches (SSBO/UBO/AS) — recorded for
        * the descriptor-blob relocation the SSBO path needs (follow-up). */
       vp_scan_descriptors((struct nir_shader *)state->ir.nir,
@@ -3638,15 +3651,29 @@ vp_unmap_vertex_input(struct pipe_context *pipe,
       if (xfers[j]) pipe_buffer_unmap(pipe, xfers[j]);
 }
 
-/* The i-th index of a 1-, 2- or 4-byte index array. */
+/* The i-th index of a 1-, 2- or 4-byte index array that holds `avail` of
+ * them. One past the end reads as 0, as llvmpipe reads it: a null index
+ * buffer (maintenance6) is bound as a one-word zero buffer and read whole. */
 static inline uint32_t
-vp_index_at(const uint8_t *src, unsigned isz, unsigned i)
+vp_index_at(const uint8_t *src, unsigned isz, unsigned i, unsigned avail)
 {
+   if (i >= avail)
+      return 0;
    switch (isz) {
    case 1:  return src[i];
    case 2:  return ((const uint16_t *)src)[i];
    default: return ((const uint32_t *)src)[i];
    }
+}
+
+/* How many indices the draw's index array holds from its first one on. */
+static unsigned
+vp_index_avail(const struct pipe_draw_info *info, unsigned start)
+{
+   if (info->has_user_indices || !info->index.resource)
+      return UINT_MAX;
+   const unsigned n = info->index.resource->width0 / info->index_size;
+   return start < n ? n - start : 0u;
 }
 
 /* Upload the draw's index buffer to the device as a flat u32-per-vertex array
@@ -3672,6 +3699,7 @@ vp_gather_index_u32(struct pipe_context *pipe, struct vp_context *vp,
    }
    if (!src)
       return false;
+   const unsigned avail = vp_index_avail(info, draws[0].start);
    src += (size_t)draws[0].start * isz;
 
    uint32_t *u32 = (uint32_t *)malloc((size_t)count * 4u);
@@ -3681,7 +3709,7 @@ vp_gather_index_u32(struct pipe_context *pipe, struct vp_context *vp,
    }
    const int32_t bias = draws[0].index_bias;    /* base vertex */
    for (unsigned i = 0; i < count; i++)
-      u32[i] = vp_index_at(src, isz, i) + (uint32_t)bias;
+      u32[i] = vp_index_at(src, isz, i, avail) + (uint32_t)bias;
 
    bool ok = vp_dev_upload(vp->dev, u32, (size_t)count * 4u, out_buf, out_dev);
    free(u32);
@@ -3689,14 +3717,29 @@ vp_gather_index_u32(struct pipe_context *pipe, struct vp_context *vp,
    return ok;
 }
 
-/* Topology translation: expand a triangle strip/fan into a flat u32
- * triangle-LIST index array (source vertex indices in list order) and upload it
- * to the device, so the strip/fan renders through the existing indexed
- * triangle-list device path (the front end is list-native). Handles both
- * indexed sources (indices come from the draw's index buffer) and non-indexed
- * sources (identity: source vertex = strip position). `*out_tris` is the emitted
- * primitive count; the device draw runs with count = 3*(*out_tris), or
- * 2*(*out_tris) for a line strip. Returns the
+/* Vertices per primitive of a topology the device path draws. */
+static unsigned
+vp_prim_verts(enum mesa_prim mode)
+{
+   switch (mode) {
+   case MESA_PRIM_POINTS:
+      return 1u;
+   case MESA_PRIM_LINES:
+   case MESA_PRIM_LINE_STRIP:
+      return 2u;
+   default:
+      return 3u;
+   }
+}
+
+/* Topology translation: expand a triangle strip/fan or line strip into a flat
+ * u32 LIST index array (source vertex indices in list order) and upload it to
+ * the device, so it renders through the indexed list device path (the front
+ * end is list-native). A list topology comes here only to have primitive
+ * restart resolved. Handles both indexed sources (indices come from the draw's
+ * index buffer) and non-indexed sources (identity: source vertex = strip
+ * position). `*out_tris` is the emitted primitive count; the device draw runs
+ * with count = vp_prim_verts(mode) * (*out_tris). Returns the
  * device address + owning buffer (caller releases); true with *out_tris == 0
  * means nothing to draw and no buffer. False -> drop to llvmpipe. A line strip
  * that restart cuts also gets `*out_heads`, a bitmask after the indices with a
@@ -3711,7 +3754,9 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
 {
    const unsigned count = draws[0].count;
    const bool lines = info->mode == MESA_PRIM_LINE_STRIP;
-   const unsigned per = lines ? 2u : 3u;   /* vertices per emitted primitive */
+   const bool list = info->mode == MESA_PRIM_TRIANGLES || info->mode == MESA_PRIM_LINES ||
+                     info->mode == MESA_PRIM_POINTS;
+   const unsigned per = vp_prim_verts(info->mode);   /* vertices per emitted primitive */
    *out_tris = 0;
    if (count < per)
       return true;               /* no complete primitive: nothing to draw */
@@ -3726,6 +3771,7 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
    /* Map a strip position -> source vertex index (post-bias). */
    struct pipe_transfer *xfer = NULL;
    const uint8_t *isrc = NULL;
+   unsigned avail = 0;
    if (indexed) {
       if (info->has_user_indices) {
          isrc = (const uint8_t *)info->index.user;
@@ -3734,6 +3780,7 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
                                                  PIPE_MAP_READ, &xfer);
       }
       if (!isrc) return false;
+      avail = vp_index_avail(info, draws[0].start);
       isrc += (size_t)draws[0].start * info->index_size;
    }
    /* Non-indexed: the device VS fetches attributes at base+vid*stride where the
@@ -3741,7 +3788,7 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
     * the 0-based strip position. Indexed: vid is the source index value + base
     * vertex, matching the indexed triangle-list path. */
    #define VP_SRC_VERT(pos)                                                    \
-      (indexed ? vp_index_at(isrc, isz, pos) + (uint32_t)bias : (uint32_t)(pos))
+      (indexed ? vp_index_at(isrc, isz, pos, avail) + (uint32_t)bias : (uint32_t)(pos))
 
    const unsigned head_words = lines ? (tris + 31u) / 32u : 0u;
    uint32_t *u32 = (uint32_t *)malloc(((size_t)tris * per + head_words) * 4u);
@@ -3765,7 +3812,7 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
    const uint32_t restart_index =
       isz == 4 ? info->restart_index
                : info->restart_index & (isz == 2 ? 0xffffu : 0xffu);
-   #define VP_RAW_INDEX(pos) vp_index_at(isrc, isz, pos)
+   #define VP_RAW_INDEX(pos) vp_index_at(isrc, isz, pos, avail)
 
    uint32_t w = 0;
    unsigned run = 0;              /* first position of the current run */
@@ -3775,6 +3822,13 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
          continue;
       }
       const unsigned in_run = pos - run;   /* 0-based position within the run */
+      if (list) {                    /* each run's whole primitives, in order */
+         if ((in_run + 1u) % per == 0u) {
+            for (unsigned k = per; k-- > 0;)
+               u32[w++] = VP_SRC_VERT(pos - k);
+         }
+         continue;
+      }
       if (in_run < per - 1) {
          continue;
       }
@@ -3892,18 +3946,37 @@ vp_draw_vbo(struct pipe_context *pipe,
     *
     * Reading the buffer on the host means its contents must already be final,
     * which holds while every path that writes it completes before submit. A
-    * draw-count buffer or a stream-output count is left alone: those are read
-    * at submit time by definition, and llvmpipe resolves them exactly. */
-   if (indirect && indirect->buffer && !indirect->indirect_draw_count &&
-       !indirect->count_from_stream_output && indirect->draw_count > 0) {
+    * draw-count buffer is read the same way, and caps the draw count at the
+    * maximum the call gives. A stream-output count is left to llvmpipe. */
+   unsigned draw_count = indirect ? indirect->draw_count : 0;
+   if (indirect && indirect->buffer && !indirect->count_from_stream_output &&
+       draw_count == 0)
+      return;
+   bool count_ok = true;
+   if (indirect && indirect->buffer && indirect->indirect_draw_count &&
+       !indirect->count_from_stream_output) {
+      struct pipe_transfer *cxfer = NULL;
+      const uint32_t *n = (const uint32_t *)pipe_buffer_map_range(
+         pipe, indirect->indirect_draw_count, indirect->indirect_draw_count_offset,
+         sizeof(*n), PIPE_MAP_READ, &cxfer);
+      count_ok = n != NULL;
+      if (n) {
+         draw_count = MIN2(draw_count, *n);
+         pipe_buffer_unmap(pipe, cxfer);
+         if (draw_count == 0)
+            return;
+      }
+   }
+   if (indirect && indirect->buffer && !indirect->count_from_stream_output &&
+       count_ok) {
       const unsigned words  = info->index_size ? 5u : 4u;
       const unsigned stride = indirect->stride ? indirect->stride : words * 4u;
-      const unsigned span   = stride * (indirect->draw_count - 1) + words * 4u;
+      const unsigned span   = stride * (draw_count - 1) + words * 4u;
       struct pipe_transfer *xfer = NULL;
       const uint8_t *base = (const uint8_t *)pipe_buffer_map_range(
          pipe, indirect->buffer, indirect->offset, span, PIPE_MAP_READ, &xfer);
       if (base) {
-         for (unsigned i = 0; i < indirect->draw_count; i++) {
+         for (unsigned i = 0; i < draw_count; i++) {
             const uint32_t *c = (const uint32_t *)(base + (size_t)i * stride);
             struct pipe_draw_info di = *info;
             struct pipe_draw_start_count_bias d = { 0 };
@@ -3960,9 +4033,9 @@ vp_draw_vbo(struct pipe_context *pipe,
                     info->mode == MESA_PRIM_POINTS;
    /* Primitive restart is resolved in that same translation -- the cut lands in
     * the index list the front end consumes, so the device never sees a restart
-    * index. A restart on a list topology has no strip to cut and stays with
-    * llvmpipe. */
-   bool restart_ok = !info->primitive_restart || (expand_strip && indexed);
+    * index. On a list it drops the primitive the restart leaves incomplete and
+    * starts counting again. Without an index buffer there is no restart index. */
+   bool restart = info->primitive_restart && indexed;
    /* Instancing: a multi-instance draw runs on the device (the VS resolves
     * gl_InstanceIndex and the whole pipeline runs over instance_count ×
     * verts-per-instance vertices). Instance-RATE attributes ride the same path:
@@ -3973,7 +4046,7 @@ vp_draw_vbo(struct pipe_context *pipe,
        * only llvmpipe's own draw loop can test it */
       !vp->render_cond_query && vp->dev && vs &&
       !indirect && num_draws == 1 &&
-      restart_ok && info->instance_count >= 1 &&
+      info->instance_count >= 1 &&
       (list_mode || expand_strip) &&
       draws[0].count > 0;
    /* The VS variant for the bound vertex formats, resolved only for a draw the
@@ -3995,8 +4068,6 @@ vp_draw_vbo(struct pipe_context *pipe,
          why = VP_CPU_NO_KERNEL;
       else if (indirect)
          why = VP_CPU_INDIRECT;
-      else if (!restart_ok)
-         why = VP_CPU_RESTART;
       else if (!list_mode && !expand_strip)
          why = VP_CPU_TOPOLOGY;
    }
@@ -4090,7 +4161,7 @@ vp_draw_vbo(struct pipe_context *pipe,
       uint64_t    strip_heads = 0;
       vx_buffer_h ibuf      = NULL;
       bool index_ok;
-      if (expand_strip) {
+      if (expand_strip || restart) {
          uint32_t tris = 0;
          index_ok = vp_gather_topology_u32(pipe, vp, info, draws,
                                            &index_dev, &ibuf, &tris, &strip_heads);
@@ -4099,7 +4170,7 @@ vp_draw_vbo(struct pipe_context *pipe,
             return;
          }
          if (index_ok)
-            count = tris * (info->mode == MESA_PRIM_LINE_STRIP ? 2u : 3u);
+            count = tris * vp_prim_verts(info->mode);
       } else {
          index_ok = !indexed ||
                     vp_gather_index_u32(pipe, vp, info, draws, &index_dev, &ibuf);
@@ -4175,8 +4246,10 @@ vp_draw_vbo(struct pipe_context *pipe,
                                          vp->sc_maxx, vp->sc_maxy };
       bool sc_used = vp->sc_valid && vp->cur_rast && vp->cur_rast->scissor;
 
+      /* A pass with no attachment at all still rasterizes for the shader's side
+       * effects, into the device-only planes vp_fb_ensure gives it. */
       bool hw_path = vin_ok && !sw_raster && gfx_hw && fsv && vp->fb_color_ok &&
-                     (vp->fb_color || vp->fb_depth) && vp->fb_width && vp->fb_height;
+                     vp->fb_width && vp->fb_height;
       if (!hw_path) {
          if (!vin_ok)
             why = VP_CPU_VERTEX_INPUT;
@@ -4220,7 +4293,13 @@ vp_draw_vbo(struct pipe_context *pipe,
          om.samples = vp->fb_samples ? vp->fb_samples : 1u;
          om.color_format = vp->fb_color_format[0];
          om.color_bpp    = vp->fb_color_bpp[0];
-         if (vp->cur_dsa) {
+         /* With no depth/stencil attachment both tests are disabled, whatever
+          * the pipeline says; the merger reads that as ALWAYS/KEEP. */
+         om.depth_func   = VX_OM_DEPTH_FUNC_ALWAYS;
+         om.stencil_func = VX_OM_DEPTH_FUNC_ALWAYS | (VX_OM_DEPTH_FUNC_ALWAYS << 16);
+         om.stencil_fail = om.stencil_zfail = om.stencil_zpass =
+            VX_OM_STENCIL_OP_KEEP | (VX_OM_STENCIL_OP_KEEP << 16);
+         if (vp->cur_dsa && vp->fb_depth) {
             om.depth_test  = vp->cur_dsa->depth_test;
             om.depth_func  = vp->cur_dsa->depth_func;
             om.depth_write = vp->cur_dsa->depth_write;
@@ -4279,6 +4358,8 @@ vp_draw_vbo(struct pipe_context *pipe,
                           | (VX_OM_BLEND_FUNC_ONE  << 0);
             om.colormask  = 0xf;
          }
+         if (fs && !fs->fs_writes_color)
+            om.colormask = 0;
 
          /* gather the bound texture for TEX stage 0, if any. POT textures use
           * the FF vx_tex4 unit; NPOT textures reach this point only on an FS
