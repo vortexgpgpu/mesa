@@ -86,6 +86,9 @@ VX_LDFLAGS := -Wl,-Bstatic,--gc-sections,-T,$(VORTEX_HOME)/sw/kernel/scripts/$(L
 
 all: $(OUTDIR)/gfx_frontend$(XLEN).vxbin
 
+# A failed compile must not leave the previous image looking current.
+.DELETE_ON_ERROR:
+
 # Kernel sources are owned by the Vortex SDK (sw/gfx + sw/common), not copied
 # here — this driver compiles them, the SDK is the single source of truth. The
 # compiler records every header it reads, so an edit to any of them rebuilds

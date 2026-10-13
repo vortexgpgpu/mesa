@@ -3207,6 +3207,16 @@ vp_create_rasterizer_state(struct pipe_context *pipe,
       cso->offset_units       = s->offset_units;
       cso->offset_scale       = s->offset_scale;
       cso->offset_clamp       = s->offset_clamp;
+      cso->fill_front         = s->fill_front;
+      cso->fill_back          = s->fill_back;
+      cso->line_rectangular   = s->line_rectangular;
+      cso->line_smooth        = s->line_smooth;
+      cso->multisample        = s->multisample;
+      cso->line_stipple_enable = s->line_stipple_enable;
+      cso->line_stipple_factor = s->line_stipple_factor;
+      cso->line_stipple_pattern = s->line_stipple_pattern;
+      cso->line_width         = s->line_width;
+      cso->point_size         = s->point_size;
       vp_reg_put(lp_cso, cso);
    }
    return lp_cso;
@@ -3332,14 +3342,72 @@ vp_zraw(double z)
    return (int32_t)lround(v);
 }
 
+/* A polygon fill mode as setup takes it. */
+static uint32_t
+vp_poly_mode(unsigned fill)
+{
+   return fill == PIPE_POLYGON_MODE_LINE  ? SETUP_POLY_LINE
+        : fill == PIPE_POLYGON_MODE_POINT ? SETUP_POLY_POINT
+        : SETUP_POLY_FILL;
+}
+
+/* The primitive a draw's (list-expanded) vertices make: lines and points as
+ * themselves, and triangles in a non-fill polygon mode as one primitive per edge
+ * or vertex. */
+static uint32_t
+vp_prim_type(const struct vp_rast_cso *r, enum mesa_prim mode)
+{
+   switch (mode) {
+   case MESA_PRIM_POINTS:
+      return SETUP_PRIM_POINT;
+   case MESA_PRIM_LINES:
+   case MESA_PRIM_LINE_STRIP:
+      return SETUP_PRIM_LINE;
+   default:
+      if (r && (vp_poly_mode(r->fill_front) != SETUP_POLY_FILL ||
+                vp_poly_mode(r->fill_back) != SETUP_POLY_FILL))
+         return SETUP_PRIM_POLYGON;
+      return SETUP_PRIM_TRIANGLE;
+   }
+}
+
 /* The draw's rasterizer state as setup and the fragment wrapper take it. A draw
  * without a rasterizer state (the blitter's) clips like Vulkan's default. */
 static struct vp_rast_state
 vp_rast_state_make(const struct vp_context *vp, uint32_t cull_mode,
-                   float vp_min_z, float vp_max_z)
+                   float vp_min_z, float vp_max_z, enum mesa_prim mode, float point_size_max,
+                   uint64_t strip_heads)
 {
    const struct vp_rast_cso *r = vp->cur_rast;
    struct vp_rast_state rs = { 0 };
+   rs.prim_type  = vp_prim_type(r, mode);
+   /* Smooth lines fade into alpha single-sampled only; with samples, sample
+    * coverage antialiases them as rectangles, as llvmpipe draws them. */
+   const bool smooth = r && r->line_smooth && !r->multisample;
+   rs.line_mode  = (r && !r->line_rectangular) ? SETUP_LINE_BRESENHAM
+                 : smooth ? SETUP_LINE_SMOOTH : SETUP_LINE_RECT;
+   rs.poly_front = r ? vp_poly_mode(r->fill_front) : SETUP_POLY_FILL;
+   rs.poly_back  = r ? vp_poly_mode(r->fill_back) : SETUP_POLY_FILL;
+   rs.line_width = (r && r->line_width > 0.0f) ? r->line_width : 1.0f;
+   rs.point_size = (r && r->point_size > 0.0f) ? r->point_size : 1.0f;
+   rs.point_size_max = point_size_max;
+   /* Line state applies where lines are drawn: a polygon drawn as points
+    * ignores it. */
+   const bool lines = rs.prim_type == SETUP_PRIM_LINE ||
+                      (rs.prim_type == SETUP_PRIM_POLYGON &&
+                       (rs.poly_front == SETUP_POLY_LINE || rs.poly_back == SETUP_POLY_LINE));
+   rs.rast = GFX_FS_RAST_PACK(0, 0, lines && rs.line_mode == SETUP_LINE_SMOOTH);
+   /* Rasterization without multisampling covers a pixel's samples together,
+    * by its centre; the fragment stage applies it on a multisample target. */
+   if (r && !r->multisample)
+      rs.rast |= GFX_FS_RAST_CENTRE;
+   if (r && r->line_stipple_enable && lines) {
+      rs.rast |= GFX_FS_RAST_PACK(r->line_stipple_pattern, r->line_stipple_factor + 1, false);
+      /* A strip's segments carry the counter on, restarting where primitive
+       * restart begins a new run. */
+      rs.stipple_strip = mode == MESA_PRIM_LINE_STRIP;
+      rs.strip_heads = rs.stipple_strip ? strip_heads : 0;
+   }
    rs.cull_mode  = cull_mode;
    rs.front_face = vp_front_face(r);
    rs.halfz      = !r || r->clip_halfz;
@@ -3627,20 +3695,28 @@ vp_gather_index_u32(struct pipe_context *pipe, struct vp_context *vp,
  * triangle-list device path (the front end is list-native). Handles both
  * indexed sources (indices come from the draw's index buffer) and non-indexed
  * sources (identity: source vertex = strip position). `*out_tris` is the emitted
- * triangle count; the device draw runs with count = 3*(*out_tris). Returns the
+ * primitive count; the device draw runs with count = 3*(*out_tris), or
+ * 2*(*out_tris) for a line strip. Returns the
  * device address + owning buffer (caller releases); true with *out_tris == 0
- * means nothing to draw and no buffer. False -> drop to llvmpipe. */
+ * means nothing to draw and no buffer. False -> drop to llvmpipe. A line strip
+ * that restart cuts also gets `*out_heads`, a bitmask after the indices with a
+ * bit set for each segment that begins a run, where the stipple counter
+ * restarts; 0 otherwise. */
 static bool
 vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
                        const struct pipe_draw_info *info,
                        const struct pipe_draw_start_count_bias *draws,
-                       uint64_t *out_dev, vx_buffer_h *out_buf, uint32_t *out_tris)
+                       uint64_t *out_dev, vx_buffer_h *out_buf, uint32_t *out_tris,
+                       uint64_t *out_heads)
 {
    const unsigned count = draws[0].count;
+   const bool lines = info->mode == MESA_PRIM_LINE_STRIP;
+   const unsigned per = lines ? 2u : 3u;   /* vertices per emitted primitive */
    *out_tris = 0;
-   if (count < 3)
-      return true;               /* no complete triangle: nothing to draw */
-   const unsigned tris = count - 2;
+   if (count < per)
+      return true;               /* no complete primitive: nothing to draw */
+   const unsigned tris = count - (per - 1);
+   *out_heads = 0;
 
    const unsigned isz = info->index_size;
    const bool indexed = isz == 1 || isz == 2 || isz == 4;
@@ -3667,11 +3743,16 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
    #define VP_SRC_VERT(pos)                                                    \
       (indexed ? vp_index_at(isrc, isz, pos) + (uint32_t)bias : (uint32_t)(pos))
 
-   uint32_t *u32 = (uint32_t *)malloc((size_t)tris * 3u * 4u);
-   if (!u32) {
+   const unsigned head_words = lines ? (tris + 31u) / 32u : 0u;
+   uint32_t *u32 = (uint32_t *)malloc(((size_t)tris * per + head_words) * 4u);
+   uint32_t *heads = (uint32_t *)calloc(head_words ? head_words : 1u, 4u);
+   if (!u32 || !heads) {
+      free(u32);
+      free(heads);
       if (xfer) pipe_buffer_unmap(pipe, xfer);
       return false;
    }
+   bool cut = false;
 
    /* Primitive restart cuts the strip or fan at a reserved index value and
     * begins a new one at the next position: the two runs must share no
@@ -3694,7 +3775,16 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
          continue;
       }
       const unsigned in_run = pos - run;   /* 0-based position within the run */
-      if (in_run < 2) {
+      if (in_run < per - 1) {
+         continue;
+      }
+      if (lines) {                   /* (i, i+1): the last vertex is i+1 */
+         if (in_run == per - 1) {
+            heads[w / 64u] |= 1u << ((w / 2u) & 31u);
+            cut |= w != 0;
+         }
+         u32[w++] = VP_SRC_VERT(pos - 1);
+         u32[w++] = VP_SRC_VERT(pos);
          continue;
       }
       /* Each triangle keeps the facing Vulkan defines for it and puts its
@@ -3728,16 +3818,24 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
    #undef VP_RAW_INDEX
    #undef VP_SRC_VERT
 
-   if (w == 0) {                 /* every run shorter than a triangle */
+   if (w == 0) {                 /* every run shorter than a primitive */
       free(u32);
+      free(heads);
       if (xfer) pipe_buffer_unmap(pipe, xfer);
       return true;
    }
 
-   bool ok = vp_dev_upload(vp->dev, u32, (size_t)w * 4u, out_buf, out_dev);
+   const unsigned words = cut ? (w / per + 31u) / 32u : 0u;
+   memcpy(u32 + w, heads, (size_t)words * 4u);
+   bool ok = vp_dev_upload(vp->dev, u32, ((size_t)w + words) * 4u, out_buf, out_dev);
    free(u32);
+   free(heads);
    if (xfer) pipe_buffer_unmap(pipe, xfer);
-   if (ok) *out_tris = w / 3u;
+   if (ok) {
+      *out_tris = w / per;
+      if (cut)
+         *out_heads = *out_dev + (uint64_t)w * 4u;
+   }
    return ok;
 }
 
@@ -3853,16 +3951,18 @@ vp_draw_vbo(struct pipe_context *pipe,
     * else falls back wholly to llvmpipe. */
    bool indexed = info->index_size == 1 || info->index_size == 2 ||
                   info->index_size == 4;
-   /* Triangle strips/fans are translated on the host into a triangle-LIST
-    * index array (vp_gather_topology_u32) and run through the list-native front
-    * end. Lines/points still fall back to llvmpipe (SW-raster work). */
-   bool tristrip = info->mode == MESA_PRIM_TRIANGLE_STRIP ||
-                   info->mode == MESA_PRIM_TRIANGLE_FAN;
+   /* Strips and fans are expanded to an index list on the host (the front end
+    * is list-native); lists draw as they are. */
+   bool expand_strip = info->mode == MESA_PRIM_TRIANGLE_STRIP ||
+                   info->mode == MESA_PRIM_TRIANGLE_FAN ||
+                   info->mode == MESA_PRIM_LINE_STRIP;
+   bool list_mode = info->mode == MESA_PRIM_TRIANGLES || info->mode == MESA_PRIM_LINES ||
+                    info->mode == MESA_PRIM_POINTS;
    /* Primitive restart is resolved in that same translation -- the cut lands in
     * the index list the front end consumes, so the device never sees a restart
     * index. A restart on a list topology has no strip to cut and stays with
     * llvmpipe. */
-   bool restart_ok = !info->primitive_restart || (tristrip && indexed);
+   bool restart_ok = !info->primitive_restart || (expand_strip && indexed);
    /* Instancing: a multi-instance draw runs on the device (the VS resolves
     * gl_InstanceIndex and the whole pipeline runs over instance_count ×
     * verts-per-instance vertices). Instance-RATE attributes ride the same path:
@@ -3874,7 +3974,7 @@ vp_draw_vbo(struct pipe_context *pipe,
       !vp->render_cond_query && vp->dev && vs &&
       !indirect && num_draws == 1 &&
       restart_ok && info->instance_count >= 1 &&
-      (info->mode == MESA_PRIM_TRIANGLES || tristrip) &&
+      (list_mode || expand_strip) &&
       draws[0].count > 0;
    /* The VS variant for the bound vertex formats, resolved only for a draw the
     * device would take: selecting one may compile and evict the resident VS. */
@@ -3897,7 +3997,7 @@ vp_draw_vbo(struct pipe_context *pipe,
          why = VP_CPU_INDIRECT;
       else if (!restart_ok)
          why = VP_CPU_RESTART;
-      else if (info->mode != MESA_PRIM_TRIANGLES && !tristrip)
+      else if (!list_mode && !expand_strip)
          why = VP_CPU_TOPOLOGY;
    }
 
@@ -3906,7 +4006,7 @@ vp_draw_vbo(struct pipe_context *pipe,
       uint32_t stride = vs->vs_layout.stride;
       /* the device draw is indexed whenever it consumes an index buffer: a
        * genuinely indexed source, or a strip/fan we translate to an index list. */
-      bool dev_indexed = indexed || tristrip;
+      bool dev_indexed = indexed || expand_strip;
 
       /* Resolve the fragment-shader variant this draw needs BEFORE anything is
        * mapped: the routing it was compiled with drives every decision below,
@@ -3984,21 +4084,22 @@ vp_draw_vbo(struct pipe_context *pipe,
 
       /* Indexed draw: upload the index buffer (widened to u32) so the VS can
        * resolve the per-vertex index on device. Strips/fans are translated to a
-       * triangle-LIST index array here (count becomes 3*tris). If the buffer
+       * list index array here (count becomes 3*tris, 2*tris for lines). If the buffer
        * can't be gathered, drop the whole draw to llvmpipe. */
       uint64_t    index_dev = 0;
+      uint64_t    strip_heads = 0;
       vx_buffer_h ibuf      = NULL;
       bool index_ok;
-      if (tristrip) {
+      if (expand_strip) {
          uint32_t tris = 0;
          index_ok = vp_gather_topology_u32(pipe, vp, info, draws,
-                                           &index_dev, &ibuf, &tris);
+                                           &index_dev, &ibuf, &tris, &strip_heads);
          if (index_ok && tris == 0) {
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
             return;
          }
          if (index_ok)
-            count = tris * 3u;
+            count = tris * (info->mode == MESA_PRIM_LINE_STRIP ? 2u : 3u);
       } else {
          index_ok = !indexed ||
                     vp_gather_index_u32(pipe, vp, info, draws, &index_dev, &ibuf);
@@ -4100,7 +4201,9 @@ vp_draw_vbo(struct pipe_context *pipe,
          /* Culling every face and discarding the rasterizer both produce no
           * fragment; the vertex shader still runs when it has side effects, with
           * setup dropping every primitive, and the draw is skipped otherwise. */
-         if (vp->cur_rast && (vp->cur_rast->cull_face == PIPE_FACE_FRONT_AND_BACK ||
+         const bool polygons = info->mode != MESA_PRIM_POINTS && info->mode != MESA_PRIM_LINES &&
+                               info->mode != MESA_PRIM_LINE_STRIP;
+         if (vp->cur_rast && ((polygons && vp->cur_rast->cull_face == PIPE_FACE_FRONT_AND_BACK) ||
                               vp->cur_rast->rasterizer_discard)) {
             if (!(vs->vs_nir && vs->vs_nir->info.writes_memory)) {
                vp_dbg("vortexpipe: draw_vbo -> no primitive survives, nothing drawn");
@@ -4148,7 +4251,10 @@ vp_draw_vbo(struct pipe_context *pipe,
                            && om.stencil_writemask == 0u
                            && !(fs && fs->fs_writes_depth);
          }
-         const struct vp_rast_state rs = vp_rast_state_make(vp, cull_mode, vp_min_z, vp_max_z);
+         const struct vp_rast_state rs = vp_rast_state_make(vp, cull_mode, vp_min_z, vp_max_z,
+                                                            info->mode,
+                                                            pipe->screen->caps.max_point_size,
+                                                            strip_heads);
          vp_dbg("vortexpipe: rast halfz=%d near_clip=%d zkill=[%d,%d] zclamp=[%d,%d] "
                 "bias=%d provoke=%u", rs.halfz, !rs.near_clip_off, rs.zkill_lo, rs.zkill_hi,
                 rs.zclamp_lo, rs.zclamp_hi, rs.depth_bias.enable, rs.provoke);

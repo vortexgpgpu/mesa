@@ -36,6 +36,7 @@ struct vp_vs_layout {
    bool     clip_present;
    unsigned clip_off, clip_count;
    unsigned cull_off, cull_count;
+   int      psize_off;                  /* gl_PointSize's byte offset, -1 if unwritten */
 };
 
 /* Per-unit software-fallback routing (compile-time). When a unit is

@@ -64,10 +64,16 @@ namespace graphics = vortex::graphics;
 /* The stride the RASTER PBUF_STRIDE DCR and the fragment kernel both index
  * primitives by (vp_nir_to_llvm.h). It is the record pitch, so it has to track
  * every field of the ABI struct, not only the planes RASTER itself fetches. */
-/* The depth plane and the depth bias the fragment wrapper reads
- * (VP_RAST_ATTR_Z / VP_RAST_ATTR_BIAS in vp_nir_to_llvm.c). */
+/* The depth plane, the depth bias, a point's centre, a line's stipple plane and
+ * a smooth line's coverage terms the fragment wrapper reads (VP_RAST_ATTR_* in
+ * vp_nir_to_llvm.c). */
 static_assert(offsetof(vortex::graphics::rast_prim_t, attribs.z) == 36 &&
-              offsetof(vortex::graphics::rast_prim_t, attribs.r) == 48,
+              offsetof(vortex::graphics::rast_prim_t, attribs.r) == 48 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.g) == 60 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.b) == 72 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.a) == 84 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.u) == 96 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.v) == 108,
               "rast_prim_t plane offsets moved");
 static_assert(VP_RAST_PRIM_STRIDE == sizeof(vortex::graphics::rast_prim_t),
               "RASTER primitive stride must be the whole rast_prim_t record");
@@ -151,7 +157,7 @@ vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev, const struct vp_tex_pa
 /* One entry per row of the layout table in vp_raster_pool_ensure. Named because
  * the table and the array have to agree and a bare literal in two places is one
  * edit away from silently truncating the pool. */
-#define VP_RASTER_POOL_BUFS 17
+#define VP_RASTER_POOL_BUFS 18
 
 struct vp_raster_pool {
    vx_buffer_h bufs[VP_RASTER_POOL_BUFS];
@@ -324,6 +330,7 @@ vp_pool_ensure(vx_device_h dev, struct vp_raster_pool *pool,
       { (uint64_t)NT * 4,                          &a.keep_addr,      W   },
       { (uint64_t)(NT + 1) * 4,                    &a.offset_addr,    W   },
       { (uint64_t)T * 4,                           &a.tsum_addr,      W   },
+      { (uint64_t)NT * 4,                          &a.stipple_addr,   W   },
       { (uint64_t)P_max * PRIM_SZ,                 &a.prim_addr,      RWP },
       { (uint64_t)P_max * BBOX_SZ,                 &a.bbox_addr,      W   },
       { (uint64_t)P_max * 4,                       &a.bcount_addr,    W   },
@@ -736,9 +743,16 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    const uint32_t inst_count = instance_count ? instance_count : 1;
    const uint32_t verts_per_instance = vertex_count;
    const uint32_t total_verts = verts_per_instance * inst_count;
-   const uint32_t num_tris = total_verts / 3;
+   /* A polygon drawn as lines or points takes one primitive per edge or vertex
+    * of each triangle, so its count is the vertex count. Primitives do not
+    * cross instances: a partial one at the end of each is dropped. */
+   const uint32_t inst_prims = rs->prim_type == SETUP_PRIM_LINE ? verts_per_instance / 2
+                             : rs->prim_type == SETUP_PRIM_POINT ? verts_per_instance
+                             : rs->prim_type == SETUP_PRIM_POLYGON ? verts_per_instance / 3 * 3
+                             : verts_per_instance / 3;
+   const uint32_t num_tris = inst_prims * inst_count;
    if (num_tris == 0) {
-      mesa_logw("vortexpipe: raster: draw has no complete triangles");
+      mesa_logw("vortexpipe: raster: draw has no complete primitive");
       return false;
    }
    if (!pool) {
@@ -917,6 +931,19 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       arg.near_clip_off = rs->near_clip_off ? 1u : 0u;
       arg.cull_dist   = layout->cull_count
                       ? SETUP_CULL_DIST_PACK(layout->cull_off, layout->cull_count) : 0u;
+      arg.prim_type    = rs->prim_type;
+      arg.line_mode    = rs->line_mode;
+      arg.poly_front   = rs->poly_front;
+      arg.poly_back    = rs->poly_back;
+      arg.provoke_last = rs->provoke == 2u;
+      arg.psize_off    = layout->psize_off > 0 ? (uint32_t)layout->psize_off : 0u;
+      arg.line_width   = rs->line_width;
+      arg.point_size   = rs->point_size;
+      arg.point_size_max = rs->point_size_max;
+      arg.stipple_strip = rs->stipple_strip ? 1u : 0u;
+      arg.strip_head_addr = rs->strip_heads;
+      arg.inst_prims   = inst_count > 1 ? inst_prims : 0u;
+      arg.inst_verts   = inst_count > 1 ? verts_per_instance : 0u;
 
       /* Setup reads positions straight from the resident VS records; the
        * fragment stage interpolates its inputs out of the same records. */
@@ -946,6 +973,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       argblk[GFX_FS_ARG_CLIP]    = layout->clip_present
                                  ? GFX_FS_CLIP_PACK(layout->clip_off, layout->clip_count) : 0u;
       argblk[GFX_FS_ARG_PROVOKE] = rs->provoke;
+      argblk[GFX_FS_ARG_RAST] = rs->rast;
 
       /* OM aperture geometry: pad the render target to a power of two on each axis
        * so a fragment export's address is a shift, not a multiply. record_shift 3 =

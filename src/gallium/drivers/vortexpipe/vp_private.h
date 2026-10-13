@@ -415,6 +415,13 @@ struct vp_rast_cso {
    bool     rasterizer_discard;
    bool     offset_tri;        /* depth bias on filled triangles */
    float    offset_units, offset_scale, offset_clamp;
+   unsigned fill_front, fill_back;   /* PIPE_POLYGON_MODE_* */
+   bool     line_rectangular;  /* else Bresenham */
+   bool     line_smooth, line_stipple_enable;
+   bool     multisample;
+   unsigned line_stipple_factor;     /* repeat factor - 1, as gallium carries it */
+   unsigned line_stipple_pattern;
+   float    line_width, point_size;
 };
 
 /* Captured texture-sampler state, VX TEX-encoded. lavapipe
@@ -467,7 +474,7 @@ struct vp_velems_cso {
 enum vp_cpu_reason {
    VP_CPU_NO_DEVICE,       /* no Vortex device opened */
    VP_CPU_NO_KERNEL,       /* shader not translated, or no variant for this key */
-   VP_CPU_TOPOLOGY,        /* points, lines, adjacency, patches */
+   VP_CPU_TOPOLOGY,        /* adjacency, patches */
    VP_CPU_RESTART,         /* primitive restart outside indexed strips/fans */
    VP_CPU_INDIRECT,        /* draw count or stream-output count from a buffer */
    VP_CPU_SAMPLES,         /* sample count other than 1 or 4 */

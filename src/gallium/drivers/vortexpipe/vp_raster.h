@@ -120,6 +120,13 @@ struct vp_rast_state {
    int32_t  zkill_lo, zkill_hi;
    int32_t  zclamp_lo, zclamp_hi;
    uint32_t provoke;            /* record a flat input reads: 0 or 2 */
+   uint32_t prim_type;          /* SETUP_PRIM_* the draw's vertices make */
+   uint32_t line_mode;          /* SETUP_LINE_* */
+   uint32_t poly_front, poly_back; /* SETUP_POLY_* by facing, for SETUP_PRIM_POLYGON */
+   float    line_width, point_size, point_size_max;
+   bool     stipple_strip;       /* the lines are one stippled strip's segments */
+   uint64_t strip_heads;         /* run-head bitmask (device), 0 = one run */
+   uint32_t rast;               /* GFX_FS_RAST_PACK: stipple, smoothing, centre */
 };
 
 /* Per-attachment output-merger state for a draw targeting >1 colour
