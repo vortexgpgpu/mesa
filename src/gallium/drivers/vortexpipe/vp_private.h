@@ -224,6 +224,7 @@ void vp_screen_resident_dirty(struct pipe_screen *screen, const void *host,
  * host allocations directly, and nothing reports which ones, so the only sound
  * answer is to distrust all of them. */
 void vp_screen_resident_dirty_all(struct pipe_screen *screen);
+void vp_screen_resident_dirty_mapped(struct pipe_screen *screen);
 
 /* True when the device carries the ray-tracing unit, which decides whether an
  * acceleration structure is transcoded to the RTU scene format or copied. */

@@ -158,6 +158,27 @@ vp_screen_resident_dirty_all(struct pipe_screen *screen)
    simple_mtx_unlock(&vps->resident_lock);
 }
 
+/* The device copies the host can change without a gallium call: every buffer
+ * (each allocation stays persistently mapped) and linear images. Optimal-tiling
+ * images change only through calls that already mark them. */
+void
+vp_screen_resident_dirty_mapped(struct pipe_screen *screen)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   if (!vps) {
+      return;
+   }
+   simple_mtx_lock(&vps->resident_lock);
+   for (unsigned i = 0; i < vps->n_resident; i++) {
+      vps->resident[i].dirty = true;
+   }
+   for (unsigned i = 0; i < vps->n_tex_mirror; i++) {
+      if (vps->tex_mirror[i].res->bind & PIPE_BIND_LINEAR)
+         vps->tex_mirror[i].dirty = true;
+   }
+   simple_mtx_unlock(&vps->resident_lock);
+}
+
 uint64_t
 vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
                         uint32_t bytes, vx_buffer_h *out_buf, uint32_t *out_off,

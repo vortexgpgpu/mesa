@@ -4688,6 +4688,7 @@ vp_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    struct vp_context *vp = vp_reg_get(pipe);
    vp_fb_sync_out(pipe, vp);
    vp->lp_flush(pipe, fence, flags);
+   vp_screen_resident_dirty_mapped(pipe->screen);
 }
 
 static void
