@@ -813,9 +813,6 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
           * gains per-sample coverage and merge. */
          features->sampleRateShading             = false;
          features->shaderStorageImageMultisample = false;
-         /* The output merger programs one source blend factor per channel
-          * pair; dual-source blending has no encoding. */
-         features->dualSrcBlend                  = false;
          /* Atomics: the device A-extension has only 32-bit integer AMOs.
           * 64-bit atomics have no RV32 encoding at all; float atomics would
           * lower to an integer compare-exchange loop but the float-atomic
@@ -1330,6 +1327,11 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
    /* VK_EXT_mesh_shader */
    p->maxMeshPayloadAndSharedMemorySize = p->maxTaskPayloadSize + p->maxMeshSharedMemorySize; /* 28K min required */
    p->maxMeshPayloadAndOutputMemorySize = p->maxTaskPayloadSize + p->maxMeshOutputMemorySize; /* 47K min required */
+
+   /* The Vortex device merges a second colour source into one attachment. */
+   const char *dev_name = device->pscreen->get_name(device->pscreen);
+   if (dev_name && !strncmp(dev_name, "vortexpipe", 10))
+      p->maxFragmentDualSrcAttachments = 1;
 }
 
 static VkResult VKAPI_CALL

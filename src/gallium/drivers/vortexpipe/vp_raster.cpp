@@ -736,6 +736,7 @@ vp_omstate_fill(gfx_sw_omstate_t *st, const struct vp_om_params *om,
    st->blend_dst_rgb  = (om->blend_func >> 16) & 0xff;
    st->blend_dst_a    = (om->blend_func >> 24) & 0xff;
    st->blend_const    = om->blend_const;
+   memcpy(st->blend_constf, om->blend_constf, sizeof st->blend_constf);
    st->logic_op       = om->logic_op;
    st->zbuf_base      = depth_dev;
    st->cbuf_base      = color_dev;
@@ -1379,6 +1380,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
              * channel order follows the target it is blended into. */
             rt[k].logic_op       = om->logic_op;
             rt[k].blend_const    = mrt->blend_const[k];
+            memcpy(rt[k].blend_constf, om->blend_constf, sizeof rt[k].blend_constf);
             rt[k].color_format   = mrt->color_format[k];
             rt[k].cbuf_writemask4 = mrt->colormask[k];
             rt[k].blend_enabled  = !((rt[k].blend_mode_rgb == (uint32_t)VX_OM_BLEND_MODE_ADD)

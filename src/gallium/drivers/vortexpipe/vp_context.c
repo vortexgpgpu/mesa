@@ -30,6 +30,7 @@
 #include "gfx_frontend_abi.h" /* SETUP_CULL_* device face-cull modes */
 
 #include "pipe/p_state.h"     /* full struct pipe_compute_state */
+#include "util/u_dual_blend.h"
 #include "util/format/u_formats.h"  /* PIPE_FORMAT_* */
 #include "util/format/u_format.h"   /* util_format_read_4ub (source-format decode) */
 #include "util/blend.h"             /* PIPE_BLENDFACTOR_*, PIPE_BLEND_* */
@@ -2420,6 +2421,26 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
    return true;
 }
 
+/* A logic op applies to integer and unorm attachments only; Vulkan passes the
+ * colour of a float or sRGB one through unmodified, with blending disabled. */
+static bool
+vp_om_logic_op_applies(uint32_t color_format, uint32_t blend_mode)
+{
+   if ((blend_mode & 0xffffu) != VX_OM_BLEND_MODE_LOGICOP)
+      return true;
+   return color_format != VX_OM_COLOR_FORMAT_SRGB8A8 &&
+          (color_format < VX_OM_COLOR_FORMAT_R16F ||
+           color_format > VX_OM_COLOR_FORMAT_R11G11B10F);
+}
+
+static void
+vp_om_blend_passthrough(uint32_t *blend_mode, uint32_t *blend_func)
+{
+   *blend_mode = (VX_OM_BLEND_MODE_ADD << 16) | VX_OM_BLEND_MODE_ADD;
+   *blend_func = (VX_OM_BLEND_FUNC_ZERO << 24) | (VX_OM_BLEND_FUNC_ZERO << 16) |
+                 (VX_OM_BLEND_FUNC_ONE  << 8)  | (VX_OM_BLEND_FUNC_ONE  << 0);
+}
+
 /* Whether colour attachment k is bound to a resource. */
 static bool
 vp_mrt_bound(const struct vp_context *vp, unsigned k)
@@ -3098,6 +3119,10 @@ vp_vx_blend_factor(unsigned bf)
    case PIPE_BLENDFACTOR_CONST_ALPHA:     return VX_OM_BLEND_FUNC_CONST_A;
    case PIPE_BLENDFACTOR_INV_CONST_ALPHA: return VX_OM_BLEND_FUNC_ONE_MINUS_CONST_A;
    case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE: return VX_OM_BLEND_FUNC_ALPHA_SAT;
+   case PIPE_BLENDFACTOR_SRC1_COLOR:      return VX_OM_BLEND_FUNC_SRC1_RGB;
+   case PIPE_BLENDFACTOR_INV_SRC1_COLOR:  return VX_OM_BLEND_FUNC_ONE_MINUS_SRC1_RGB;
+   case PIPE_BLENDFACTOR_SRC1_ALPHA:      return VX_OM_BLEND_FUNC_SRC1_A;
+   case PIPE_BLENDFACTOR_INV_SRC1_ALPHA:  return VX_OM_BLEND_FUNC_ONE_MINUS_SRC1_A;
    default:                               return VX_OM_BLEND_FUNC_ONE;
    }
 }
@@ -3281,6 +3306,10 @@ vp_create_blend_state(struct pipe_context *pipe,
                (VX_OM_BLEND_FUNC_ZERO << 24) | (VX_OM_BLEND_FUNC_ZERO << 16) |
                (VX_OM_BLEND_FUNC_ONE  << 8)  | (VX_OM_BLEND_FUNC_ONE  << 0);
          } else if (r->blend_enable) {
+            cso->uses_src1 |= util_blend_factor_is_dual_src(r->rgb_src_factor) ||
+                              util_blend_factor_is_dual_src(r->alpha_src_factor) ||
+                              util_blend_factor_is_dual_src(r->rgb_dst_factor) ||
+                              util_blend_factor_is_dual_src(r->alpha_dst_factor);
             cso->rt_blend_mode[i] = (vp_vx_blend_mode(r->alpha_func) << 16)
                                   | (vp_vx_blend_mode(r->rgb_func)   << 0);
             cso->rt_blend_func[i] =
@@ -3345,6 +3374,7 @@ vp_set_blend_color(struct pipe_context *pipe,
 {
    struct vp_context *vp = vp_reg_get(pipe);
    float c[4];
+   memcpy(vp->cur_blend_colorf, color->color, sizeof vp->cur_blend_colorf);
    for (unsigned i = 0; i < 4; i++) {
       float f = color->color[i];
       c[i] = f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
@@ -4312,6 +4342,9 @@ vp_draw_vbo(struct pipe_context *pipe,
           * being read at draw time from a kernel already compiled for the
           * other one. */
          struct vp_sw_routing routing = fs->fs_routing;
+         /* The fixed-function merger has no second-source factors. */
+         if (vp->cur_blend && vp->cur_blend->uses_src1)
+            routing.sw_om = true;
          for (unsigned i = 0; i < vp->fb_nr_cbufs; i++) {
             if (vp->fb_color_format[i] != VX_OM_COLOR_FORMAT_A8R8G8B8) {
                routing.sw_om = true;
@@ -4577,6 +4610,9 @@ vp_draw_vbo(struct pipe_context *pipe,
          }
          if (fs && !(fs->fs_color_written & 1u))
             om.colormask = 0;
+         memcpy(om.blend_constf, vp->cur_blend_colorf, sizeof om.blend_constf);
+         if (!vp_om_logic_op_applies(vp->fb_color_format[0], om.blend_mode))
+            vp_om_blend_passthrough(&om.blend_mode, &om.blend_func);
          om.early_tests = fs && fs->fs_early_tests;
          om.depth_format = !vp->fb_depth ? VX_OM_DEPTH_FORMAT_D24S8
             : vp->fb_depth->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ? VX_OM_DEPTH_FORMAT_D32FS8
@@ -4695,6 +4731,8 @@ vp_draw_vbo(struct pipe_context *pipe,
                   mrt.colormask[k]  =
                      vp_om_colormask_order(vp->cur_blend->rt_colormask[k],
                                            kbgra);
+                  if (!vp_om_logic_op_applies(mrt.color_format[k], mrt.blend_mode[k]))
+                     vp_om_blend_passthrough(&mrt.blend_mode[k], &mrt.blend_func[k]);
                } else {
                   mrt.blend_mode[k] = (VX_OM_BLEND_MODE_ADD << 16) | VX_OM_BLEND_MODE_ADD;
                   mrt.blend_func[k] = (VX_OM_BLEND_FUNC_ZERO << 24)

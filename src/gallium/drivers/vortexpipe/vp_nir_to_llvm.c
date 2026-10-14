@@ -273,6 +273,7 @@ struct vp_tr {
    unsigned       fs_out_words;  /* i32 words in the FS output area (incl. scratch) */
    int            fs_depth_off;  /* byte offset of gl_FragDepth's slot; -1 if unwritten */
    int            fs_stencil_off; /* gl_FragStencilRefARB's slot; -1 if unwritten */
+   int            fs_src1_off;    /* the second colour source's slot; -1 if unwritten */
    /* gl_FragCoord is declared as a shader input and so owns a slot in the input
     * record, but it is a system value: the wrapper synthesises it rather than
     * interpolating a plane. -1 when the shader does not read it. */
@@ -5152,12 +5153,15 @@ fs_scan_io(struct vp_tr *t, struct nir_shader *nir)
    unsigned num_color = 0, scratch = 0;
    t->fs_depth_off = -1;
    t->fs_stencil_off = -1;
+   t->fs_src1_off = -1;
    nir_foreach_shader_out_variable(var, nir) {
       if (t->nvars >= VP_MAXV) { VP_FAIL(t); return; }
       unsigned loc = var->data.location;
       int rt;
       if (loc == FRAG_RESULT_COLOR) {
          rt = 0;                              /* broadcast colour -> RT0 */
+      } else if (loc >= FRAG_RESULT_DATA0 && var->data.index == 1) {
+         rt = -1;                             /* second source: scratch slot */
       } else if (loc >= FRAG_RESULT_DATA0) {
          rt = (int)(loc - FRAG_RESULT_DATA0); /* explicit MRT index */
       } else {
@@ -5183,6 +5187,13 @@ fs_scan_io(struct vp_tr *t, struct nir_shader *nir)
          t->fs_depth_off = (int)(slot * 16);
       if (loc == FRAG_RESULT_STENCIL)
          t->fs_stencil_off = (int)(slot * 16);
+      if (loc >= FRAG_RESULT_DATA0 && var->data.index == 1) {
+         if (loc != FRAG_RESULT_DATA0) {
+            mesa_loge("vortexpipe: a second colour source past RT0 has no merge path");
+            VP_FAIL(t); return;
+         }
+         t->fs_src1_off = (int)(slot * 16);
+      }
       t->nvars++;
    }
    t->fs_num_color = num_color ? num_color : 1;
@@ -5416,6 +5427,23 @@ emit_to_byte(struct vp_tr *t, LLVMValueRef f)
       LLVMBuildFMul(t->b, f, LLVMConstReal(t->f32, 255.0), ""),
       LLVMConstReal(t->f32, 0.5), "");
    return LLVMBuildFPToUI(t->b, v, t->i32, "");
+}
+
+/* One render target's four output floats at out_addr + off, packed into the
+ * 8-bit pixel word in that target's channel order. */
+static LLVMValueRef
+emit_pack_rgba8(struct vp_tr *t, LLVMValueRef out_addr, unsigned off, bool bgra)
+{
+   LLVMValueRef rgba = LLVMConstInt(t->i32, 0, false);
+   for (unsigned c = 0; c < 4; c++) {
+      const unsigned byte = (bgra && c < 3) ? (2u - c) : c;
+      LLVMValueRef fc = LLVMBuildBitCast(t->b,
+         emit_load_i32(t, addk(t, out_addr, off + c * 4)), t->f32, "");
+      LLVMValueRef bc8 = LLVMBuildShl(t->b, emit_to_byte(t, fc),
+         LLVMConstInt(t->i32, byte * 8, false), "");
+      rgba = LLVMBuildOr(t->b, rgba, bc8, "");
+   }
+   return rgba;
 }
 
 /* read arg-block slot k (an i64 device address) widened/narrowed to iptr */
@@ -6077,19 +6105,8 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
        * the high byte either way, which is what keeps every alpha blend factor
        * order-independent. */
       LLVMValueRef rgba_rt[GFX_OM_MAX_RT];
-      for (unsigned rt = 0; rt < num_color && rt < GFX_OM_MAX_RT; rt++) {
-         const bool bgra = (t->fs_bgra_mask >> rt) & 1u;
-         LLVMValueRef rgba = LLVMConstInt(t->i32, 0, false);
-         for (unsigned c = 0; c < 4; c++) {
-            const unsigned byte = (bgra && c < 3) ? (2u - c) : c;
-            LLVMValueRef fc = LLVMBuildBitCast(t->b,
-               emit_load_i32(t, addk(t, out_addr, rt * 16 + c * 4)), t->f32, "");
-            LLVMValueRef bc8 = LLVMBuildShl(t->b, emit_to_byte(t, fc),
-               LLVMConstInt(t->i32, byte * 8, false), "");
-            rgba = LLVMBuildOr(t->b, rgba, bc8, "");
-         }
-         rgba_rt[rt] = rgba;
-      }
+      for (unsigned rt = 0; rt < num_color && rt < GFX_OM_MAX_RT; rt++)
+         rgba_rt[rt] = emit_pack_rgba8(t, out_addr, rt * 16, (t->fs_bgra_mask >> rt) & 1u);
       LLVMValueRef rgba = rgba_rt[0];   /* RT0 (single-RT / FF paths) */
 
       /* gl_FragDepth replaces the interpolated plane: the shader's [0,1] value
@@ -6168,10 +6185,49 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          VP_FAIL(t);
       }
 
+      /* Only the single-sample, single-target software merger blends with a
+       * second source. */
+      const bool dual = t->sw_om && t->fs_src1_off >= 0;
+      if (dual && (msaa || num_color > 1)) {
+         mesa_logw("vortexpipe: dual-source blending has no %s merge path; "
+                   "this shader runs on llvmpipe", msaa ? "multisample" : "multi-target");
+         VP_FAIL(t);
+      }
+
       if (ordered_merge && !t->fs_early_tests)
          emit_vx_frag_order(t, false);
 
-      if (t->fs_wide_mask) {
+      if (dual) {
+         /* The two sources in the single-target lane layout, one after the
+          * other: four raw lanes each for a wide target, else the packed word
+          * in each one's lane 0. */
+         const bool wide = t->fs_wide_mask & 1u;
+         const bool bgra = t->fs_bgra_mask & 1u;
+         for (unsigned src = 0; src < 2; src++) {
+            const unsigned off = src ? (unsigned)t->fs_src1_off : 0u;
+            if (wide) {
+               for (unsigned c = 0; c < 4; c++) {
+                  emit_store_i32(t, addk(t, mrt_colors_addr, src * 16 + c * 4),
+                                 emit_load_i32(t, addk(t, out_addr, off + c * 4)));
+               }
+            } else {
+               emit_store_i32(t, addk(t, mrt_colors_addr, src * 16),
+                              src ? emit_pack_rgba8(t, out_addr, off, bgra) : rgba);
+            }
+         }
+         LLVMValueRef lanes_ptr = LLVMBuildIntToPtr(t->b, mrt_colors_addr,
+                                                    t->ptr, "lanes");
+         LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32,
+                                   t->ptr, t->i32, t->i32 };
+         LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
+                                            params, 8, false);
+         LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_dual_sw");
+         if (!ofn)
+            ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_dual_sw", fty);
+         LLVMValueRef a[8] = { omstate_ptr, cov, pxc, pyc, face, lanes_ptr,
+                               depth_i, sref };
+         LLVMBuildCall2(t->b, fty, ofn, a, 8, "");
+      } else if (t->fs_wide_mask) {
          /* A pass with a wide attachment merges through the lane ABI: a wide
           * target hands over its four raw output lanes (float bits, or the
           * integers of an integer target), any other target its packed word in
@@ -6409,14 +6465,17 @@ emit_fs_wrapper(struct vp_tr *t, LLVMValueRef fs_main, LLVMTypeRef fs_main_ty)
    LLVMValueRef in_addr  = LLVMBuildPtrToInt(t->b, in_scr,  t->iptr, "");
    LLVMValueRef out_addr = LLVMBuildPtrToInt(t->b, out_scr, t->iptr, "");
    LLVMValueRef live     = LLVMBuildAlloca(t->b, t->i32, "fs_live");
-   if (t->sw_om && (nrt > 1 || t->fs_wide_mask)) {
+   const bool dual_src = t->fs_src1_off >= 0;
+   if (t->sw_om && (nrt > 1 || t->fs_wide_mask || dual_src)) {
       if (nrt > 1) {
          mrt_ptr = LLVMBuildIntToPtr(t->b, emit_arg_i32(t, arg, GFX_FS_ARG_MRT),
                                      t->ptr, "mrt");
       }
-      /* A wide pass hands the merger four lanes per attachment. */
+      /* A wide pass hands the merger four lanes per attachment, a dual-source
+       * one four per source. */
+      const unsigned col_words = dual_src ? 8u : (t->fs_wide_mask ? nrt * 4u : nrt);
       LLVMValueRef col_scr = LLVMBuildAlloca(t->b,
-         LLVMArrayType(t->i32, t->fs_wide_mask ? nrt * 4u : nrt), "fs_colors");
+         LLVMArrayType(t->i32, col_words), "fs_colors");
       mrt_colors_addr = LLVMBuildPtrToInt(t->b, col_scr, t->iptr, "");
    }
 
@@ -6555,14 +6614,17 @@ emit_fs_wrapper_sw_raster(struct vp_tr *t, LLVMValueRef fs_main,
    LLVMValueRef in_scr  = LLVMBuildAlloca(t->b, LLVMArrayType(t->i32, t->fs_in_words), "fs_in");
    LLVMValueRef out_scr = LLVMBuildAlloca(t->b,
       LLVMArrayType(t->i32, t->fs_out_words ? t->fs_out_words : 4), "fs_out");
-   if (t->sw_om && (nrt > 1 || t->fs_wide_mask)) {
+   const bool dual_src = t->fs_src1_off >= 0;
+   if (t->sw_om && (nrt > 1 || t->fs_wide_mask || dual_src)) {
       if (nrt > 1) {
          mrt_ptr = LLVMBuildIntToPtr(t->b, emit_arg_i32(t, arg, GFX_FS_ARG_MRT),
                                      t->ptr, "mrt");
       }
-      /* A wide pass hands the merger four lanes per attachment. */
+      /* A wide pass hands the merger four lanes per attachment, a dual-source
+       * one four per source. */
+      const unsigned col_words = dual_src ? 8u : (t->fs_wide_mask ? nrt * 4u : nrt);
       LLVMValueRef col_scr = LLVMBuildAlloca(t->b,
-         LLVMArrayType(t->i32, t->fs_wide_mask ? nrt * 4u : nrt), "fs_colors");
+         LLVMArrayType(t->i32, col_words), "fs_colors");
       mrt_colors_addr = LLVMBuildPtrToInt(t->b, col_scr, t->iptr, "");
    }
    /* Multisample quads carry per-sample coverage, so their record is wider and

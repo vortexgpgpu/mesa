@@ -98,6 +98,7 @@ struct vp_om_params {
    uint32_t stencil_mask;
    uint32_t stencil_writemask;
    uint32_t blend_const;    /* ARGB8888 constant-colour blend operand */
+   float    blend_constf[4];/* the same constant unclamped, RGBA, for float blending */
    uint32_t logic_op;       /* VX_OM_LOGIC_OP_* */
    /* Colour attachment storage, for the software merger: how a texel is encoded
     * and how wide it is. The fixed-function merger has no format register and

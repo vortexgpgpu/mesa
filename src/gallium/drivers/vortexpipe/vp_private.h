@@ -408,6 +408,9 @@ struct vp_blend_cso {
    uint32_t rt_blend_func[GFX_OM_MAX_RT];
    uint32_t rt_colormask[GFX_OM_MAX_RT];
    uint32_t logic_op;          /* VX_OM_LOGIC_OP_* */
+   /* Some attachment blends with a second-source factor, which only the
+    * software merger implements. */
+   bool     uses_src1;
 };
 
 /* Captured rasterizer state: the face-cull inputs the device front end
@@ -754,6 +757,7 @@ struct vp_context {
    struct vp_blend_cso *cur_blend;
    uint32_t             cur_stencil_ref[2];   /* set_stencil_ref, front/back */
    uint32_t             cur_blend_color;      /* set_blend_color, ARGB8888 */
+   float                cur_blend_colorf[4];  /* set_blend_color as given, RGBA */
    void *(*lp_create_dsa_state)(struct pipe_context *,
                                 const struct pipe_depth_stencil_alpha_state *);
    void  (*lp_bind_dsa_state)(struct pipe_context *, void *);
