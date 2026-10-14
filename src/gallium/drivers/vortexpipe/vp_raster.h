@@ -106,7 +106,24 @@ struct vp_om_params {
    uint32_t color_format;   /* VX_OM_COLOR_FORMAT_* */
    uint32_t color_bpp;      /* bytes per colour texel */
    bool     earlyz_safe;    /* the rasterizer may cull provably-occluded quads */
+   /* The resident depth plane: VX_OM_DEPTH_FORMAT_D24S8 (the packed word every
+    * unorm and stencil format rides), _D32F (ordered float keys) or _D32FS8
+    * (the key, then the stencil word). */
+   uint32_t depth_format;
+   /* The shader declares early fragment tests: the depth/stencil state above is
+    * tested by its wrapper ahead of the shader, not by the merger. */
+   bool     early_tests;
+   /* The stencil reference is each fragment's export, not stencil_ref. */
+   bool     stencil_export;
 };
+
+/* Bytes of one resident depth/stencil texel: a D32F_S8 texel is the key and
+ * then the stencil word; every other plane is one word. */
+static inline uint32_t
+vp_om_depth_texel_bytes(uint32_t depth_format)
+{
+   return depth_format == VX_OM_DEPTH_FORMAT_D32FS8 ? 8u : 4u;
+}
 
 /* Rasterizer state for a draw, as setup and the fragment wrapper consume it. */
 struct vp_rast_state {
@@ -119,6 +136,8 @@ struct vp_rast_state {
     * dropped, and its depth is clamped into zclamp. */
    int32_t  zkill_lo, zkill_hi;
    int32_t  zclamp_lo, zclamp_hi;
+   /* The depth clamp of a float target, in window depth: +-inf when off. */
+   float    zclampf_lo, zclampf_hi;
    uint32_t provoke;            /* record a flat input reads: 0 or 2 */
    uint32_t prim_type;          /* SETUP_PRIM_* the draw's vertices make */
    uint32_t line_mode;          /* SETUP_LINE_* */

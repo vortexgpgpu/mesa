@@ -265,6 +265,8 @@ struct vp_fs_variant_key {
     * (VX_OM_COLOR_FORMAT_R16F and above), which the variant hands to the merger
     * as raw output lanes instead of a packed word. */
    uint8_t              wide_mask;
+   /* How the fragment depth is formed for the depth attachment (VP_FS_Z_*). */
+   uint8_t              zfmt;
 };
 
 /* One compiled fragment shader: its image, and the device residency handles
@@ -363,9 +365,15 @@ struct vp_cso {
    unsigned fs_num_color;
    /* The shader supplies gl_FragDepth, which rules out early-Z. */
    bool     fs_writes_depth;
-   /* The shader writes some colour output; without one no attachment is
-    * written. */
-   bool     fs_writes_color;
+   /* The shader supplies gl_FragStencilRefARB. */
+   bool     fs_writes_stencil;
+   /* Bit k: the shader writes colour output k. An attachment the shader
+    * leaves unwritten keeps its contents. */
+   uint32_t fs_color_written;
+   /* The shader stores to or atomically updates memory, so a fragment culled
+    * before it runs is observable, unless it declares early fragment tests. */
+   bool     fs_writes_memory;
+   bool     fs_early_tests;
 };
 
 /* Captured + VX-encoded output-merger state. create_*_state
@@ -489,7 +497,6 @@ enum vp_cpu_reason {
    VP_CPU_NO_FS,           /* no fragment shader bound */
    VP_CPU_RASTER_UNIT,     /* RASTER/OM/TEX unavailable for this draw */
    VP_CPU_TEXTURE,         /* texture format the device sampler cannot carry */
-   VP_CPU_MRT_BINDING,     /* fewer attachments bound than the FS writes */
    VP_CPU_DEVICE_ERROR,    /* upload, residency or launch failed */
    VP_CPU_WORKGROUP,       /* workgroup larger than one CTA */
    VP_CPU_COPY,            /* resource_copy_region */
@@ -716,10 +723,11 @@ struct vp_context {
    unsigned              rfb_level, rfb_layer;
    unsigned              rfb_zlevel, rfb_zlayer;
    bool                  rfb_dirty;
-   /* The depth/stencil resource rzb mirrors, and whether a draw of the pass
-    * wrote depth or stencil, so the pass end carries those back to it. */
+   /* The depth/stencil resource rzb mirrors, and which of its aspects a draw of
+    * the pass wrote, so the pass end carries those back and leaves the other
+    * untouched: a lossy round trip of an unwritten aspect would change it. */
    struct pipe_resource *rfb_zres;
-   bool                  rfb_zdirty;
+   bool                  rfb_zdirty, rfb_sdirty;
    /* Extra resident colour buffers for attachments 1.. (RT0 uses rcb).
     * rmrt_res[k] is the framebuffer resource each is synced back to, and
     * rmrt_bpp[k] the texel width it was sized for -- carried for the same

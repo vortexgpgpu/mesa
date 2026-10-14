@@ -57,14 +57,25 @@ struct vp_sw_routing {
  * per-unit HW/SW path for a fragment shader, `samples` its sample count
  * (0 or 1 = single-sample), and `bgra_mask` the channel order of each colour
  * attachment, one bit per render target (clear = red in the low byte, set =
- * blue), and `wide_mask` the attachments merged from raw output lanes (wide
- * formats); all are ignored for VS/compute. Two fragment shaders differing
+ * blue), `wide_mask` the attachments merged from raw output lanes (wide
+ * formats), and `zfmt` the depth attachment's VP_FS_Z_*; all are ignored for
+ * VS/compute. Two fragment shaders differing
  * only in these are different kernels, which is why they are translation inputs
  * rather than draw-time arguments. */
+/* How a fragment's depth is formed for the depth attachment: the 24-bit unorm
+ * plane, the same quantized to 16 bits (D16), or the float plane as an ordered
+ * key (D32F). */
+enum vp_fs_zfmt {
+   VP_FS_Z_UNORM24 = 0,
+   VP_FS_Z_UNORM16,
+   VP_FS_Z_FLOAT32,
+};
+
 bool vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
                     struct vp_vs_layout *out_vs,
                     const struct vp_sw_routing *routing,
-                    unsigned samples, uint8_t bgra_mask, uint8_t wide_mask);
+                    unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
+                    unsigned zfmt);
 
 /* Release a string returned via vp_nir_to_llvm()'s out_ir. */
 void vp_free_ir(char *ir);

@@ -701,11 +701,15 @@ vp_format_sampled(enum pipe_format format)
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
    case PIPE_FORMAT_R11G11B10_FLOAT:
    case PIPE_FORMAT_R9G9B9E5_FLOAT:
-   /* depth, including the combined formats whose depth aspect converts to D32F */
+   /* depth, including the packed formats whose depth aspect converts to D32F,
+    * and stencil, sampled as an 8-bit unsigned integer */
    case PIPE_FORMAT_Z16_UNORM:
    case PIPE_FORMAT_Z32_FLOAT:
    case PIPE_FORMAT_Z24_UNORM_S8_UINT:
    case PIPE_FORMAT_S8_UINT_Z24_UNORM:
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_S8_UINT:
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
       return true;
    default:
       return false;
@@ -773,7 +777,10 @@ vp_format_render_target(enum pipe_format format)
    }
 }
 
-/* Depth/stencil attachments the output merger tests and writes. */
+/* Depth/stencil attachments the output merger tests and writes. The unorm and
+ * stencil formats are resident as the packed D24S8 word, a format without one
+ * of the two aspects having that aspect's test turned off for the pass; the
+ * float ones as ordered keys (VX_DCR_OM_DEPTH_FORMAT). */
 static bool
 vp_format_depth_stencil(enum pipe_format format)
 {
@@ -782,6 +789,9 @@ vp_format_depth_stencil(enum pipe_format format)
    case PIPE_FORMAT_S8_UINT_Z24_UNORM:
    case PIPE_FORMAT_Z16_UNORM:
    case PIPE_FORMAT_Z32_FLOAT:
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_S8_UINT:
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
       return true;
    default:
       return false;

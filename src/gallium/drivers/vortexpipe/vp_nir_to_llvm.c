@@ -108,6 +108,10 @@
 #define VP_RAST_ATTR_ACROSS  84
 #define VP_RAST_ATTR_ALONG   96
 #define VP_RAST_ATTR_SMOOTH  108
+/* The depth plane in float (SETUP_PRIM_ZFLOAT_PLANE, _ORIGIN): rast_attribs_t.w0
+ * holds the gradients and the depth at the origin w1 holds. */
+#define VP_RAST_ATTR_ZFLOAT  132
+#define VP_RAST_ATTR_ZORIGIN 144
 /* The per-primitive winding EdgeEquation flipped away, which is gl_FrontFacing. */
 #define VP_RAST_PRIM_FACING    204
 
@@ -227,6 +231,12 @@ struct vp_tr {
    unsigned       fs_samples;   /* samples per pixel; 1 = single-sample */
    uint8_t        fs_bgra_mask; /* per-RT: blue-first, not red-first */
    uint8_t        fs_wide_mask; /* per-RT: merged from raw output lanes */
+   unsigned       fs_zfmt;      /* VP_FS_Z_*: how the fragment depth is formed */
+   LLVMValueRef   fs_zclampf_lo, fs_zclampf_hi; /* a float target's depth clamp */
+   /* The shader declares early fragment tests: the wrapper runs the exact
+    * depth/stencil test and write ahead of it, against fs_early_ds. */
+   bool           fs_early_tests;
+   LLVMValueRef   fs_early_ds;
    LLVMValueRef   fs_in_base;   /* iptr interpolated-varyings area */
    LLVMValueRef   fs_out_base;  /* iptr output-colour area */
    struct vp_var  vars[VP_MAXV];
@@ -262,6 +272,7 @@ struct vp_tr {
    unsigned       fs_num_color;
    unsigned       fs_out_words;  /* i32 words in the FS output area (incl. scratch) */
    int            fs_depth_off;  /* byte offset of gl_FragDepth's slot; -1 if unwritten */
+   int            fs_stencil_off; /* gl_FragStencilRefARB's slot; -1 if unwritten */
    /* gl_FragCoord is declared as a shader input and so owns a slot in the input
     * record, but it is a system value: the wrapper synthesises it rather than
     * interpolating a plane. -1 when the shader does not read it. */
@@ -5136,10 +5147,11 @@ fs_scan_io(struct vp_tr *t, struct nir_shader *nir)
     * FRAG_RESULT_DATA0+k lands at out slot k*16, so the wrapper can pack colours
     * 0..num_color-1 deterministically regardless of declaration order. Non-colour
     * outputs get a slot past the colour area, where a store cannot corrupt a
-    * colour; gl_FragDepth's is read back for the fragment's depth, and anything
-    * else there is written and ignored. */
+    * colour; gl_FragDepth's is read back for the fragment's depth and
+    * gl_FragStencilRefARB's for its stencil reference. */
    unsigned num_color = 0, scratch = 0;
    t->fs_depth_off = -1;
+   t->fs_stencil_off = -1;
    nir_foreach_shader_out_variable(var, nir) {
       if (t->nvars >= VP_MAXV) { VP_FAIL(t); return; }
       unsigned loc = var->data.location;
@@ -5169,6 +5181,8 @@ fs_scan_io(struct vp_tr *t, struct nir_shader *nir)
       t->vars[t->nvars].out_off = (int)(slot * 16);
       if (loc == FRAG_RESULT_DEPTH)
          t->fs_depth_off = (int)(slot * 16);
+      if (loc == FRAG_RESULT_STENCIL)
+         t->fs_stencil_off = (int)(slot * 16);
       t->nvars++;
    }
    t->fs_num_color = num_color ? num_color : 1;
@@ -5438,6 +5452,53 @@ emit_fs_draw_args(struct vp_tr *t, LLVMValueRef arg)
    t->fs_clip    = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_CLIP));
    t->fs_provoke = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_PROVOKE));
    t->fs_rast    = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_RAST));
+   if (t->fs_early_tests)
+      t->fs_early_ds = LLVMBuildIntToPtr(t->b, emit_arg_i32(t, arg, GFX_FS_ARG_EARLY_DS),
+                                         t->ptr, "early_ds");
+   if (t->fs_zfmt == VP_FS_Z_FLOAT32) {
+      LLVMValueRef lo, hi;
+      emit_arg_pair(t, arg, GFX_FS_ARG_ZCLAMPF, &lo, &hi);
+      t->fs_zclampf_lo = LLVMBuildBitCast(t->b, lo, t->f32, "zclampf_lo");
+      t->fs_zclampf_hi = LLVMBuildBitCast(t->b, hi, t->f32, "zclampf_hi");
+   }
+}
+
+static LLVMValueRef emit_load_f32(struct vp_tr *t, LLVMValueRef addr);
+
+/* The float depth plane at pixel (px, py). */
+static LLVMValueRef
+emit_depth_float_plane(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef px, LLVMValueRef py)
+{
+   LLVMValueRef dx = LLVMBuildFSub(t->b, LLVMBuildSIToFP(t->b, px, t->f32, ""),
+                                   emit_load_f32(t, addk(t, prim, VP_RAST_ATTR_ZORIGIN)), "");
+   LLVMValueRef dy = LLVMBuildFSub(t->b, LLVMBuildSIToFP(t->b, py, t->f32, ""),
+                                   emit_load_f32(t, addk(t, prim, VP_RAST_ATTR_ZORIGIN + 4)), "");
+   return LLVMBuildFAdd(t->b,
+      LLVMBuildFAdd(t->b,
+         LLVMBuildFMul(t->b, emit_load_f32(t, addk(t, prim, VP_RAST_ATTR_ZFLOAT)), dx, ""),
+         LLVMBuildFMul(t->b, emit_load_f32(t, addk(t, prim, VP_RAST_ATTR_ZFLOAT + 4)), dy, ""), ""),
+      emit_load_f32(t, addk(t, prim, VP_RAST_ATTR_ZFLOAT + 8)), "zplanef");
+}
+
+/* A D32F fragment depth: clamped into the depth clamp (a range of +-inf when it
+ * is off), NaN taken as 0, as the ordered key the merger compares unsigned:
+ * the bits with the sign set flipped, else with the sign bit set, -0 first
+ * folded onto +0. */
+static LLVMValueRef
+emit_depth_float_key(struct vp_tr *t, LLVMValueRef zf)
+{
+   LLVMValueRef zero = LLVMConstReal(t->f32, 0.0);
+   zf = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOLT, zf, t->fs_zclampf_lo, ""),
+                        t->fs_zclampf_lo, zf, "");
+   zf = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOGT, zf, t->fs_zclampf_hi, ""),
+                        t->fs_zclampf_hi, zf, "");
+   /* Ordered: false for NaN and for either zero, which both become +0. */
+   zf = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealONE, zf, zero, ""), zf, zero, "");
+   LLVMValueRef bits = LLVMBuildBitCast(t->b, zf, t->i32, "");
+   LLVMValueRef neg = LLVMBuildICmp(t->b, LLVMIntSLT, bits, LLVMConstInt(t->i32, 0, false), "");
+   return LLVMBuildXor(t->b, bits,
+      LLVMBuildSelect(t->b, neg, LLVMConstInt(t->i32, 0xffffffffu, false),
+                      LLVMConstInt(t->i32, 0x80000000u, false), ""), "zkey");
 }
 
 static LLVMValueRef
@@ -5604,6 +5665,10 @@ emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef vary,
       LLVMValueRef zf = LLVMBuildFDiv(t->b,
          LLVMBuildUIToFP(t->b, zsat, t->f32, ""),
          LLVMConstReal(t->f32, (double)0xffffff), "fcz");
+      /* A float target keeps the depth the float plane gives, in or out of
+       * [0, 1]. */
+      if (t->fs_zfmt == VP_FS_Z_FLOAT32)
+         zf = emit_depth_float_plane(t, prim, px, py);
 
       LLVMValueRef wnz = LLVMBuildFCmp(t->b, LLVMRealONE, wsum,
                                        LLVMConstReal(t->f32, 0.0), "");
@@ -5632,6 +5697,15 @@ emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef vary,
          t->i32, "frontfacing"));
    emit_store_i32(t, addk(t, in_addr, t->fs_sysval_off + 4u),
                   t->view_index ? t->view_index : LLVMConstInt(t->i32, 0, false));
+}
+
+/* A 16-bit depth as the 24-bit word the D16 plane holds: the high byte
+ * replicated below, the order-preserving map the upload applies. */
+static LLVMValueRef
+emit_depth_widen16(struct vp_tr *t, LLVMValueRef q)
+{
+   return LLVMBuildOr(t->b, LLVMBuildShl(t->b, q, LLVMConstInt(t->i32, 8, false), ""),
+                      LLVMBuildLShr(t->b, q, LLVMConstInt(t->i32, 8, false), ""), "depth16");
 }
 
 /* Unpack the OM aperture geometry from the FS arg block (GFX_FS_ARG_APERTURE):
@@ -5922,6 +5996,25 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          LLVMBuildSelect(t->b,
             LLVMBuildICmp(t->b, LLVMIntSGT, z32, zmask, ""), zmask, z32, ""),
          "depth");
+      if (t->fs_zfmt == VP_FS_Z_FLOAT32) {
+         depth_i = emit_depth_float_key(t, emit_depth_float_plane(t, prim, pxc, pyc));
+      }
+      if (t->fs_zfmt == VP_FS_Z_UNORM16) {
+         /* round(z * 65535) from the Q.24 depth, clamped to [0, 1] first. */
+         LLVMValueRef one24 = LLVMConstInt(t->i32, 1u << 24, false);
+         LLVMValueRef zc = LLVMBuildSelect(t->b,
+            LLVMBuildICmp(t->b, LLVMIntSLT, z32, LLVMConstInt(t->i32, 0, false), ""),
+            LLVMConstInt(t->i32, 0, false),
+            LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSGT, z32, one24, ""),
+                            one24, z32, ""), "");
+         LLVMValueRef q = LLVMBuildLShr(t->b,
+            LLVMBuildAdd(t->b,
+               LLVMBuildMul(t->b, LLVMBuildZExt(t->b, zc, t->i64, ""),
+                            LLVMConstInt(t->i64, 65535, false), ""),
+               LLVMConstInt(t->i64, 1u << 23, false), ""),
+            LLVMConstInt(t->i64, 24, false), "");
+         depth_i = emit_depth_widen16(t, LLVMBuildTrunc(t->b, q, t->i32, ""));
+      }
 
       /* run the programmable fragment shader (3rd arg = SW texstate table,
        * 4th = resident FS descriptor table, 5th = the live flag). A lane the
@@ -5935,6 +6028,39 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
       live0 = LLVMBuildAnd(t->b, live0, emit_clip_distance_live(t, fn, vary, pxc, pyc),
                            "live0");
       live0 = LLVMBuildAnd(t->b, live0, emit_stipple_live(t, fn, prim, pxc, pyc), "live0s");
+      /* The hardware rasterizer's fragment warps run in any order, so two
+       * fragments of one pixel can reach the merge out of primitive order; the
+       * merge is bracketed so they enter it in launch order. The software
+       * rasterizer needs no bracket: one warp walks a tile's primitives in draw
+       * order. Both calls sit at warp-uniform points. Early fragment tests open
+       * it ahead of the depth/stencil test, so the test, the shader and the merge
+       * all see the pixel in primitive order. */
+      const bool ordered_merge = !t->sw_raster;
+      if (t->fs_early_tests) {
+         /* gfx_ds_early_sw(state, samples, mask, px, py, face, depth): the
+          * depth/stencil test and write of the samples in `mask`, ahead of the
+          * shader; the samples that pass are the ones it runs for. */
+         if (ordered_merge)
+            emit_vx_frag_order(t, false);
+         LLVMValueRef mask = sample_mask
+            ? LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntNE, live0,
+                                                  LLVMConstInt(t->i32, 0, false), ""),
+                              sample_mask, LLVMConstInt(t->i32, 0, false), "")
+            : live0;
+         LLVMTypeRef params[7] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->i32 };
+         LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 7, false);
+         LLVMValueRef efn = LLVMGetNamedFunction(t->mod, "gfx_ds_early_sw");
+         if (!efn)
+            efn = LLVMAddFunction(t->mod, "gfx_ds_early_sw", fty);
+         LLVMValueRef a[7] = { t->fs_early_ds, LLVMConstInt(t->i32, t->fs_samples, false),
+                               mask, pxc, pyc, face, depth_i };
+         LLVMValueRef passed = LLVMBuildCall2(t->b, fty, efn, a, 7, "early_pass");
+         if (sample_mask)
+            sample_mask = passed;
+         live0 = LLVMBuildZExt(t->b, LLVMBuildICmp(t->b, LLVMIntNE, passed,
+                                                   LLVMConstInt(t->i32, 0, false), ""),
+                               t->i32, "live0e");
+      }
       LLVMBuildStore(t->b, live0, live);
       LLVMValueRef cargs[5] = { in_scr, out_scr, texstate_ptr, desc_ptr, live };
       LLVMBuildCall2(t->b, fs_main_ty, fs_main, cargs, 5, "");
@@ -5968,36 +6094,55 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
 
       /* gl_FragDepth replaces the interpolated plane: the shader's [0,1] value
        * scales to the same 24-bit range the plane path saturates to, so the
-       * merger tests and stores it without knowing which produced it. */
-      if (t->fs_depth_off >= 0) {
+       * merger tests and stores it without knowing which produced it. Under
+       * early fragment tests the depth was tested before the shader ran, and
+       * its output is ignored. */
+      if (t->fs_depth_off >= 0 && !t->fs_early_tests) {
          LLVMValueRef zf = LLVMBuildBitCast(t->b,
             emit_load_i32(t, addk(t, out_addr, (unsigned)t->fs_depth_off)),
             t->f32, "fragdepth");
-         LLVMValueRef zero_f = LLVMConstReal(t->f32, 0.0);
-         LLVMValueRef one_f  = LLVMConstReal(t->f32, 1.0);
-         LLVMValueRef q24 = LLVMConstReal(t->f32, 1.0 / 16777216.0);
-         LLVMValueRef clo = LLVMBuildFMul(t->b,
-            LLVMBuildSIToFP(t->b, t->fs_zclamp_lo, t->f32, ""), q24, "");
-         LLVMValueRef chi = LLVMBuildFMul(t->b,
-            LLVMBuildSIToFP(t->b, t->fs_zclamp_hi, t->f32, ""), q24, "");
-         zf = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOLT, zf, clo, ""), clo, zf, "");
-         zf = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOGT, zf, chi, ""), chi, zf, "");
-         /* Ordered compares select the bound on an unordered result, so a NaN
-          * depth resolves to a defined value instead of poisoning fptoui. */
-         zf = LLVMBuildSelect(t->b,
-            LLVMBuildFCmp(t->b, LLVMRealOLT, zf, one_f, ""), zf, one_f, "");
-         zf = LLVMBuildSelect(t->b,
-            LLVMBuildFCmp(t->b, LLVMRealOGT, zf, zero_f, ""), zf, zero_f, "");
-         LLVMValueRef zi = LLVMBuildFPToUI(t->b,
-            LLVMBuildFAdd(t->b,
-               LLVMBuildFMul(t->b, zf,
-                  LLVMConstReal(t->f32, (double)0xffffff), ""),
-               LLVMConstReal(t->f32, 0.5), ""), t->i32, "fragdepth_i");
-         /* 0xffffff+0.5 is not representable in f32 and rounds up, so z == 1.0
-          * lands one past the field; saturate as the plane path does. */
-         depth_i = LLVMBuildSelect(t->b,
-            LLVMBuildICmp(t->b, LLVMIntUGT, zi, zmask, ""), zmask, zi, "depth");
+         if (t->fs_zfmt == VP_FS_Z_FLOAT32) {
+            /* As written: only the depth clamp bounds a float target. */
+            depth_i = emit_depth_float_key(t, zf);
+         } else {
+            LLVMValueRef zero_f = LLVMConstReal(t->f32, 0.0);
+            LLVMValueRef one_f  = LLVMConstReal(t->f32, 1.0);
+            LLVMValueRef q24 = LLVMConstReal(t->f32, 1.0 / 16777216.0);
+            LLVMValueRef clo = LLVMBuildFMul(t->b,
+               LLVMBuildSIToFP(t->b, t->fs_zclamp_lo, t->f32, ""), q24, "");
+            LLVMValueRef chi = LLVMBuildFMul(t->b,
+               LLVMBuildSIToFP(t->b, t->fs_zclamp_hi, t->f32, ""), q24, "");
+            zf = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOLT, zf, clo, ""), clo, zf, "");
+            zf = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOGT, zf, chi, ""), chi, zf, "");
+            /* Ordered compares select the bound on an unordered result, so a NaN
+             * depth resolves to a defined value instead of poisoning fptoui. */
+            zf = LLVMBuildSelect(t->b,
+               LLVMBuildFCmp(t->b, LLVMRealOLT, zf, one_f, ""), zf, one_f, "");
+            zf = LLVMBuildSelect(t->b,
+               LLVMBuildFCmp(t->b, LLVMRealOGT, zf, zero_f, ""), zf, zero_f, "");
+            LLVMValueRef zi = LLVMBuildFPToUI(t->b,
+               LLVMBuildFAdd(t->b,
+                  LLVMBuildFMul(t->b, zf,
+                     LLVMConstReal(t->f32, (double)0xffffff), ""),
+                  LLVMConstReal(t->f32, 0.5), ""), t->i32, "fragdepth_i");
+            /* 0xffffff+0.5 is not representable in f32 and rounds up, so z == 1.0
+             * lands one past the field; saturate as the plane path does. */
+            depth_i = LLVMBuildSelect(t->b,
+               LLVMBuildICmp(t->b, LLVMIntUGT, zi, zmask, ""), zmask, zi, "depth");
+            if (t->fs_zfmt == VP_FS_Z_UNORM16) {
+               depth_i = emit_depth_widen16(t, LLVMBuildFPToUI(t->b,
+                  LLVMBuildFAdd(t->b,
+                     LLVMBuildFMul(t->b, zf, LLVMConstReal(t->f32, 65535.0), ""),
+                     LLVMConstReal(t->f32, 0.5), ""), t->i32, "fragdepth16"));
+            }
+         }
       }
+
+      /* The exported stencil reference, which the software merger takes in place
+       * of the state's when it is told to (stencil export routes there). */
+      LLVMValueRef sref = (t->fs_stencil_off >= 0 && !t->fs_early_tests)
+         ? emit_load_i32(t, addk(t, out_addr, (unsigned)t->fs_stencil_off))
+         : LLVMConstInt(t->i32, 0, false);
 
       /* Multisample merge is legal to emit only when this kernel was translated
        * for it AND this call site actually carries per-sample coverage. The two
@@ -6023,14 +6168,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          VP_FAIL(t);
       }
 
-      /* The hardware rasterizer's fragment warps run in any order, so two
-       * fragments of one pixel can reach the merge out of primitive order; the
-       * merge is bracketed so they enter it in launch order. The software
-       * rasterizer needs no bracket: one warp walks a tile's primitives in draw
-       * order. Both calls sit at warp-uniform points, ahead of and after the
-       * coverage-divergent merge. */
-      const bool ordered_merge = !t->sw_raster;
-      if (ordered_merge)
+      if (ordered_merge && !t->fs_early_tests)
          emit_vx_frag_order(t, false);
 
       if (t->fs_wide_mask) {
@@ -6051,32 +6189,32 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          LLVMValueRef lanes_ptr = LLVMBuildIntToPtr(t->b, mrt_colors_addr,
                                                     t->ptr, "lanes");
          if (num_color > 1) {
-            LLVMTypeRef params[9] = { t->ptr, t->ptr, t->i32, t->i32, t->i32,
-                                      t->i32, t->i32, t->ptr, t->i32 };
+            LLVMTypeRef params[10] = { t->ptr, t->ptr, t->i32, t->i32, t->i32,
+                                       t->i32, t->i32, t->ptr, t->i32, t->i32 };
             LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
-                                               params, 9, false);
+                                               params, 10, false);
             LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_mrt_wide_sw");
             if (!ofn)
                ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_mrt_wide_sw", fty);
-            LLVMValueRef a[9] = { omstate_ptr, mrt_ptr,
-                                  LLVMConstInt(t->i32, num_color, false),
-                                  cov, pxc, pyc, face, lanes_ptr, depth_i };
-            LLVMBuildCall2(t->b, fty, ofn, a, 9, "");
+            LLVMValueRef a[10] = { omstate_ptr, mrt_ptr,
+                                   LLVMConstInt(t->i32, num_color, false),
+                                   cov, pxc, pyc, face, lanes_ptr, depth_i, sref };
+            LLVMBuildCall2(t->b, fty, ofn, a, 10, "");
          } else {
-            LLVMTypeRef params[7] = { t->ptr, t->i32, t->i32, t->i32, t->i32,
-                                      t->ptr, t->i32 };
+            LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32,
+                                      t->ptr, t->i32, t->i32 };
             LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
-                                               params, 7, false);
+                                               params, 8, false);
             LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_wide_sw");
             if (!ofn)
                ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_wide_sw", fty);
-            LLVMValueRef a[7] = { omstate_ptr, cov, pxc, pyc, face, lanes_ptr,
-                                  depth_i };
-            LLVMBuildCall2(t->b, fty, ofn, a, 7, "");
+            LLVMValueRef a[8] = { omstate_ptr, cov, pxc, pyc, face, lanes_ptr,
+                                  depth_i, sref };
+            LLVMBuildCall2(t->b, fty, ofn, a, 8, "");
          }
       } else if (msaa && num_color <= 1) {
          /* Per-sample merge: gfx_om_fragment_msaa_sw(omstate, samples,
-          * sample_mask, px, py, face, colour, depth). `cov` was already folded
+          * sample_mask, px, py, face, colour, depth, sref). `cov` was already folded
           * with the shader's discard flag above, so gating the whole mask on it
           * applies discard exactly once -- the per-fragment flag cannot be
           * expressed inside a per-sample mask any other way, which is why the
@@ -6086,52 +6224,52 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
             LLVMBuildICmp(t->b, LLVMIntNE, cov,
                           LLVMConstInt(t->i32, 0, false), ""),
             sample_mask, LLVMConstInt(t->i32, 0, false), "smask_live");
-         LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32,
-                                   t->i32, t->i32, t->i32 };
+         LLVMTypeRef params[9] = { t->ptr, t->i32, t->i32, t->i32, t->i32,
+                                   t->i32, t->i32, t->i32, t->i32 };
          LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
-                                            params, 8, false);
+                                            params, 9, false);
          LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_msaa_sw");
          if (!ofn)
             ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_msaa_sw", fty);
-         LLVMValueRef a[8] = { omstate_ptr,
+         LLVMValueRef a[9] = { omstate_ptr,
                                LLVMConstInt(t->i32, t->fs_samples, false),
-                               mask_live, pxc, pyc, face, rgba, depth_i };
-         LLVMBuildCall2(t->b, fty, ofn, a, 8, "");
+                               mask_live, pxc, pyc, face, rgba, depth_i, sref };
+         LLVMBuildCall2(t->b, fty, ofn, a, 9, "");
       } else if (t->sw_om && num_color > 1) {
          /* >1 colour attachment merges via gfx_om_fragment_mrt_sw(
-          * omstate, rt[], num_color, covered, px, py, face, colours[], depth) —
+          * omstate, rt[], num_color, covered, px, py, face, colours[], depth, sref) —
           * one shared depth op then a per-attachment blend + colour write. Pack
           * this pixel's per-RT colours into the reused src_colors[] slot and
           * submit. MRT is only valid on the SW-OM path. */
          for (unsigned rt = 0; rt < num_color && rt < GFX_OM_MAX_RT; rt++)
             emit_store_i32(t, addk(t, mrt_colors_addr, rt * 4), rgba_rt[rt]);
-         LLVMTypeRef params[9] = { t->ptr, t->ptr, t->i32, t->i32, t->i32,
-                                   t->i32, t->i32, t->ptr, t->i32 };
+         LLVMTypeRef params[10] = { t->ptr, t->ptr, t->i32, t->i32, t->i32,
+                                    t->i32, t->i32, t->ptr, t->i32, t->i32 };
          LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
-                                            params, 9, false);
+                                            params, 10, false);
          LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_mrt_sw");
          if (!ofn)
             ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_mrt_sw", fty);
          LLVMValueRef colors_ptr = LLVMBuildIntToPtr(t->b, mrt_colors_addr,
                                                      t->ptr, "colors");
-         LLVMValueRef a[9] = { omstate_ptr, mrt_ptr,
-                               LLVMConstInt(t->i32, num_color, false),
-                               cov, pxc, pyc, face, colors_ptr, depth_i };
-         LLVMBuildCall2(t->b, fty, ofn, a, 9, "");
+         LLVMValueRef a[10] = { omstate_ptr, mrt_ptr,
+                                LLVMConstInt(t->i32, num_color, false),
+                                cov, pxc, pyc, face, colors_ptr, depth_i, sref };
+         LLVMBuildCall2(t->b, fty, ofn, a, 10, "");
       } else if (t->sw_om) {
          /* SW output-merger: merge this pixel via gfx_om_fragment_sw(
-          * omstate, covered, px, py, face, colour, depth) over the LSU (no
+          * omstate, covered, px, py, face, colour, depth, sref) over the LSU (no
           * window staging, no vx_om4). The callee applies the coverage bit —
           * keeping this wrapper straight-line. */
-         LLVMTypeRef params[7] = { t->ptr, t->i32, t->i32, t->i32, t->i32,
-                                   t->i32, t->i32 };
+         LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32,
+                                   t->i32, t->i32, t->i32 };
          LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
-                                            params, 7, false);
+                                            params, 8, false);
          LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_sw");
          if (!ofn)
             ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_sw", fty);
-         LLVMValueRef a[7] = { omstate_ptr, cov, pxc, pyc, face, rgba, depth_i };
-         LLVMBuildCall2(t->b, fty, ofn, a, 7, "");
+         LLVMValueRef a[8] = { omstate_ptr, cov, pxc, pyc, face, rgba, depth_i, sref };
+         LLVMBuildCall2(t->b, fty, ofn, a, 8, "");
       } else {
          /* FF output-merger: export this pixel as a store into the OM aperture,
           * once per colour attachment. An uncovered lane must be skipped --
@@ -6163,24 +6301,43 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
              * branch is uniform. */
             LLVMBasicBlockRef bb_z  = LLVMAppendBasicBlockInContext(t->ctx, fn, "om_z");
             LLVMBasicBlockRef bb_cz = LLVMAppendBasicBlockInContext(t->ctx, fn, "om_cz");
+            /* A D32F pair carries the face above y the same way, since its
+             * depth fills the word. */
+            LLVMValueRef fy = LLVMBuildOr(t->b,
+               LLVMBuildShl(t->b, face, t->om_ap_ybits, ""), pyc, "face_y");
             LLVMBuildCondBr(t->b,
                LLVMBuildICmp(t->b, LLVMIntEQ, t->om_ap_shift,
                              LLVMConstInt(t->i32, 2, false), "depth_only"),
                bb_z, bb_cz);
             LLVMPositionBuilderAtEnd(t->b, bb_z);
-            LLVMValueRef fy = LLVMBuildOr(t->b,
-               LLVMBuildShl(t->b, face, t->om_ap_ybits, ""), pyc, "face_y");
             emit_vx_om_export(t, emit_om_aperture_addr(t, t->om_ap_xbits, t->om_ap_shift,
                                                        pxc, fy),
                               rgba_rt[0], depth_i, true);
             LLVMBuildBr(t->b, bb_skip);
             LLVMPositionBuilderAtEnd(t->b, bb_cz);
-            emit_vx_om_export(t, om_addr, rgba_rt[0],
-                              emit_om_depth_word(t, depth_i, face, 0), false);
+            if (t->fs_zfmt == VP_FS_Z_FLOAT32)
+               emit_vx_om_export(t, emit_om_aperture_addr(t, t->om_ap_xbits, t->om_ap_shift,
+                                                          pxc, fy),
+                                 rgba_rt[0], depth_i, false);
+            else
+               emit_vx_om_export(t, om_addr, rgba_rt[0],
+                                 emit_om_depth_word(t, depth_i, face, 0), false);
          } else {
-            for (unsigned rt = 0; rt < num_color && rt < GFX_OM_MAX_RT; rt++)
-               emit_vx_om_export(t, om_addr, rgba_rt[rt],
-                                 emit_om_depth_word(t, depth_i, face, rt), false);
+            for (unsigned rt = 0; rt < num_color && rt < GFX_OM_MAX_RT; rt++) {
+               if (t->fs_zfmt == VP_FS_Z_FLOAT32) {
+                  /* The attachment sits above the face, as the face above y. */
+                  LLVMValueRef meta = LLVMBuildOr(t->b, face,
+                     LLVMConstInt(t->i32, rt << 1, false), "");
+                  LLVMValueRef fy = LLVMBuildOr(t->b,
+                     LLVMBuildShl(t->b, meta, t->om_ap_ybits, ""), pyc, "rt_face_y");
+                  emit_vx_om_export(t, emit_om_aperture_addr(t, t->om_ap_xbits,
+                                                             t->om_ap_shift, pxc, fy),
+                                    rgba_rt[rt], depth_i, false);
+               } else {
+                  emit_vx_om_export(t, om_addr, rgba_rt[rt],
+                                    emit_om_depth_word(t, depth_i, face, rt), false);
+               }
+            }
          }
          LLVMBuildBr(t->b, bb_skip);
 
@@ -6624,7 +6781,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
                     struct vp_vs_layout *out_vs,
                     const struct vp_sw_routing *routing,
                     unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
-                    const struct vp_vs_fetch_key *vs_fetch)
+                    unsigned zfmt, const struct vp_vs_fetch_key *vs_fetch)
 {
    if (out_ir)
       *out_ir = NULL;
@@ -6690,6 +6847,8 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
     * targets of one draw need not agree, so this is a mask. */
    t.fs_bgra_mask = t.is_fs ? bgra_mask : 0u;
    t.fs_wide_mask = (t.is_fs && routing && routing->sw_om) ? wide_mask : 0u;
+   t.fs_zfmt = t.is_fs ? zfmt : VP_FS_Z_UNORM24;
+   t.fs_early_tests = t.is_fs && nir->info.fs.early_fragment_tests;
    t.ctx   = LLVMContextCreate();
    t.mod   = LLVMModuleCreateWithNameInContext("vortex_shader", t.ctx);
    LLVMSetTarget(t.mod, vp_target_triple());
@@ -7012,10 +7171,11 @@ bool
 vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
                struct vp_vs_layout *out_vs,
                const struct vp_sw_routing *routing,
-               unsigned samples, uint8_t bgra_mask, uint8_t wide_mask)
+               unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
+               unsigned zfmt)
 {
    return vp_nir_to_llvm_impl(nir, out_ir, out_vs, routing, samples, bgra_mask,
-                              wide_mask, NULL);
+                              wide_mask, zfmt, NULL);
 }
 
 bool
@@ -7023,7 +7183,7 @@ vp_nir_to_llvm_vs(struct nir_shader *nir, char **out_ir,
                   struct vp_vs_layout *out_vs,
                   const struct vp_vs_fetch_key *fetch)
 {
-   return vp_nir_to_llvm_impl(nir, out_ir, out_vs, NULL, 1, 0, 0, fetch);
+   return vp_nir_to_llvm_impl(nir, out_ir, out_vs, NULL, 1, 0, 0, VP_FS_Z_UNORM24, fetch);
 }
 
 void
@@ -7311,12 +7471,15 @@ vp_nir_uses_global(struct nir_shader *nir)
    return false;
 }
 
-/* Does the shader call into the gfx_sw ABI: a texture sample, or a load from an
- * image whose format it does not know (decoded by gfx_image_load_sw)? */
+/* Does the shader call into the gfx_sw ABI: a texture sample, a load from an
+ * image whose format it does not know (decoded by gfx_image_load_sw), or early
+ * fragment tests (gfx_ds_early_sw)? */
 bool
 vp_nir_uses_sw_abi(struct nir_shader *nir)
 {
    if (vp_nir_uses_tex(nir))
+      return true;
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.early_fragment_tests)
       return true;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(blk, impl) {

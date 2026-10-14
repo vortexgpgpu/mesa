@@ -64,16 +64,18 @@ namespace graphics = vortex::graphics;
 /* The stride the RASTER PBUF_STRIDE DCR and the fragment kernel both index
  * primitives by (vp_nir_to_llvm.h). It is the record pitch, so it has to track
  * every field of the ABI struct, not only the planes RASTER itself fetches. */
-/* The depth plane, the depth bias, a point's centre, a line's stipple plane and
- * a smooth line's coverage terms the fragment wrapper reads (VP_RAST_ATTR_* in
- * vp_nir_to_llvm.c). */
+/* The depth plane, the depth bias, a point's centre, a line's stipple plane,
+ * a smooth line's coverage terms and the float depth plane the fragment wrapper
+ * reads (VP_RAST_ATTR_* in vp_nir_to_llvm.c). */
 static_assert(offsetof(vortex::graphics::rast_prim_t, attribs.z) == 36 &&
               offsetof(vortex::graphics::rast_prim_t, attribs.r) == 48 &&
               offsetof(vortex::graphics::rast_prim_t, attribs.g) == 60 &&
               offsetof(vortex::graphics::rast_prim_t, attribs.b) == 72 &&
               offsetof(vortex::graphics::rast_prim_t, attribs.a) == 84 &&
               offsetof(vortex::graphics::rast_prim_t, attribs.u) == 96 &&
-              offsetof(vortex::graphics::rast_prim_t, attribs.v) == 108,
+              offsetof(vortex::graphics::rast_prim_t, attribs.v) == 108 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.w0) == 132 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.w1) == 144,
               "rast_prim_t plane offsets moved");
 static_assert(VP_RAST_PRIM_STRIDE == sizeof(vortex::graphics::rast_prim_t),
               "RASTER primitive stride must be the whole rast_prim_t record");
@@ -176,6 +178,8 @@ struct vp_raster_pool {
    uint64_t    texstate_dev;
    vx_buffer_h omstate_buf;
    uint64_t    omstate_dev;
+   vx_buffer_h early_ds_buf;
+   uint64_t    early_ds_dev;
 };
 
 extern "C" struct vp_raster_pool *
@@ -193,6 +197,7 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
       if (b) vx_buffer_release(b);
    if (pool->texstate_buf) vx_buffer_release(pool->texstate_buf);
    if (pool->omstate_buf)  vx_buffer_release(pool->omstate_buf);
+   if (pool->early_ds_buf) vx_buffer_release(pool->early_ds_buf);
    delete pool;
 }
 
@@ -701,6 +706,70 @@ vp_raster_scissor_rect(uint32_t width, uint32_t height,
    *ymax = MAX2(symax, symin);
 }
 
+/* The software merger's state for one draw: the same values the fixed-function
+ * path programs into the OM DCRs, plus the resident planes, with the enable
+ * flags derived as gfx_sw::resolve_om_state does. */
+static void
+vp_omstate_fill(gfx_sw_omstate_t *st, const struct vp_om_params *om,
+                uint64_t color_dev, uint64_t depth_dev, uint32_t width)
+{
+   st->depth_func      = om->depth_test ? om->depth_func
+                                        : (uint32_t)VX_OM_DEPTH_FUNC_ALWAYS;
+   /* Vulkan writes depth only while the depth test is enabled. */
+   st->depth_writemask = (om->depth_test && om->depth_write) ? 1u : 0u;
+   for (int f = 0; f < 2; ++f) {
+      /* Unpack the same front/back halves the FF DCRs carry, so a draw
+       * that routes to the software merger produces identical pixels. */
+      const int sh = f * 16;
+      st->stencil_func[f]      = (om->stencil_func      >> sh) & 0xffff;
+      st->stencil_zpass[f]     = (om->stencil_zpass     >> sh) & 0xffff;
+      st->stencil_zfail[f]     = (om->stencil_zfail     >> sh) & 0xffff;
+      st->stencil_fail[f]      = (om->stencil_fail      >> sh) & 0xffff;
+      st->stencil_ref[f]       = (om->stencil_ref       >> sh) & 0xffff;
+      st->stencil_mask[f]      = (om->stencil_mask      >> sh) & 0xffff;
+      st->stencil_writemask[f] = (om->stencil_writemask >> sh) & 0xffff;
+   }
+   st->blend_mode_rgb = om->blend_mode & 0xffff;
+   st->blend_mode_a   = om->blend_mode >> 16;
+   st->blend_src_rgb  =  om->blend_func        & 0xff;
+   st->blend_src_a    = (om->blend_func >> 8)  & 0xff;
+   st->blend_dst_rgb  = (om->blend_func >> 16) & 0xff;
+   st->blend_dst_a    = (om->blend_func >> 24) & 0xff;
+   st->blend_const    = om->blend_const;
+   st->logic_op       = om->logic_op;
+   st->zbuf_base      = depth_dev;
+   st->cbuf_base      = color_dev;
+   /* The merger addresses a pixel's samples contiguously within its row,
+    * so the pitch it reads is the multisample row stride, not the pixel
+    * row width. At one sample the two are the same. */
+   st->zbuf_pitch     = width * vp_om_depth_texel_bytes(om->depth_format) * om->samples;
+   st->cbuf_pitch     = width * om->color_bpp * om->samples;
+   st->color_format   = om->color_format;
+   st->cbuf_writemask4 = om->colormask;
+   /* resolve_om_state (host-side derivation, mirrors gfx_sw.h) */
+   st->depth_enabled = !((st->depth_func == (uint32_t)VX_OM_DEPTH_FUNC_ALWAYS)
+                      && !(st->depth_writemask & 1u));
+   for (int f = 0; f < 2; ++f) {
+      st->stencil_enabled[f] =
+         !((st->stencil_func[f]  == (uint32_t)VX_OM_DEPTH_FUNC_ALWAYS)
+        && (st->stencil_zpass[f] == (uint32_t)VX_OM_STENCIL_OP_KEEP)
+        && (st->stencil_zfail[f] == (uint32_t)VX_OM_STENCIL_OP_KEEP));
+   }
+   st->blend_enabled = !((st->blend_mode_rgb == (uint32_t)VX_OM_BLEND_MODE_ADD)
+                      && (st->blend_mode_a   == (uint32_t)VX_OM_BLEND_MODE_ADD)
+                      && (st->blend_src_rgb  == (uint32_t)VX_OM_BLEND_FUNC_ONE)
+                      && (st->blend_src_a    == (uint32_t)VX_OM_BLEND_FUNC_ONE)
+                      && (st->blend_dst_rgb  == (uint32_t)VX_OM_BLEND_FUNC_ZERO)
+                      && (st->blend_dst_a    == (uint32_t)VX_OM_BLEND_FUNC_ZERO));
+   uint32_t m4 = om->colormask & 0xf;
+   st->cbuf_writemask = (((m4 >> 0) & 1) * 0x000000ffu) | (((m4 >> 1) & 1) * 0x0000ff00u)
+                      | (((m4 >> 2) & 1) * 0x00ff0000u) | (((m4 >> 3) & 1) * 0xff000000u);
+   st->color_read  = (m4 != 0xf);
+   st->color_write = (m4 != 0x0);
+   st->stencil_ref_export = om->stencil_export;
+   st->depth_format = om->depth_format;
+}
+
 extern "C" bool
 vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                struct vp_raster_pool *pool,
@@ -734,6 +803,24 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
     * WRITE state, which this function cannot see -- the caller decides and says
     * so through sw_om, because the FS had to be translated for the same answer. */
    const bool mrt_active = mrt && mrt->num_color > 1;
+   /* Under early fragment tests the FS wrapper runs the depth/stencil stage
+    * itself, ahead of the shader, so the merger after it gets the stage off. */
+   struct vp_om_params om_merge;
+   const struct vp_om_params *om_ds = NULL;
+   if (om->early_tests) {
+      om_ds = om;
+      om_merge = *om;
+      om_merge.depth_test = false;
+      om_merge.depth_write = false;
+      om_merge.stencil_func = VX_OM_DEPTH_FUNC_ALWAYS | (VX_OM_DEPTH_FUNC_ALWAYS << 16);
+      om_merge.stencil_fail = om_merge.stencil_zfail = om_merge.stencil_zpass =
+         VX_OM_STENCIL_OP_KEEP | (VX_OM_STENCIL_OP_KEEP << 16);
+      om_merge.stencil_writemask = 0;
+      /* The rasterizer's early-Z reads the merger's ALWAYS and would only
+       * fetch depth it can never cull against. */
+      om_merge.earlyz_safe = false;
+      om = &om_merge;
+   }
    /* Instancing: the draw runs the whole VS -> setup -> bin -> raster
     * pipeline over instance_count × verts_per_instance vertices (each instance is
     * just more primitives — the true-GPU shape). verts_per_instance is the
@@ -970,6 +1057,12 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       argblk[GFX_FS_ARG_VIEW] = view_index;
       argblk[GFX_FS_ARG_ZKILL]   = GFX_FS_ZPAIR(rs->zkill_lo, rs->zkill_hi);
       argblk[GFX_FS_ARG_ZCLAMP]  = GFX_FS_ZPAIR(rs->zclamp_lo, rs->zclamp_hi);
+      {
+         uint32_t lo, hi;
+         memcpy(&lo, &rs->zclampf_lo, 4);
+         memcpy(&hi, &rs->zclampf_hi, 4);
+         argblk[GFX_FS_ARG_ZCLAMPF] = GFX_FS_ZPAIR(lo, hi);
+      }
       argblk[GFX_FS_ARG_CLIP]    = layout->clip_present
                                  ? GFX_FS_CLIP_PACK(layout->clip_off, layout->clip_count) : 0u;
       argblk[GFX_FS_ARG_PROVOKE] = rs->provoke;
@@ -1231,61 +1324,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * the resident colour/depth buffers), with the enable flags derived as
        * gfx_sw::resolve_om_state does. The FS (compiled with sw_om) merges each
        * fragment via gfx_om_fragment_sw over the LSU using arg[2]. */
-      gfx_sw_omstate_t omstate{};
+      gfx_sw_omstate_t omstate{}, early_ds{};
       if (sw_om) {
-         omstate.depth_func      = om->depth_test ? om->depth_func
-                                                  : (uint32_t)VX_OM_DEPTH_FUNC_ALWAYS;
-         /* Vulkan writes depth only while the depth test is enabled. */
-         omstate.depth_writemask = (om->depth_test && om->depth_write) ? 1u : 0u;
-         for (int f = 0; f < 2; ++f) {
-            /* Unpack the same front/back halves the FF DCRs carry, so a draw
-             * that routes to the software merger produces identical pixels. */
-            const int sh = f * 16;
-            omstate.stencil_func[f]      = (om->stencil_func      >> sh) & 0xffff;
-            omstate.stencil_zpass[f]     = (om->stencil_zpass     >> sh) & 0xffff;
-            omstate.stencil_zfail[f]     = (om->stencil_zfail     >> sh) & 0xffff;
-            omstate.stencil_fail[f]      = (om->stencil_fail      >> sh) & 0xffff;
-            omstate.stencil_ref[f]       = (om->stencil_ref       >> sh) & 0xffff;
-            omstate.stencil_mask[f]      = (om->stencil_mask      >> sh) & 0xffff;
-            omstate.stencil_writemask[f] = (om->stencil_writemask >> sh) & 0xffff;
-         }
-         omstate.blend_mode_rgb = om->blend_mode & 0xffff;
-         omstate.blend_mode_a   = om->blend_mode >> 16;
-         omstate.blend_src_rgb  =  om->blend_func        & 0xff;
-         omstate.blend_src_a    = (om->blend_func >> 8)  & 0xff;
-         omstate.blend_dst_rgb  = (om->blend_func >> 16) & 0xff;
-         omstate.blend_dst_a    = (om->blend_func >> 24) & 0xff;
-         omstate.blend_const    = om->blend_const;
-         omstate.logic_op       = om->logic_op;
-         omstate.zbuf_base      = depth_dev;
-         omstate.cbuf_base      = color_dev;
-         /* The merger addresses a pixel's samples contiguously within its row,
-          * so the pitch it reads is the multisample row stride, not the pixel
-          * row width. At one sample the two are the same. */
-         omstate.zbuf_pitch     = width * 4 * om->samples;
-         omstate.cbuf_pitch     = width * om->color_bpp * om->samples;
-         omstate.color_format   = om->color_format;
-         omstate.cbuf_writemask4 = om->colormask;
-         /* resolve_om_state (host-side derivation, mirrors gfx_sw.h) */
-         omstate.depth_enabled = !((omstate.depth_func == (uint32_t)VX_OM_DEPTH_FUNC_ALWAYS)
-                                && !(omstate.depth_writemask & 1u));
-         for (int f = 0; f < 2; ++f) {
-            omstate.stencil_enabled[f] =
-               !((omstate.stencil_func[f]  == (uint32_t)VX_OM_DEPTH_FUNC_ALWAYS)
-              && (omstate.stencil_zpass[f] == (uint32_t)VX_OM_STENCIL_OP_KEEP)
-              && (omstate.stencil_zfail[f] == (uint32_t)VX_OM_STENCIL_OP_KEEP));
-         }
-         omstate.blend_enabled = !((omstate.blend_mode_rgb == (uint32_t)VX_OM_BLEND_MODE_ADD)
-                                && (omstate.blend_mode_a   == (uint32_t)VX_OM_BLEND_MODE_ADD)
-                                && (omstate.blend_src_rgb  == (uint32_t)VX_OM_BLEND_FUNC_ONE)
-                                && (omstate.blend_src_a    == (uint32_t)VX_OM_BLEND_FUNC_ONE)
-                                && (omstate.blend_dst_rgb  == (uint32_t)VX_OM_BLEND_FUNC_ZERO)
-                                && (omstate.blend_dst_a    == (uint32_t)VX_OM_BLEND_FUNC_ZERO));
-         uint32_t m4 = om->colormask & 0xf;
-         omstate.cbuf_writemask = (((m4 >> 0) & 1) * 0x000000ffu) | (((m4 >> 1) & 1) * 0x0000ff00u)
-                                | (((m4 >> 2) & 1) * 0x00ff0000u) | (((m4 >> 3) & 1) * 0xff000000u);
-         omstate.color_read  = (m4 != 0xf);
-         omstate.color_write = (m4 != 0x0);
+         vp_omstate_fill(&omstate, om, color_dev, depth_dev, width);
          if (!pool->omstate_buf) {
             VP_CHECK(vx_buffer_create(dev, sizeof(gfx_sw_omstate_t), 0,
                                       &pool->omstate_buf), "vx_buffer_create(omstate)");
@@ -1296,6 +1337,19 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                                    sizeof(omstate), 0, NULL, NULL),
                   "vx_enqueue_write(omstate)");
          argblk[2] = pool->omstate_dev;
+      }
+      if (om_ds) {
+         vp_omstate_fill(&early_ds, om_ds, color_dev, depth_dev, width);
+         if (!pool->early_ds_buf) {
+            VP_CHECK(vx_buffer_create(dev, sizeof(gfx_sw_omstate_t), 0,
+                                      &pool->early_ds_buf), "vx_buffer_create(early_ds)");
+            VP_CHECK(vx_buffer_address(pool->early_ds_buf, &pool->early_ds_dev),
+                     "vx_buffer_address(early_ds)");
+         }
+         VP_CHECK(vx_enqueue_write(q, pool->early_ds_buf, 0, &early_ds, sizeof(early_ds), 0,
+                                   NULL, NULL),
+                  "vx_enqueue_write(early_ds)");
+         argblk[GFX_FS_ARG_EARLY_DS] = pool->early_ds_dev;
       }
 
       /* Build the resident per-attachment colour descriptor array the FS
@@ -1738,9 +1792,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       }
       DCRW(VX_DCR_OM_RT_SELECT,        0);
       DCRW(VX_DCR_OM_ZBUF_ADDR,        (uint32_t)(depth_dev / 64));
-      DCRW(VX_DCR_OM_ZBUF_PITCH,       width * 4);
+      DCRW(VX_DCR_OM_ZBUF_PITCH,       width * vp_om_depth_texel_bytes(om->depth_format));
       DCRW(VX_DCR_OM_DEPTH_FUNC,       om->depth_test ? om->depth_func : VX_OM_DEPTH_FUNC_ALWAYS);
       DCRW(VX_DCR_OM_DEPTH_WRITEMASK,  (om->depth_test && om->depth_write) ? 1u : 0u);
+      DCRW(VX_DCR_OM_DEPTH_FORMAT,     om->depth_format);
       DCRW(VX_DCR_OM_STENCIL_FUNC,      om->stencil_func);
       DCRW(VX_DCR_OM_STENCIL_ZPASS,     om->stencil_zpass);
       DCRW(VX_DCR_OM_STENCIL_ZFAIL,     om->stencil_zfail);

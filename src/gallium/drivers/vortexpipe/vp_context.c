@@ -165,7 +165,7 @@ vp_create_compute_state(struct pipe_context *pipe,
       cso->trace_cmd_slots = vp_scan_trace_cmd_slots(cs_nir);
       cso->bindless_tex = vp_nir_uses_tex(cs_nir);
       cso->uses_global  = vp_nir_uses_global(cs_nir);
-      if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0)) {
+      if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0, VP_FS_Z_UNORM24)) {
          if (vp_compile_vxbin(ir, VP_STARTUP_FS, vp_nir_uses_sw_abi(cs_nir),
                               &cso->vxbin, &cso->vxbin_size))
             vp_dbg("vortexpipe: compiled shader -> %zu-byte .vxbin",
@@ -246,7 +246,6 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_NO_FS]         = "no-fragment-shader",
    [VP_CPU_RASTER_UNIT]   = "raster-unit",
    [VP_CPU_TEXTURE]       = "texture-format",
-   [VP_CPU_MRT_BINDING]   = "mrt-binding",
    [VP_CPU_DEVICE_ERROR]  = "device-error",
    [VP_CPU_WORKGROUP]     = "workgroup-size",
    [VP_CPU_COPY]          = "copy",
@@ -545,14 +544,17 @@ vp_set_shader_buffers(struct pipe_context *pipe, enum pipe_shader_type shader,
 
 /* Whether a width x height render target fits the fixed-function merger's
  * export window as a colour+depth pair: x and y padded to powers of two, times
- * the 8-byte record (VX_types.toml, VX_DCR_OM_APERTURE_*). */
+ * the 8-byte record (VX_types.toml, VX_DCR_OM_APERTURE_*). On a float depth
+ * target the depth fills the pair's word, so the address also carries the face
+ * and, past one attachment, the attachment index. */
 static bool
-vp_om_aperture_fits(unsigned width, unsigned height)
+vp_om_aperture_fits(unsigned width, unsigned height, bool float_depth, unsigned num_color)
 {
    const uint64_t span = (uint64_t)VX_MEM_OM_END_ADDR - (uint64_t)VX_MEM_OM_BASE_ADDR;
    const unsigned xb = util_logbase2_ceil(MAX2(width, 1u));
    const unsigned yb = util_logbase2_ceil(MAX2(height, 1u));
-   return (UINT64_C(1) << (xb + yb + 3)) <= span;
+   const unsigned meta = float_depth ? 1u + util_logbase2_ceil(MAX2(num_color, 1u)) : 0u;
+   return (UINT64_C(1) << (xb + yb + meta + 3)) <= span;
 }
 
 /* ---- graphics: vertex-shader hooks ------------------------ */
@@ -840,14 +842,12 @@ vp_fs_routing(struct pipe_context *pipe)
    return r;
 }
 
-/* True when the fragment shader supplies its own depth. Early-Z evaluates the
- * interpolated plane before the shader runs, so a shader-written depth makes
- * that decision meaningless and the arming below has to back off. */
+/* True when the fragment shader writes the output at `location`. */
 static bool
-vp_fs_writes_depth(struct nir_shader *nir)
+vp_fs_writes_output(struct nir_shader *nir, unsigned location)
 {
    nir_foreach_shader_out_variable(var, nir) {
-      if (var->data.location == FRAG_RESULT_DEPTH) {
+      if (var->data.location == location) {
          return true;
       }
    }
@@ -873,15 +873,23 @@ vp_fs_num_color_outputs(struct nir_shader *nir)
    return n ? n : 1;
 }
 
-static bool
-vp_fs_writes_color(struct nir_shader *nir)
+/* Bit k set when the fragment shader writes colour output k; a broadcast
+ * colour writes every attachment. */
+static uint32_t
+vp_fs_color_written(struct nir_shader *nir)
 {
+   uint32_t mask = 0;
    nir_foreach_shader_out_variable(var, nir) {
-      if (var->data.location == FRAG_RESULT_COLOR ||
-          var->data.location >= FRAG_RESULT_DATA0)
-         return true;
+      const unsigned loc = var->data.location;
+      if (loc == FRAG_RESULT_COLOR) {
+         mask = ~0u;
+      } else if (loc >= FRAG_RESULT_DATA0) {
+         const unsigned slots = MAX2(glsl_count_attribute_slots(var->type, false), 1u);
+         for (unsigned i = 0; i < slots && loc - FRAG_RESULT_DATA0 + i < 32; i++)
+            mask |= 1u << (loc - FRAG_RESULT_DATA0 + i);
+      }
    }
-   return false;
+   return mask;
 }
 
 /* True if the fragment shader uses a texture op that always samples in software
@@ -922,7 +930,7 @@ vp_fs_uses_sw_texop(struct nir_shader *nir)
  * site. */
 static struct vp_fs_variant_key
 vp_fs_key_make(const struct vp_sw_routing *routing, unsigned samples,
-               uint8_t bgra_mask, uint8_t wide_mask)
+               uint8_t bgra_mask, uint8_t wide_mask, unsigned zfmt)
 {
    struct vp_fs_variant_key k;
    memset(&k, 0, sizeof(k));
@@ -930,6 +938,7 @@ vp_fs_key_make(const struct vp_sw_routing *routing, unsigned samples,
    k.samples = samples ? samples : 1u;
    k.bgra_mask = bgra_mask;
    k.wide_mask = wide_mask;
+   k.zfmt = (uint8_t)zfmt;
    if (k.wide_mask) {
       k.routing.sw_om = true;
    }
@@ -942,6 +951,21 @@ vp_fs_key_make(const struct vp_sw_routing *routing, unsigned samples,
    return k;
 }
 
+/* The depth a fragment carries to the merger, from the depth attachment. */
+static unsigned
+vp_fs_zfmt(const struct pipe_resource *zres)
+{
+   if (!zres)
+      return VP_FS_Z_UNORM24;
+   switch (zres->format) {
+   case PIPE_FORMAT_Z16_UNORM:  return VP_FS_Z_UNORM16;
+   case PIPE_FORMAT_Z32_FLOAT:
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+      return VP_FS_Z_FLOAT32;
+   default:                     return VP_FS_Z_UNORM24;
+   }
+}
+
 /* Compared field by field rather than by memcmp, so that adding a key dimension
  * forces this to be updated instead of silently comparing padding. */
 static bool
@@ -951,6 +975,7 @@ vp_fs_key_equal(const struct vp_fs_variant_key *a,
    return a->samples == b->samples
        && a->bgra_mask == b->bgra_mask
        && a->wide_mask == b->wide_mask
+       && a->zfmt == b->zfmt
        && a->routing.sw_tex == b->routing.sw_tex
        && a->routing.sw_om == b->routing.sw_om
        && a->routing.sw_raster == b->routing.sw_raster;
@@ -970,7 +995,7 @@ vp_fs_variant_compile(struct vp_cso *cso, struct vp_fs_variant *v,
     * also report as a warning. Only the toolchain failing afterwards is an
     * error, and the caller needs the two apart to say which happened. */
    if (!vp_nir_to_llvm(cso->fs_nir, &ir, NULL, &v->key.routing, v->key.samples,
-                       v->key.bgra_mask, v->key.wide_mask))
+                       v->key.bgra_mask, v->key.wide_mask, v->key.zfmt))
       return false;
    /* Co-compile the gfx_sw ABI whenever this variant could call it -- a
     * routed-to-SW unit, or any shader that samples a texture (a mipmapped
@@ -1020,11 +1045,11 @@ vp_fs_variant_get(struct vp_cso *cso, const struct vp_fs_variant_key *key)
    }
    vp_dbg("vortexpipe: compiled FS variant %u -> %zu bytes "
           "(sw_tex=%d sw_om=%d sw_raster=%d samples=%u bgra_mask=0x%x "
-          "wide_mask=0x%x)",
+          "wide_mask=0x%x zfmt=%u)",
           cso->num_fs_variants - 1, v->vxbin_size,
           v->key.routing.sw_tex, v->key.routing.sw_om,
           v->key.routing.sw_raster, v->key.samples, v->key.bgra_mask,
-          v->key.wide_mask);
+          v->key.wide_mask, v->key.zfmt);
    return v;
 }
 
@@ -1057,7 +1082,7 @@ vp_create_fs_state(struct pipe_context *pipe,
    cso->lp_cso = vp->lp_create_fs_state(pipe, state);
    cso->fs_routing = vp_fs_routing(pipe);
    cso->fs_num_color = 1;
-   cso->fs_writes_color = true;
+   cso->fs_color_written = ~0u;
    cso->fs_resident = -1;   /* no variant holds the FS device address yet */
 
    if (state->type == PIPE_SHADER_IR_NIR) {
@@ -1074,9 +1099,18 @@ vp_create_fs_state(struct pipe_context *pipe,
       if (vp_fs_uses_sw_texop((struct nir_shader *)state->ir.nir))
          cso->fs_routing.sw_tex = true;
       cso->fs_writes_depth =
-         vp_fs_writes_depth((struct nir_shader *)state->ir.nir);
-      cso->fs_writes_color =
-         vp_fs_writes_color((struct nir_shader *)state->ir.nir);
+         vp_fs_writes_output((struct nir_shader *)state->ir.nir, FRAG_RESULT_DEPTH);
+      /* The fixed-function merger takes the stencil reference from its
+       * register alone, so a shader exporting one merges in software. */
+      cso->fs_writes_stencil =
+         vp_fs_writes_output((struct nir_shader *)state->ir.nir, FRAG_RESULT_STENCIL);
+      if (cso->fs_writes_stencil)
+         cso->fs_routing.sw_om = true;
+      cso->fs_color_written =
+         vp_fs_color_written((struct nir_shader *)state->ir.nir);
+      cso->fs_writes_memory = ((struct nir_shader *)state->ir.nir)->info.writes_memory;
+      cso->fs_early_tests =
+         ((struct nir_shader *)state->ir.nir)->info.fs.early_fragment_tests;
       /* The descriptors the FS reaches (SSBO/UBO/AS) — recorded for
        * the descriptor-blob relocation the SSBO path needs (follow-up). */
       vp_scan_descriptors((struct nir_shader *)state->ir.nir,
@@ -1115,7 +1149,7 @@ vp_create_fs_state(struct pipe_context *pipe,
        * yet, so a pipeline that turns out to render blue-first compiles its
        * variant on its first draw instead. */
       const struct vp_fs_variant_key k0 =
-         vp_fs_key_make(&cso->fs_routing, 1, 0, 0);
+         vp_fs_key_make(&cso->fs_routing, 1, 0, 0, VP_FS_Z_UNORM24);
       if (!vp_fs_variant_get(cso, &k0)) {
          mesa_logw("vortexpipe: FS NIR->LLVM unavailable; "
                    "fragment stage runs on llvmpipe");
@@ -1852,79 +1886,208 @@ vp_fb_expand_samples(void *buf, unsigned w, unsigned h, unsigned samples)
    }
 }
 
-/* Read the depth/stencil attachment back into the device's packed word: depth
- * in bits 23:0, stencil in 31:24. llvmpipe has already applied the render
- * pass' depth and stencil loadOp to the resource, so this carries the app's
- * clear values across the same way the colour path does -- the device cannot
- * see a VkClearDepthStencilValue any other way.
+/* The ordered key a D32F plane holds for a float depth: unsigned order is the
+ * float order, -0 folded onto +0 (VX_DCR_OM_DEPTH_FORMAT). */
+static uint32_t
+vp_float_depth_key(float f)
+{
+   uint32_t b = fui(f);
+   if (b == 0x80000000u)
+      b = 0;
+   return b ^ ((b & 0x80000000u) ? 0xffffffffu : 0x80000000u);
+}
+
+static float
+vp_float_depth_from_key(uint32_t k)
+{
+   return uif(k ^ ((k & 0x80000000u) ? 0x80000000u : 0xffffffffu));
+}
+
+/* Words one resident depth/stencil texel of `fmt` takes: a D32F_S8 texel is
+ * the depth key and then the stencil word; every other format packs one. */
+static unsigned
+vp_zs_words(enum pipe_format fmt)
+{
+   return fmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ? 2u : 1u;
+}
+
+/* One texel of a depth/stencil attachment as the device's words. The packed
+ * plane holds depth in bits 23:0 and stencil in 31:24; a format without stencil
+ * reads stencil 0, and one without depth reads depth 0; the pass turns that
+ * aspect's test off. A float plane holds the float's ordered key, followed for
+ * D32F_S8 by the stencil in the low byte of its own word.
+ *
+ * D16 widens by replicating its high byte, an order-preserving map that the
+ * fragment path applies to its quantized depth too, so the merger's 24-bit
+ * compare orders exactly as a 16-bit one and the write-back shift recovers
+ * the stored value. */
+static void
+vp_zs_load(enum pipe_format fmt, const uint8_t *p, uint32_t *w)
+{
+   switch (fmt) {
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+      w[0] = *(const uint32_t *)p;
+      break;
+   case PIPE_FORMAT_S8_UINT_Z24_UNORM: {
+      const uint32_t v = *(const uint32_t *)p;
+      w[0] = (v >> 8) | (v << 24);
+      break;
+   }
+   case PIPE_FORMAT_Z24X8_UNORM:
+      w[0] = *(const uint32_t *)p & 0xffffffu;
+      break;
+   case PIPE_FORMAT_S8_UINT:
+      w[0] = (uint32_t)p[0] << 24;
+      break;
+   case PIPE_FORMAT_Z32_FLOAT:
+      w[0] = vp_float_depth_key(*(const float *)p);
+      break;
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+      w[0] = vp_float_depth_key(*(const float *)p);
+      w[1] = p[4];
+      break;
+   case PIPE_FORMAT_Z16_UNORM: {
+      const uint32_t v = *(const uint16_t *)p;
+      w[0] = (v << 8) | (v >> 8);
+      break;
+   }
+   default:
+      w[0] = 0;
+      break;
+   }
+}
+
+/* The inverse of vp_zs_load for the aspects selected, leaving the others as
+ * the texel holds them. */
+static void
+vp_zs_store(enum pipe_format fmt, uint8_t *p, const uint32_t *w, bool depth, bool stencil)
+{
+   const uint32_t z = w[0] & 0xffffffu, st = w[0] >> 24;
+   switch (fmt) {
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT: {
+      uint32_t *v = (uint32_t *)p;
+      *v = (depth ? z : (*v & 0xffffffu)) | (stencil ? st << 24 : (*v & 0xff000000u));
+      break;
+   }
+   case PIPE_FORMAT_S8_UINT_Z24_UNORM: {
+      uint32_t *v = (uint32_t *)p;
+      *v = (depth ? z << 8 : (*v & 0xffffff00u)) | (stencil ? st : (*v & 0xffu));
+      break;
+   }
+   case PIPE_FORMAT_Z24X8_UNORM:
+      if (depth)
+         *(uint32_t *)p = (*(uint32_t *)p & 0xff000000u) | z;
+      break;
+   case PIPE_FORMAT_S8_UINT:
+      if (stencil)
+         p[0] = (uint8_t)st;
+      break;
+   case PIPE_FORMAT_Z32_FLOAT:
+      if (depth)
+         *(float *)p = vp_float_depth_from_key(w[0]);
+      break;
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+      if (depth)
+         *(float *)p = vp_float_depth_from_key(w[0]);
+      if (stencil)
+         p[4] = (uint8_t)w[1];
+      break;
+   case PIPE_FORMAT_Z16_UNORM:
+      if (depth)
+         *(uint16_t *)p = (uint16_t)(z >> 8);
+      break;
+   default:
+      break;
+   }
+}
+
+static bool
+vp_zs_format_resident(enum pipe_format fmt)
+{
+   switch (fmt) {
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+   case PIPE_FORMAT_S8_UINT_Z24_UNORM:
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_S8_UINT:
+   case PIPE_FORMAT_Z32_FLOAT:
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+   case PIPE_FORMAT_Z16_UNORM:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* The host bytes of sample plane `sample` of one level and layer of a
+ * multisample resource, which llvmpipe stores one whole image per sample,
+ * `sample_stride` apart. NULL when its storage is not directly addressable. */
+static uint8_t *
+vp_sample_plane(struct pipe_resource *res, unsigned level, unsigned layer,
+                unsigned sample, unsigned *row_stride)
+{
+   struct llvmpipe_resource *lpr = llvmpipe_resource(res);
+   if (!llvmpipe_resource_is_texture(res) || !lpr->tex_data || !lpr->sample_stride)
+      return NULL;
+   *row_stride = lpr->row_stride[level];
+   return (uint8_t *)lpr->tex_data + lpr->mip_offsets[level]
+        + (size_t)layer * lpr->img_stride[level] + (size_t)sample * lpr->sample_stride;
+}
+
+/* Read the depth/stencil attachment into the device's words, sample-major
+ * within a pixel -- ((y*w + x)*S + k) * vp_zs_words -- as the merger addresses
+ * them. llvmpipe has already applied the render pass' depth and stencil loadOp
+ * to the resource, so this carries the app's clear values across the same way
+ * the colour path does -- the device cannot see a VkClearDepthStencilValue any
+ * other way.
  *
  * Only the formats vp_screen advertises are handled; anything else means the
  * screen and this function have drifted apart, and uploading a mis-converted
  * depth plane would corrupt every draw in the pass rather than fail visibly. */
 static bool
 vp_fb_depth_read(struct pipe_context *pipe, struct vp_context *vp,
-                 unsigned view, unsigned w, unsigned h, void *dst)
+                 unsigned view, unsigned w, unsigned h, unsigned samples, uint32_t *dst)
 {
    struct pipe_resource *res = vp->fb_depth;
    if (!res)
       return false;
 
    const enum pipe_format fmt = res->format;
-   switch (fmt) {
-   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
-   case PIPE_FORMAT_S8_UINT_Z24_UNORM:
-   case PIPE_FORMAT_Z32_FLOAT:
-   case PIPE_FORMAT_Z16_UNORM:
-      break;
-   default:
+   if (!vp_zs_format_resident(fmt)) {
       vp_dbg("vortexpipe: unhandled depth format %u in readback", (unsigned)fmt);
       return false;
    }
+   const unsigned bpp = util_format_get_blocksize(fmt);
+   const unsigned zw = vp_zs_words(fmt);
+   const unsigned layer = vp->fb_zs_layer + view;
+
+   if (samples > 1) {
+      /* The planes are read directly, so whatever llvmpipe still has queued on
+       * the attachment has to land first. */
+      llvmpipe_flush_resource(pipe, res, vp->fb_zs_level, true, true, false, "vortexpipe depth");
+      for (unsigned k = 0; k < samples; k++) {
+         unsigned stride = 0;
+         const uint8_t *plane = vp_sample_plane(res, vp->fb_zs_level, layer, k, &stride);
+         if (!plane)
+            return false;
+         for (unsigned y = 0; y < h; y++) {
+            const uint8_t *m = plane + (size_t)y * stride;
+            for (unsigned x = 0; x < w; x++)
+               vp_zs_load(fmt, m + (size_t)x * bpp,
+                          dst + (((size_t)y * w + x) * samples + k) * zw);
+         }
+      }
+      return true;
+   }
 
    struct pipe_transfer *xfer = NULL;
-   uint8_t *map = pipe_texture_map(pipe, res, vp->fb_zs_level, vp->fb_zs_layer + view,
+   uint8_t *map = pipe_texture_map(pipe, res, vp->fb_zs_level, layer,
                                    PIPE_MAP_READ, 0, 0, w, h, &xfer);
    if (!map)
       return false;
-
    for (unsigned y = 0; y < h; y++) {
       const uint8_t *m = map + (size_t)y * xfer->stride;
-      uint32_t *d = (uint32_t *)dst + (size_t)y * w;
-      for (unsigned x = 0; x < w; x++) {
-         uint32_t z, s = 0;
-         switch (fmt) {
-         case PIPE_FORMAT_Z24_UNORM_S8_UINT: {
-            const uint32_t v = ((const uint32_t *)m)[x];
-            z = v & 0xffffff;
-            s = v >> 24;
-            break;
-         }
-         case PIPE_FORMAT_S8_UINT_Z24_UNORM: {
-            const uint32_t v = ((const uint32_t *)m)[x];
-            z = v >> 8;
-            s = v & 0xff;
-            break;
-         }
-         case PIPE_FORMAT_Z32_FLOAT: {
-            float f = ((const float *)m)[x];
-            f = f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
-            /* 0xffffff+0.5 is not representable in f32 and rounds up, so a
-             * far-plane clear would land one past the field and read back as
-             * the near plane. */
-            z = (uint32_t)(f * 16777215.0f + 0.5f);
-            z = z > 0xffffff ? 0xffffff : z;
-            break;
-         }
-         default: {  /* PIPE_FORMAT_Z16_UNORM */
-            const uint32_t v = ((const uint16_t *)m)[x];
-            /* 16 -> 24 bits by replicating the high byte, so full scale stays
-             * full scale rather than landing 255 short of it. */
-            z = (v << 8) | (v >> 8);
-            break;
-         }
-         }
-         d[x] = (s << 24) | z;
-      }
+      for (unsigned x = 0; x < w; x++)
+         vp_zs_load(fmt, m + (size_t)x * bpp, dst + ((size_t)y * w + x) * zw);
    }
    pipe_texture_unmap(pipe, xfer);
    return true;
@@ -2017,43 +2180,47 @@ vp_fb_sync_out_multisample(struct vp_context *vp)
    return ok;
 }
 
-/* Write the resident depth/stencil words (depth in bits 23:0, stencil in 31:24)
- * back to the attachment in its own format -- the inverse of vp_fb_depth_read.
+static void vp_dirty_resource(struct pipe_context *pipe, struct pipe_resource *res);
+
+/* Write the resident depth/stencil words back to the attachment in its own
+ * format -- the inverse of vp_fb_depth_read, for the aspects the pass wrote.
  * Whatever reads the attachment after the pass (an input attachment, a depth
  * sampler, a copy) reads the resource, not the device plane. */
 static bool
-vp_fb_depth_write(struct pipe_context *pipe, struct vp_context *vp, const uint32_t *src)
+vp_fb_depth_write(struct pipe_context *pipe, struct vp_context *vp, const uint32_t *src,
+                  bool depth, bool stencil)
 {
    struct pipe_resource *res = vp->rfb_zres;
    const enum pipe_format fmt = res->format;
-   const unsigned w = vp->rfb_w, h = vp->rfb_h;
+   const unsigned w = vp->rfb_w, h = vp->rfb_h, S = vp->rfb_s > 1 ? vp->rfb_s : 1u;
+   const unsigned bpp = util_format_get_blocksize(fmt);
+   const unsigned zw = vp_zs_words(fmt);
+   if (S > 1) {
+      llvmpipe_flush_resource(pipe, res, vp->rfb_zlevel, false, true, false, "vortexpipe depth");
+      for (unsigned k = 0; k < S; k++) {
+         unsigned stride = 0;
+         uint8_t *plane = vp_sample_plane(res, vp->rfb_zlevel, vp->rfb_zlayer, k, &stride);
+         if (!plane)
+            return false;
+         for (unsigned y = 0; y < h; y++) {
+            uint8_t *m = plane + (size_t)y * stride;
+            for (unsigned x = 0; x < w; x++)
+               vp_zs_store(fmt, m + (size_t)x * bpp, src + (((size_t)y * w + x) * S + k) * zw,
+                           depth, stencil);
+         }
+      }
+      vp_dirty_resource(pipe, res);
+      return true;
+   }
    struct pipe_transfer *xfer = NULL;
    uint8_t *map = pipe_texture_map(pipe, res, vp->rfb_zlevel, vp->rfb_zlayer,
-                                   PIPE_MAP_WRITE, 0, 0, w, h, &xfer);
+                                   PIPE_MAP_READ_WRITE, 0, 0, w, h, &xfer);
    if (!map)
       return false;
    for (unsigned y = 0; y < h; y++) {
       uint8_t *m = map + (size_t)y * xfer->stride;
-      const uint32_t *s = src + (size_t)y * w;
-      for (unsigned x = 0; x < w; x++) {
-         const uint32_t z = s[x] & 0xffffffu, st = s[x] >> 24;
-         switch (fmt) {
-         case PIPE_FORMAT_Z24_UNORM_S8_UINT:
-            ((uint32_t *)m)[x] = z | (st << 24);
-            break;
-         case PIPE_FORMAT_S8_UINT_Z24_UNORM:
-            ((uint32_t *)m)[x] = st | (z << 8);
-            break;
-         case PIPE_FORMAT_Z32_FLOAT:
-            ((float *)m)[x] = (float)z / (float)0xffffff;
-            break;
-         case PIPE_FORMAT_Z16_UNORM:
-            ((uint16_t *)m)[x] = (uint16_t)(((uint64_t)z * 65535u + 0x7fffffu) / 0xffffffu);
-            break;
-         default:
-            break;
-         }
-      }
+      for (unsigned x = 0; x < w; x++)
+         vp_zs_store(fmt, m + (size_t)x * bpp, src + ((size_t)y * w + x) * zw, depth, stencil);
    }
    pipe_texture_unmap(pipe, xfer);
    return true;
@@ -2062,20 +2229,21 @@ vp_fb_depth_write(struct pipe_context *pipe, struct vp_context *vp, const uint32
 static void
 vp_fb_sync_out(struct pipe_context *pipe, struct vp_context *vp)
 {
-   /* A multisample depth plane has no single-sample resource to land in; the
-    * attachment keeps its clear, as the colour planes' comment below explains. */
-   if (vp->rfb_zdirty && vp->rzb && vp->rfb_zres && vp->rfb_s <= 1) {
-      const uint32_t zbytes = vp->rfb_w * vp->rfb_h * 4u;
+   if ((vp->rfb_zdirty || vp->rfb_sdirty) && vp->rzb && vp->rfb_zres) {
+      const uint32_t zbytes = vp->rfb_w * vp->rfb_h * 4u * vp_zs_words(vp->rfb_zres->format) *
+                              (vp->rfb_s > 1 ? vp->rfb_s : 1u);
       uint32_t *z = malloc(zbytes);
       if (!z || !vp_buffer_readback(vp->dev, vp->rzb, z, zbytes) ||
-          !vp_fb_depth_write(pipe, vp, z)) {
+          !vp_fb_depth_write(pipe, vp, z, vp->rfb_zdirty, vp->rfb_sdirty)) {
          mesa_loge("vortexpipe: depth/stencil could not be written back; the "
                    "attachment keeps its clear");
       }
       free(z);
    }
-   vp->rfb_zdirty = false;
-   if (!vp->rfb_dirty || !vp->rcb || !vp->rfb_res)
+   vp->rfb_zdirty = vp->rfb_sdirty = false;
+   /* Attachment 0 may be unbound while others are bound: its plane is then
+    * device-only, and only the extra attachments go back. */
+   if (!vp->rfb_dirty || !vp->rcb)
       return;
    /* A multisample pass's resident plane holds one colour per sample, and the
     * copy below writes one per pixel through a 2D transfer that has no sample
@@ -2087,7 +2255,7 @@ vp_fb_sync_out(struct pipe_context *pipe, struct vp_context *vp)
     * with no explanation. Carrying such a pass out needs the samples written
     * back to the multisample resource, which a 2D transfer cannot do. */
    if (vp->rfb_s > 1) {
-      if (!vp->rfb_resolved &&
+      if (vp->rfb_res && !vp->rfb_resolved &&
           !vp_fb_sync_out_multisample(vp)) {
          mesa_loge("vortexpipe: a %ux multisample pass ended without a resolve "
                    "and its colour could not be written back; the attachment "
@@ -2109,10 +2277,11 @@ vp_fb_sync_out(struct pipe_context *pipe, struct vp_context *vp)
       }
    }
    void *host = malloc(stage);
-   if (host &&
-       vp_buffer_readback(vp->dev, vp->rcb, host, bytes)) {
-      vp_resource_rw(pipe, vp->rfb_res, vp->rfb_level, vp->rfb_layer, vp->rfb_w,
-                     vp->rfb_h, vp->rfb_bpp, host, true);
+   if (host && (!vp->rfb_res ||
+                vp_buffer_readback(vp->dev, vp->rcb, host, bytes))) {
+      if (vp->rfb_res)
+         vp_resource_rw(pipe, vp->rfb_res, vp->rfb_level, vp->rfb_layer, vp->rfb_w,
+                        vp->rfb_h, vp->rfb_bpp, host, true);
       /* Write each extra colour attachment (1..) back to its resource. */
       for (unsigned k = 1; k < vp->rmrt_nr; k++) {
          if (!vp->rcb_extra[k] || !vp->rmrt_res[k] || !vp->rmrt_bpp[k]) {
@@ -2187,7 +2356,7 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
    const uint32_t S = vp->fb_samples ? vp->fb_samples : 1u;
    const uint32_t cbpp = vp->fb_color_bpp[0] ? vp->fb_color_bpp[0] : 4u;
    const uint32_t cbytes = w * h * cbpp;
-   const uint32_t zbytes = w * h * 4;
+   const uint32_t zbytes = w * h * 4 * (vp->fb_depth ? vp_zs_words(vp->fb_depth->format) : 1u);
    const uint32_t cdev_bytes = cbytes * S;
    const uint32_t zdev_bytes = zbytes * S;
 
@@ -2213,15 +2382,12 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
     * reach the device. With no attachment bound there is nothing to read and
     * nothing that tests it either, so fall back to the far value (GREATER and
     * GEQUAL count 0 as far, everything else max). */
-   void *zinit = malloc(zdev_bytes);
+   uint32_t *zinit = malloc(zdev_bytes);
    bool zok = zinit != NULL;
-   if (zok && !vp_fb_depth_read(pipe, vp, view, w, h, zinit)) {
+   if (zok && !vp_fb_depth_read(pipe, vp, view, w, h, S, zinit)) {
       uint8_t zfill = (om->depth_func == VX_OM_DEPTH_FUNC_GREATER ||
                        om->depth_func == VX_OM_DEPTH_FUNC_GEQUAL) ? 0x00 : 0xFF;
-      memset(zinit, zfill, zbytes);
-   }
-   if (zok && S > 1) {
-      vp_fb_expand_samples(zinit, w, h, S);
+      memset(zinit, zfill, zdev_bytes);
    }
    if (zok) {
       zok = vp_dev_upload(vp->dev, zinit, zdev_bytes, &vp->rzb, depth_dev);
@@ -2249,9 +2415,16 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
    vp->rfb_cfmt = vp->fb_color_format[0];
    vp->rfb_dirty = false;
    vp->rfb_zres = vp->fb_depth;
-   vp->rfb_zdirty = false;
+   vp->rfb_zdirty = vp->rfb_sdirty = false;
    vp->rfb_resolved = false;
    return true;
+}
+
+/* Whether colour attachment k is bound to a resource. */
+static bool
+vp_mrt_bound(const struct vp_context *vp, unsigned k)
+{
+   return k < (unsigned)vp->fb_nr_cbufs && vp->fb_cbufs[k];
 }
 
 /* Ensure the resident device buffers for colour attachments 1.. exist
@@ -2268,10 +2441,15 @@ vp_fb_ensure_mrt(struct pipe_context *pipe, struct vp_context *vp,
 
    /* An attachment keeps its buffer only if it is still the same resource at
     * the same texel width: a set that rebinds one target in a narrower format
-    * reuses a buffer sized for the old one otherwise. */
+    * reuses a buffer sized for the old one otherwise. An unbound attachment has
+    * none; its outputs are discarded. */
    bool have = (vp->rmrt_nr == num);
    for (unsigned k = 1; k < num && have; k++) {
       const uint32_t bpp = vp->fb_color_bpp[k] ? vp->fb_color_bpp[k] : 4u;
+      if (!vp_mrt_bound(vp, k)) {
+         have = !vp->rcb_extra[k];
+         continue;
+      }
       if (!vp->rcb_extra[k] || vp->rmrt_res[k] != vp->fb_cbufs[k] ||
           vp->rmrt_bpp[k] != bpp || vp->rmrt_level[k] != vp->fb_cbuf_level[k] ||
           vp->rmrt_layer[k] != vp->fb_cbuf_layer[k] + view) {
@@ -2286,6 +2464,8 @@ vp_fb_ensure_mrt(struct pipe_context *pipe, struct vp_context *vp,
          vp->rmrt_bpp[k] = 0;
       }
       for (unsigned k = 1; k < num; k++) {
+         if (!vp_mrt_bound(vp, k))
+            continue;
          const uint32_t bpp = vp->fb_color_bpp[k] ? vp->fb_color_bpp[k] : 4u;
          const uint32_t bytes = w * h * bpp;
          uint64_t dev = 0;
@@ -2307,9 +2487,12 @@ vp_fb_ensure_mrt(struct pipe_context *pipe, struct vp_context *vp,
       vp->rmrt_nr = num;
    }
 
-   for (unsigned k = 1; k < num; k++)
-      if (vx_buffer_address(vp->rcb_extra[k], &color_dev[k]) != VX_SUCCESS)
+   for (unsigned k = 1; k < num; k++) {
+      if (!vp->rcb_extra[k])
+         color_dev[k] = color_dev[0];
+      else if (vx_buffer_address(vp->rcb_extra[k], &color_dev[k]) != VX_SUCCESS)
          return false;
+   }
    return true;
 }
 
@@ -2375,6 +2558,8 @@ vp_vx_tex_format(enum pipe_format pf, uint32_t *bpp)
     * format advertises sampling it too. */
    case PIPE_FORMAT_Z24_UNORM_S8_UINT:
    case PIPE_FORMAT_S8_UINT_Z24_UNORM:
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
       if (bpp) *bpp = 4;
       return VX_TEX_FORMAT_D32F;
    default:
@@ -2385,6 +2570,7 @@ vp_vx_tex_format(enum pipe_format pf, uint32_t *bpp)
     * normalized formats reach float before filtering. */
    static const struct { enum pipe_format pf; uint32_t vx; uint32_t bpp; } field[] = {
       { PIPE_FORMAT_R8_UINT,            VX_TEX_FORMAT_R8UI,       1 },
+      { PIPE_FORMAT_S8_UINT,            VX_TEX_FORMAT_R8UI,       1 },
       { PIPE_FORMAT_R8_SINT,            VX_TEX_FORMAT_R8I,        1 },
       { PIPE_FORMAT_R8G8_UINT,          VX_TEX_FORMAT_RG8UI,      2 },
       { PIPE_FORMAT_R8G8_SINT,          VX_TEX_FORMAT_RG8I,       2 },
@@ -2500,7 +2686,8 @@ static bool
 vp_is_packed_zs(enum pipe_format pf)
 {
    return pf == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
-          pf == PIPE_FORMAT_S8_UINT_Z24_UNORM;
+          pf == PIPE_FORMAT_S8_UINT_Z24_UNORM ||
+          pf == PIPE_FORMAT_Z24X8_UNORM;
 }
 
 /* Decode one mapped slice (wl x hl) into the tight device buffer at `dst`: a
@@ -2516,7 +2703,12 @@ vp_decode_slice(uint8_t *dst, const uint8_t *map, unsigned src_stride,
 {
    for (uint32_t y = 0; y < hl; y++) {
       const uint8_t *m = map + (size_t)y * src_stride;
-      if (vp_is_packed_zs(fmt)) {
+      if (fmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+         /* The depth aspect is the first word of each 8-byte texel. */
+         float *df = (float *)(dst + (size_t)y * wl * 4);
+         for (uint32_t x = 0; x < wl; x++)
+            df[x] = ((const float *)m)[2 * x];
+      } else if (vp_is_packed_zs(fmt)) {
          /* Z24_UNORM_S8 keeps depth in bits 23:0 and stencil in 31:24;
           * S8_UINT_Z24_UNORM the other way round. */
          const uint32_t shift = (fmt == PIPE_FORMAT_S8_UINT_Z24_UNORM) ? 8u : 0u;
@@ -3443,12 +3635,15 @@ vp_rast_state_make(const struct vp_context *vp, uint32_t cull_mode,
       rs.zkill_lo  = clip_near ? vp_zraw(0.0) - slack : INT32_MIN;
       rs.zkill_hi  = clip_far  ? vp_zraw(1.0) + slack : INT32_MAX;
       rs.zclamp_lo = rs.zclamp_hi = vp_zraw(vp_min_z);
+      rs.zclampf_lo = rs.zclampf_hi = vp_min_z;
    } else {
       const double zlo = MIN2(vp_min_z, vp_max_z), zhi = MAX2(vp_min_z, vp_max_z);
       rs.zkill_lo  = clip_near ? vp_zraw(zlo) - slack : INT32_MIN;
       rs.zkill_hi  = clip_far  ? vp_zraw(zhi) + slack : INT32_MAX;
       rs.zclamp_lo = clamp ? vp_zraw(zlo) : INT32_MIN;
       rs.zclamp_hi = clamp ? vp_zraw(zhi) : INT32_MAX;
+      rs.zclampf_lo = clamp ? (float)zlo : -INFINITY;
+      rs.zclampf_hi = clamp ? (float)zhi : INFINITY;
    }
 
    /* Depth bias, scaled as llvmpipe scales it: a UNORM depth folds its minimum
@@ -4138,11 +4333,13 @@ vp_draw_vbo(struct pipe_context *pipe,
          /* The export address holds x and y in power-of-two fields, so a large
           * enough render target runs off the top of the aperture window and
           * would land on another pixel's record. */
-         if (!vp_om_aperture_fits(vp->fb_width, vp->fb_height))
+         if (!vp_om_aperture_fits(vp->fb_width, vp->fb_height,
+                                  vp_fs_zfmt(vp->fb_depth) == VP_FS_Z_FLOAT32,
+                                  fs->fs_num_color))
             routing.sw_om = true;
          const struct vp_fs_variant_key key =
             vp_fs_key_make(&routing, vp->fb_samples, vp->fb_color_bgra_mask,
-                           vp->fb_color_wide_mask);
+                           vp->fb_color_wide_mask, vp_fs_zfmt(vp->fb_depth));
          fsv = vp_fs_variant_get(fs, &key);
       }
 
@@ -4299,8 +4496,12 @@ vp_draw_vbo(struct pipe_context *pipe,
          om.stencil_func = VX_OM_DEPTH_FUNC_ALWAYS | (VX_OM_DEPTH_FUNC_ALWAYS << 16);
          om.stencil_fail = om.stencil_zfail = om.stencil_zpass =
             VX_OM_STENCIL_OP_KEEP | (VX_OM_STENCIL_OP_KEEP << 16);
+         const bool fb_has_depth = vp->fb_depth &&
+                                   util_format_has_depth(util_format_description(vp->fb_depth->format));
+         const bool fb_has_stencil = vp->fb_depth &&
+                                     util_format_has_stencil(util_format_description(vp->fb_depth->format));
          if (vp->cur_dsa && vp->fb_depth) {
-            om.depth_test  = vp->cur_dsa->depth_test;
+            om.depth_test  = vp->cur_dsa->depth_test && fb_has_depth;
             om.depth_func  = vp->cur_dsa->depth_func;
             om.depth_write = vp->cur_dsa->depth_write;
             /* Pack the two faces as every consumer decodes them: front in the
@@ -4316,6 +4517,14 @@ vp_draw_vbo(struct pipe_context *pipe,
             #undef VP_FACE_PACK
             om.stencil_ref = (vp->cur_stencil_ref[0] & 0xffffu)
                            | (vp->cur_stencil_ref[1] << 16);
+            /* An attachment without stencil passes the stencil test and
+             * writes nothing, whatever the pipeline says. */
+            if (!fb_has_stencil) {
+               om.stencil_func = VX_OM_DEPTH_FUNC_ALWAYS | (VX_OM_DEPTH_FUNC_ALWAYS << 16);
+               om.stencil_fail = om.stencil_zfail = om.stencil_zpass =
+                  VX_OM_STENCIL_OP_KEEP | (VX_OM_STENCIL_OP_KEEP << 16);
+               om.stencil_writemask = 0;
+            }
             /* Early-Z drops quads the committed depth already occludes, before
              * the shader runs. That is only equivalent to the late test when
              * the compare is monotone in depth, the shader does not supply its
@@ -4326,9 +4535,17 @@ vp_draw_vbo(struct pipe_context *pipe,
                om.depth_func == VX_OM_DEPTH_FUNC_LEQUAL ||
                om.depth_func == VX_OM_DEPTH_FUNC_GREATER ||
                om.depth_func == VX_OM_DEPTH_FUNC_GEQUAL;
+            /* A D16 fragment is quantized after the plane, so the raster's
+             * unquantized compare could cull one the late test passes, and a
+             * D32F one is not on the 24-bit plane at all. A shader
+             * with side effects must run for every fragment that reaches it
+             * unless it asked for the tests first. */
             om.earlyz_safe = om.depth_test && monotone
                            && om.stencil_writemask == 0u
-                           && !(fs && fs->fs_writes_depth);
+                           && !(fs && fs->fs_writes_depth)
+                           && vp->fb_depth->format != PIPE_FORMAT_Z16_UNORM
+                           && vp_fs_zfmt(vp->fb_depth) != VP_FS_Z_FLOAT32
+                           && !(fs && fs->fs_writes_memory && !fs->fs_early_tests);
          }
          const struct vp_rast_state rs = vp_rast_state_make(vp, cull_mode, vp_min_z, vp_max_z,
                                                             info->mode,
@@ -4358,8 +4575,14 @@ vp_draw_vbo(struct pipe_context *pipe,
                           | (VX_OM_BLEND_FUNC_ONE  << 0);
             om.colormask  = 0xf;
          }
-         if (fs && !fs->fs_writes_color)
+         if (fs && !(fs->fs_color_written & 1u))
             om.colormask = 0;
+         om.early_tests = fs && fs->fs_early_tests;
+         om.depth_format = !vp->fb_depth ? VX_OM_DEPTH_FORMAT_D24S8
+            : vp->fb_depth->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ? VX_OM_DEPTH_FORMAT_D32FS8
+            : vp->fb_depth->format == PIPE_FORMAT_Z32_FLOAT ? VX_OM_DEPTH_FORMAT_D32F
+            : VX_OM_DEPTH_FORMAT_D24S8;
+         om.stencil_export = fs && fs->fs_writes_stencil && !fs->fs_early_tests;
 
          /* gather the bound texture for TEX stage 0, if any. POT textures use
           * the FF vx_tex4 unit; NPOT textures reach this point only on an FS
@@ -4437,16 +4660,6 @@ vp_draw_vbo(struct pipe_context *pipe,
          memset(&mrt, 0, sizeof mrt);
          unsigned num_color = fs ? fs->fs_num_color : 1;
          if (num_color > GFX_OM_MAX_RT) num_color = GFX_OM_MAX_RT;
-         /* The FS kernel's MRT branch is compiled for exactly its colour-output
-          * count; if the framebuffer binds fewer attachments the device kernel
-          * would dereference an unbound RT. Vulkan discards the surplus outputs,
-          * so run this draw on llvmpipe rather than launch a mismatched kernel. */
-         if (num_color > 1 && (unsigned)vp->fb_nr_cbufs < num_color) {
-            vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-            if (ibuf)  vx_buffer_release(ibuf);
-            why = VP_CPU_MRT_BINDING;
-            goto llvmpipe;
-         }
          bool use_mrt = drew && num_color > 1;
          if (use_mrt) {
             mrt.num_color    = num_color;
@@ -4458,6 +4671,19 @@ vp_draw_vbo(struct pipe_context *pipe,
                 * writes downstream stay a mechanical widening of what they are
                 * handed. The blend constant is pipeline-wide in Vulkan, but its
                 * order is not, so each target gets its own permutation of it. */
+               /* An unbound attachment, or one the shader leaves unwritten,
+                * gets no writes, through RT0's plane as a placeholder address. */
+               if (!vp_mrt_bound(vp, k) || !((fs->fs_color_written >> k) & 1u)) {
+                  mrt.pitch[k]        = w * 4u;
+                  mrt.color_format[k] = VX_OM_COLOR_FORMAT_A8R8G8B8;
+                  mrt.blend_mode[k]   = (VX_OM_BLEND_MODE_ADD << 16) | VX_OM_BLEND_MODE_ADD;
+                  mrt.blend_func[k]   = (VX_OM_BLEND_FUNC_ZERO << 24)
+                                      | (VX_OM_BLEND_FUNC_ZERO << 16)
+                                      | (VX_OM_BLEND_FUNC_ONE  << 8)
+                                      | (VX_OM_BLEND_FUNC_ONE  << 0);
+                  mrt.colormask[k]    = 0;
+                  continue;
+               }
                const bool kbgra = (vp->fb_color_bgra_mask >> k) & 1u;
                mrt.pitch[k]        = w * vp->fb_color_bpp[k];
                mrt.color_format[k] = vp->fb_color_format[k];
@@ -4549,8 +4775,8 @@ vp_draw_vbo(struct pipe_context *pipe,
                }
                if (v != first_layer) {
                   vp->rfb_dirty = true;
-                  if ((om.depth_test && om.depth_write) || om.stencil_writemask)
-                     vp->rfb_zdirty = true;
+                  vp->rfb_zdirty |= om.depth_test && om.depth_write;
+                  vp->rfb_sdirty |= om.stencil_writemask != 0u;
                   drew = vp_fb_ensure(pipe, vp, w, h, v, &om,
                                       &color_dev, &depth_dev);
                   if (drew && use_mrt) {
@@ -4601,13 +4827,14 @@ vp_draw_vbo(struct pipe_context *pipe,
             if (vscbxfer[i]) pipe_buffer_unmap(pipe, vscbxfer[i]);
          if (drew) {
             vp->rfb_dirty = true;   /* device colour ahead of the resource */
-            if ((om.depth_test && om.depth_write) || om.stencil_writemask)
-               vp->rfb_zdirty = true;
+            vp->rfb_zdirty |= om.depth_test && om.depth_write;
+            vp->rfb_sdirty |= om.stencil_writemask != 0u;
             vp->draws_device++;
             vp_dbg("vortexpipe: draw_vbo -> Vortex VS+RASTER+OM (one OP_DRAW) "
-                   "(%u verts x %u instances from %u, %ux%u, depth_test=%d, textured=%d)",
+                   "(%u verts x %u instances from %u, %ux%u, depth_test=%d, early_tests=%d, "
+                   "earlyz=%d, textured=%d)",
                    count, info->instance_count, info->start_instance, w, h,
-                   om.depth_test, tex_used);
+                   om.depth_test, om.early_tests, om.earlyz_safe, tex_used);
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
             if (ibuf) vx_buffer_release(ibuf);
             return;
@@ -4680,7 +4907,12 @@ llvmpipe:
 }
 
 /* present / sync point: copy any resident hw renders back to the colour
- * resource before llvmpipe flushes, so a present / readback observes them. */
+ * resource before llvmpipe flushes, so a present / readback observes them.
+ *
+ * It also ends a submission. lavapipe keeps every allocation persistently
+ * mapped, so the host can rewrite one between submissions with no call
+ * reaching the driver, and Vulkan makes those writes visible to the next
+ * submission: every device copy of mappable memory is suspect from here on. */
 static void
 vp_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
          unsigned flags)
