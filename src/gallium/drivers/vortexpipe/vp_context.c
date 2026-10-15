@@ -22,6 +22,7 @@
 #include "vp_private.h"
 #include "llvmpipe/lp_flush.h"
 #include "llvmpipe/lp_texture.h"   /* llvmpipe_resource_is_texture */
+#include "llvmpipe/lp_jit.h"       /* lp_jit_texture_from_pipe */
 #include "gallivm/lp_bld_jit_types.h" /* lp_descriptor, lp_texture_handle */
 #include "vp_nir_to_llvm.h"
 #include "vp_compile.h"
@@ -31,6 +32,7 @@
 
 #include "pipe/p_state.h"     /* full struct pipe_compute_state */
 #include "util/u_dual_blend.h"
+#include "util/bitset.h"
 #include "util/format/u_formats.h"  /* PIPE_FORMAT_* */
 #include "util/format/u_format.h"   /* util_format_read_4ub (source-format decode) */
 #include "util/blend.h"             /* PIPE_BLENDFACTOR_*, PIPE_BLEND_* */
@@ -635,7 +637,8 @@ vp_vs_variant_compile(struct vp_cso *cso, struct vp_vs_variant *v)
    }
    /* VS links at a distinct base so it co-resides with the FS (0x80000000) and
     * the front end (0x80200000) in one OP_DRAW. */
-   const bool ok = vp_compile_vxbin(ir, VP_STARTUP_VS, false, &v->vxbin, &v->vxbin_size);
+   const bool ok = vp_compile_vxbin(ir, VP_STARTUP_VS, vp_nir_uses_sw_abi(cso->vs_nir),
+                                    &v->vxbin, &v->vxbin_size);
    vp_free_ir(ir);
    if (!ok) {
       mesa_loge("vortexpipe: VS .vxbin compile failed; vertex stage runs on llvmpipe");
@@ -737,6 +740,7 @@ vp_create_vs_state(struct pipe_context *pipe,
    cso->vs_active = -1;
    if (vs_nir) {
       cso->vs_nir = vs_nir;
+      cso->vs_uses_tex = vp_nir_uses_tex(vs_nir);
       vp_vs_scan_inputs(vs_nir, cso->vs_input_comps);
       const struct vp_vs_fetch_key raw = { { 0 } };
       vp_vs_variant_select(cso, &raw);
@@ -894,10 +898,8 @@ vp_fs_color_written(struct nir_shader *nir)
 }
 
 /* True if the fragment shader uses a texture op that always samples in software
- * (textureGather, texelFetch, sampler2DShadow). Those go through the SW sampler,
- * which addresses NPOT textures natively, so such an FS must be flagged sw_tex —
- * otherwise the draw path drops an NPOT-textured draw to llvmpipe (the FF TEX unit
- * is power-of-two only), which STRICT mode then refuses. */
+ * (texelFetch, sampler2DShadow, cube gathers). Such an FS is flagged sw_tex, so
+ * the draw path skips programming the TEX unit for it. */
 static bool
 vp_fs_uses_sw_texop(struct nir_shader *nir)
 {
@@ -907,10 +909,18 @@ vp_fs_uses_sw_texop(struct nir_shader *nir)
             if (instr->type != nir_instr_type_tex)
                continue;
             nir_tex_instr *tex = nir_instr_as_tex(instr);
-            if (tex->is_shadow || tex->is_array ||
-                tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
+            /* 1D, 2D and cube colour samples, arrays included, pick the TEX
+             * unit or software per descriptor at run time. */
+            const bool unit_array = tex->is_array &&
+                                    (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+                                     tex->sampler_dim == GLSL_SAMPLER_DIM_1D ||
+                                     tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE);
+            /* A colour gather picks the unit or software per descriptor too;
+             * a cube gather crosses faces and stays in software. */
+            const bool sw_gather = tex->op == nir_texop_tg4 &&
+                                   tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+            if (tex->is_shadow || (tex->is_array && !unit_array) || sw_gather ||
                 tex->sampler_dim == GLSL_SAMPLER_DIM_3D ||
-                tex->op == nir_texop_tg4 ||
                 tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms)
                return true;
          }
@@ -1094,9 +1104,7 @@ vp_create_fs_state(struct pipe_context *pipe,
        * the kernel is translated under. */
       cso->fs_num_color =
          vp_fs_num_color_outputs((struct nir_shader *)state->ir.nir);
-      /* A gather/texelFetch/shadow FS samples in software (NPOT-capable); flag it
-       * sw_tex so the draw path keeps NPOT-textured draws on the device path
-       * instead of dropping them to llvmpipe. */
+      /* A texelFetch/shadow FS samples in software; flag it sw_tex. */
       if (vp_fs_uses_sw_texop((struct nir_shader *)state->ir.nir))
          cso->fs_routing.sw_tex = true;
       cso->fs_writes_depth =
@@ -1116,14 +1124,7 @@ vp_create_fs_state(struct pipe_context *pipe,
        * the descriptor-blob relocation the SSBO path needs (follow-up). */
       vp_scan_descriptors((struct nir_shader *)state->ir.nir,
                           cso->descs, &cso->num_descs);
-      /* Locate the sampled texture's descriptor so the draw can pick the right
-       * texture per draw (multi-texture); false ⇒ fall back to cur_tex. */
-      cso->has_tex_desc = vp_scan_tex_descriptor(
-         (struct nir_shader *)state->ir.nir,
-         &cso->tex_desc_cbuf, &cso->tex_desc_offset);
       cso->fs_uses_tex = vp_nir_uses_tex((struct nir_shader *)state->ir.nir);
-      cso->fs_bindless_tex =
-         vp_nir_fs_bindless_tex((struct nir_shader *)state->ir.nir);
       /* The device's own copy of the shader, lowered for a warp rather than for
        * llvmpipe's vector width. Subgroup lowering constant-folds
        * gl_SubgroupSize and sizes ballot/shuffle, so a shader llvmpipe finalized
@@ -1144,6 +1145,17 @@ vp_create_fs_state(struct pipe_context *pipe,
       } else {
          cso->fs_nir = nir_shader_clone(NULL, (struct nir_shader *)state->ir.nir);
       }
+      /* Locate the sampled textures' descriptors, one per TEX stage, so the
+       * draw can pick the right texture per stage; false ⇒ fall back to
+       * cur_tex. Scanned on the copy the kernel is translated from, which numbers
+       * the stages the same way. */
+      const int stages = vp_nir_fs_tex_stages(cso->fs_nir,
+                                              cso->tex_desc_cbuf, cso->tex_desc_offset);
+      cso->fs_bindless_tex = stages < 0;
+      cso->num_tex_stages = stages > 0 ? (unsigned)stages : 0u;
+      cso->has_tex_desc = stages > 0 ||
+         vp_scan_tex_descriptor(cso->fs_nir,
+                                &cso->tex_desc_cbuf[0], &cso->tex_desc_offset[0]);
       /* Prime the single-sample red-first variant here, through the same path a
        * draw resolves, so a pipeline that only ever needs one pays its compile
        * at creation rather than inside its first draw. No framebuffer is bound
@@ -1301,6 +1313,9 @@ vp_sampler_from_pipe(const struct pipe_sampler_state *state, struct vp_sampler_c
  * descriptors carry, samplers by the sampler_index llvmpipe hands back,
  * so any descriptor can be resolved to both. cur_tex / cur_sampler keep
  * the latest of each for a fragment shader with no bindless handle. */
+static bool vp_view_matches(const struct vp_tex_view *v, const void *functions,
+                            const struct lp_jit_texture *jit);
+
 static uint64_t
 vp_create_texture_handle(struct pipe_context *pipe,
                          struct pipe_sampler_view *view,
@@ -1317,7 +1332,12 @@ vp_create_texture_handle(struct pipe_context *pipe,
        * view target + layer count so the SW cube-array layer clamp knows the
        * cube count (last-first+1)/6. */
       vp->cur_tex_target = view->target;
-      vp->cur_tex_layers = view->u.tex.last_layer - view->u.tex.first_layer + 1u;
+      const bool is_buf = view->target == PIPE_BUFFER;
+      vp->cur_tex_layers = is_buf ? 1u : view->u.tex.last_layer - view->u.tex.first_layer + 1u;
+      vp->cur_tex_first_layer = is_buf ? 0u : view->u.tex.first_layer;
+      vp->cur_tex_buf_offset = is_buf ? view->u.buf.offset : 0u;
+      vp->cur_tex_buf_size = is_buf ? view->u.buf.size : 0u;
+      vp->cur_tex_format = view->format;
       /* Pack the view's component swizzle (PIPE_SWIZZLE_* 0..5) so the SW gather
        * can remap the requested component to the mapped source channel. */
       vp->cur_tex_swizzle = (view->swizzle_r & 0x7u)
@@ -1333,13 +1353,29 @@ vp_create_texture_handle(struct pipe_context *pipe,
                                           0, 0, res->width0, res->height0, &xfer);
       if (base) {
          pipe_texture_unmap(pipe, xfer);
-         /* Drop every entry this capture supersedes before adding it. Both keys
-          * are recycled by the allocator: a destroyed texture hands its resource
-          * pointer AND its storage address to the next one, so an entry matching
-          * either may describe a texture that no longer exists, and would answer
-          * with the wrong target and layer count. */
+         struct vp_tex_view nv = {
+            .base = base, .res = res, .target = view->target,
+            .layers = vp->cur_tex_layers,
+            .swizzle = vp->cur_tex_swizzle,
+            .first_level = is_buf ? 0u : view->u.tex.first_level,
+            .last_level = is_buf ? 0u : view->u.tex.last_level,
+            .format = view->format,
+            .first_layer = vp->cur_tex_first_layer,
+            .buf_offset = vp->cur_tex_buf_offset,
+            .buf_size = vp->cur_tex_buf_size,
+            .functions = handle ? ((const struct lp_texture_handle *)(uintptr_t)handle)->functions
+                                : NULL,
+         };
+         lp_jit_texture_from_pipe(&nv.jit, view);
+         /* Several views of one resource coexist. An entry is dropped when this
+          * capture repeats it, or when it is stale: the allocator recycles both
+          * the resource pointer and the storage address of a destroyed texture,
+          * so an entry pairing either with something else describes a texture
+          * that no longer exists. */
          for (unsigned i = 0; i < vp->n_views; ) {
-            if (vp->views[i].res == res || vp->views[i].base == base)
+            const struct vp_tex_view *e = &vp->views[i];
+            const bool stale = (e->res == res) != (e->base == base);
+            if (stale || vp_view_matches(e, nv.functions, &nv.jit))
                vp->views[i] = vp->views[--vp->n_views];
             else
                i++;
@@ -1353,13 +1389,7 @@ vp_create_texture_handle(struct pipe_context *pipe,
             }
          }
          if (vp->n_views < vp->views_cap) {
-            vp->views[vp->n_views++] = (struct vp_tex_view){
-               .base = base, .res = res, .target = view->target,
-               .layers = view->u.tex.last_layer - view->u.tex.first_layer + 1u,
-               .swizzle = vp->cur_tex_swizzle,
-               .first_level = view->u.tex.first_level,
-               .last_level = view->u.tex.last_level,
-            };
+            vp->views[vp->n_views++] = nv;
          }
       }
    }
@@ -1398,6 +1428,42 @@ vp_create_texture_handle(struct pipe_context *pipe,
    return handle;
 }
 
+/* Whether view `v` is the one a descriptor holding `functions` and `jit` was
+ * written from. */
+static bool
+vp_view_matches(const struct vp_tex_view *v, const void *functions,
+                const struct lp_jit_texture *jit)
+{
+   const unsigned l = jit->first_level < PIPE_MAX_TEXTURE_LEVELS ? jit->first_level : 0u;
+   return v->functions == functions && v->jit.base == jit->base &&
+          v->jit.width == jit->width && v->jit.height == jit->height &&
+          v->jit.depth == jit->depth && v->jit.first_level == jit->first_level &&
+          v->jit.last_level == jit->last_level &&
+          v->jit.mip_offsets[l] == jit->mip_offsets[l];
+}
+
+static const struct vp_tex_view *vp_find_view(const struct vp_context *vp, const void *base);
+
+/* The bound view's format, which may reinterpret its resource's. */
+static enum pipe_format
+vp_cur_tex_format(const struct vp_context *vp)
+{
+   return vp->cur_tex_format != PIPE_FORMAT_NONE ? vp->cur_tex_format : vp->cur_tex->format;
+}
+
+/* The view a sampled-image descriptor was written from: an exact match on what
+ * the descriptor holds, else -- a descriptor this context never captured -- the
+ * last view of the same storage. */
+static const struct vp_tex_view *
+vp_find_view_desc(const struct vp_context *vp, const struct lp_descriptor *d)
+{
+   for (unsigned i = 0; i < vp->n_views; i++) {
+      if (vp_view_matches(&vp->views[i], d->functions, &d->texture))
+         return &vp->views[i];
+   }
+   return d->texture.base ? vp_find_view(vp, d->texture.base) : NULL;
+}
+
 static const struct vp_tex_view *
 vp_find_view(const struct vp_context *vp, const void *base)
 {
@@ -1412,50 +1478,63 @@ vp_find_view(const struct vp_context *vp, const void *base)
  * set_sampler_views), so a shader with >1 bound texture would otherwise all
  * resolve to the last handle create_texture_handle captured. Read
  * lp_jit_texture.base (offset 0 of the sampled image's lp_descriptor) from the
- * bound blob at the FS's (cbuf_index, offset) and match it to a recorded
- * view, overriding cur_tex. On any miss (no bindless handle, unmapped blob,
- * unrecorded base) cur_tex is left as captured — the single-texture path. */
-static void
+ * bound blob at the (cbuf_index, offset) of the FS's TEX stage `stage` and
+ * match it to a recorded view, overriding cur_tex. On any miss (no bindless
+ * handle, unmapped blob, unrecorded base) cur_tex is left as it was and the
+ * result is false: the single-texture path falls back to the captured
+ * texture, a multi-stage draw cannot. */
+static bool
 vp_resolve_tex_from_desc(struct pipe_context *pipe, struct vp_context *vp,
-                         const struct vp_cso *fs)
+                         const struct vp_cso *fs, unsigned stage)
 {
    if (!fs || !fs->has_tex_desc)
-      return;
-   unsigned ci = fs->tex_desc_cbuf;
+      return false;
+   unsigned ci = fs->tex_desc_cbuf[stage];
+   const unsigned doff = fs->tex_desc_offset[stage];
    if (ci >= GFX_FS_DESC_SLOTS || !vp->fs_cbuf[ci])
-      return;
-   if (fs->tex_desc_offset + sizeof(const void *) > vp->fs_cbuf_sz[ci])
-      return;
+      return false;
+   if (doff + sizeof(const void *) > vp->fs_cbuf_sz[ci])
+      return false;
    struct pipe_transfer *xfer = NULL;
    const uint8_t *blob = pipe_buffer_map(pipe, vp->fs_cbuf[ci], PIPE_MAP_READ, &xfer);
    if (!blob)
-      return;
+      return false;
    struct lp_descriptor d;
-   const bool whole = fs->tex_desc_offset + sizeof d <= vp->fs_cbuf_sz[ci];
+   const bool whole = doff + sizeof d <= vp->fs_cbuf_sz[ci];
    memset(&d, 0, sizeof d);
-   memcpy(&d, blob + vp->fs_cbuf_off[ci] + fs->tex_desc_offset,
+   memcpy(&d, blob + vp->fs_cbuf_off[ci] + doff,
           whole ? sizeof d : sizeof(const void *));
    pipe_buffer_unmap(pipe, xfer);
-   const struct vp_tex_view *v = vp_find_view(vp, d.texture.base);
-   if (v) {
-      vp->cur_tex        = v->res;
-      vp->cur_tex_target = v->target;
-      vp->cur_tex_layers = v->layers;
-      vp->cur_tex_first_level = v->first_level;
-      vp->cur_tex_last_level  = v->last_level;
-      /* The view's component mapping and the descriptor's own sampler, not
-       * whichever were created last. */
-      vp->cur_tex_swizzle = v->swizzle;
-      if (whole && d.texture.sampler_index < vp->samplers_cap &&
-          vp->sampler_valid[d.texture.sampler_index]) {
-         vp->cur_sampler_desc = vp->samplers[d.texture.sampler_index];
-         vp_sampler_set_lod(&vp->cur_sampler_desc, d.sampler.min_lod,
-                            d.sampler.max_lod, d.sampler.lod_bias);
-         vp->cur_sampler_desc.mip_enable = (d.sampler.max_lod > 0.5f);
-         vp->cur_sampler_desc.border = vp_vx_border_rgba(d.sampler.border_color);
-         vp->cur_sampler = &vp->cur_sampler_desc;
-      }
+   const struct vp_tex_view *v = whole ? vp_find_view_desc(vp, &d)
+                                       : vp_find_view(vp, d.texture.base);
+   if (!v)
+      return false;
+   vp->cur_tex        = v->res;
+   vp->cur_tex_target = v->target;
+   vp->cur_tex_layers = v->layers;
+   vp->cur_tex_first_layer = v->first_layer;
+   vp->cur_tex_buf_offset = v->buf_offset;
+   vp->cur_tex_buf_size = v->buf_size;
+   vp->cur_tex_format = v->format;
+   vp->cur_tex_first_level = v->first_level;
+   vp->cur_tex_last_level  = v->last_level;
+   /* The view's component mapping and the descriptor's own sampler, not
+    * whichever were created last. */
+   vp->cur_tex_swizzle = v->swizzle;
+   if (whole && d.texture.sampler_index < vp->samplers_cap &&
+       vp->sampler_valid[d.texture.sampler_index]) {
+      vp->cur_sampler_desc = vp->samplers[d.texture.sampler_index];
+      vp_sampler_set_lod(&vp->cur_sampler_desc, d.sampler.min_lod,
+                         d.sampler.max_lod, d.sampler.lod_bias);
+      vp->cur_sampler_desc.mip_enable = (d.sampler.max_lod > 0.5f);
+      vp->cur_sampler_desc.border = vp_vx_border_rgba(d.sampler.border_color);
+      vp->cur_sampler = &vp->cur_sampler_desc;
+   } else if (vp->cur_sampler == &vp->cur_sampler_desc) {
+      /* The descriptor's own sampler is unknown; the one left from another
+       * stage's resolve is not this view's, the captured one is the fallback. */
+      vp->cur_sampler = &vp->cur_sampler_store;
    }
+   return true;
 }
 
 /* ---- graphics: vertex input ---------------------------------------- *
@@ -2762,8 +2841,8 @@ static uint32_t vp_vx_depth_func(unsigned pf);
  * clamped, over the identity LOD range. */
 static void
 vp_tex_params_init(struct vp_tex_params *tex, struct pipe_resource *res,
-                   unsigned view_target, unsigned view_layers, uint32_t swizzle,
-                   const struct vp_sampler_cso *smp)
+                   enum pipe_format format, unsigned view_target, unsigned view_layers,
+                   uint32_t swizzle, const struct vp_sampler_cso *smp)
 {
    memset(tex, 0, sizeof *tex);
    tex->width  = res->width0;
@@ -2772,6 +2851,12 @@ vp_tex_params_init(struct vp_tex_params *tex, struct pipe_resource *res,
    tex->min_filter = smp ? smp->min_filter : VX_TEX_FILTER_POINT;
    tex->wrap_u = smp ? smp->wrap_u : VX_TEX_WRAP_CLAMP;
    tex->wrap_v = smp ? smp->wrap_v : VX_TEX_WRAP_CLAMP;
+   /* A cube face is addressed clamped to its edge whatever the sampler says:
+    * Vulkan ignores the address modes of a cube sample. */
+   if (view_target == PIPE_TEXTURE_CUBE || view_target == PIPE_TEXTURE_CUBE_ARRAY) {
+      tex->wrap_u = VX_TEX_WRAP_CLAMP;
+      tex->wrap_v = VX_TEX_WRAP_CLAMP;
+   }
    tex->wrap_w = smp ? smp->wrap_w : VX_TEX_WRAP_CLAMP;
    tex->border = smp ? smp->border : 0u;
    /* sampler3D: depth-slice count drives the third-coordinate slice selection.
@@ -2796,10 +2881,51 @@ vp_tex_params_init(struct vp_tex_params *tex, struct pipe_resource *res,
    tex->lod_bias = smp ? smp->lod_bias : 0;
    /* sampler2DShadow: resolve the depth format + compare op so the SW sampler
     * reads real depth and compares against the shader's ref. */
-   tex->format = vp_vx_tex_format(res->format, NULL);
+   tex->format = vp_vx_tex_format(format, NULL);
    tex->compare_func = (smp && smp->compare_enable)
                           ? vp_vx_depth_func(smp->compare_func) : 0u;
    tex->swizzle = swizzle;
+}
+
+static bool vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
+                          struct pipe_resource *res, enum pipe_format src_format,
+                          uint32_t w, uint32_t h, uint32_t vx_format, uint32_t bpp,
+                          uint64_t *tex_dev, uint32_t mip_off[VX_TEX_LOD_MAX + 1],
+                          uint32_t *layer_stride_out, struct vp_tex_params *res_out);
+
+/* A texel-buffer view as a one-row texture: `size` bytes of the buffer from
+ * `offset`, in texels of `format`. Its mirror holds the whole buffer, so the view
+ * starts that many texels into it. */
+static bool
+vp_tex_buffer_view(struct pipe_context *pipe, struct vp_context *vp,
+                   struct pipe_resource *res, enum pipe_format format,
+                   uint32_t offset, uint32_t size, struct vp_tex_params *tp,
+                   uint64_t *tex_dev)
+{
+   const uint32_t blk = util_format_get_blocksize(format);
+   uint32_t bpp = 4;
+   (void)vp_vx_tex_format(format, &bpp);
+   if (!blk || !vp_tex_ensure(pipe, vp, res, format, res->width0 / blk, 1, tp->format, bpp,
+                              tex_dev, tp->mip_off, &tp->layer_stride, NULL))
+      return false;
+   *tex_dev += (uint64_t)(offset / blk) * bpp;
+   tp->width = size / blk;
+   tp->height = 1;
+   tp->depth = 0;
+   tp->levels = 1;
+   tp->mip_enable = false;
+   tp->min_lod = tp->max_lod = 0;
+   return true;
+}
+
+/* A view starting at array layer `first_layer`: its texels and its residency bits
+ * start that many layers in. */
+static void
+vp_tex_first_layer(struct vp_tex_params *tp, uint64_t *tex_dev, uint32_t first_layer)
+{
+   *tex_dev += (uint64_t)first_layer * tp->layer_stride;
+   for (uint32_t l = 0; l <= (uint32_t)VX_TEX_LOD_MAX; l++)
+      tp->res_level[l] += first_layer * tp->res_layer_bits;
 }
 
 /* Sampler-view level range: re-base the (view-independent) resident chain so the
@@ -2820,6 +2946,7 @@ vp_tex_rebase_level(struct vp_tex_params *tex, uint64_t *tex_dev, uint32_t base_
    uint32_t levels = (last_lvl > base_lvl) ? last_lvl - base_lvl : 0u;
    if (levels > (uint32_t)VX_TEX_LOD_MAX)
       levels = (uint32_t)VX_TEX_LOD_MAX;
+   tex->levels = levels + 1u;
    const uint32_t max_q = levels << VX_TEX_LOD_FRAC_BITS;
    if (tex->max_lod > max_q)
       tex->max_lod = max_q;
@@ -2833,11 +2960,107 @@ vp_tex_rebase_level(struct vp_tex_params *tex, uint64_t *tex_dev, uint32_t base_
       uint32_t src = (base_lvl + i <= (uint32_t)VX_TEX_LOD_MAX)
                    ? base_lvl + i : (uint32_t)VX_TEX_LOD_MAX;
       tex->mip_off[i] = tex->mip_off[src] - base_byte;
+      tex->res_level[i] = tex->res_level[src];
    }
    tex->width  = (tex->width  >> base_lvl) ? (tex->width  >> base_lvl) : 1u;
    tex->height = (tex->height >> base_lvl) ? (tex->height >> base_lvl) : 1u;
    if (tex->is_3d)
       tex->depth = (tex->depth >> base_lvl) ? (tex->depth >> base_lvl) : 1u;
+}
+
+/* The page residency of a sparse resource, one bit per sparse page, level by
+ * level within each layer: whether llvmpipe has memory bound under the page's
+ * first texel. Returned bytes are appended to the resource's mirror. */
+static uint8_t *
+vp_sparse_bitmap(struct pipe_resource *res, struct vp_tex_mirror *m, uint32_t *out_bytes)
+{
+   if (!(res->flags & PIPE_RESOURCE_FLAG_SPARSE))
+      return NULL;
+   const struct llvmpipe_resource *lpr = llvmpipe_resource(res);
+   if (!lpr->residency)
+      return NULL;
+   const bool is_3d = res->target == PIPE_TEXTURE_3D;
+   const unsigned dims = is_3d ? 3u : (res->target == PIPE_TEXTURE_1D ||
+                                       res->target == PIPE_TEXTURE_1D_ARRAY) ? 1u : 2u;
+   uint32_t pg[3], lg[3];
+   for (unsigned a = 0; a < 3; a++) {
+      pg[a] = util_format_get_tilesize(res->format, dims, MAX2(res->nr_samples, 1), a);
+      if (!pg[a])
+         pg[a] = 1;
+      lg[a] = util_logbase2(pg[a]);
+   }
+   const uint32_t last = MIN2(res->last_level, (unsigned)VX_TEX_LOD_MAX);
+   uint32_t bits = 0;
+   for (uint32_t l = 0; l <= last; l++) {
+      m->res_level[l] = bits;
+      const uint32_t w = u_minify(res->width0, l), h = u_minify(res->height0, l);
+      const uint32_t d = is_3d ? u_minify(res->depth0, l) : 1u;
+      bits += DIV_ROUND_UP(w, pg[0]) * DIV_ROUND_UP(h, pg[1]) * (is_3d ? DIV_ROUND_UP(d, pg[2]) : 1u);
+   }
+   for (uint32_t l = last + 1; l <= (uint32_t)VX_TEX_LOD_MAX; l++)
+      m->res_level[l] = m->res_level[last];
+   const uint32_t layers = is_3d ? 1u : MAX2(res->array_size, 1u);
+   m->res_layer_bits = bits;
+   m->res_page = lg[0] | (lg[1] << 8) | (lg[2] << 16);
+   const uint32_t bytes = DIV_ROUND_UP(bits * layers, 32u) * 4u;
+   uint32_t *bm = calloc(1, bytes ? bytes : 4u);
+   if (!bm)
+      return NULL;
+   for (uint32_t layer = 0; layer < layers; layer++) {
+      for (uint32_t l = 0; l <= last; l++) {
+         const uint32_t w = u_minify(res->width0, l), h = u_minify(res->height0, l);
+         const uint32_t d = is_3d ? u_minify(res->depth0, l) : 1u;
+         const uint32_t pw = DIV_ROUND_UP(w, pg[0]), ph = DIV_ROUND_UP(h, pg[1]);
+         const uint32_t pd = is_3d ? DIV_ROUND_UP(d, pg[2]) : 1u;
+         for (uint32_t bz = 0; bz < pd; bz++)
+            for (uint32_t by = 0; by < ph; by++)
+               for (uint32_t bx = 0; bx < pw; bx++) {
+                  const uint32_t off = llvmpipe_get_texel_offset(res, l, bx * pg[0], by * pg[1],
+                                                                 is_3d ? bz * pg[2] : layer);
+                  if (BITSET_TEST(lpr->residency, off / (64 * 1024))) {
+                     const uint32_t bit = layer * bits + m->res_level[l] +
+                                          (bz * ph + by) * pw + bx;
+                     bm[bit >> 5] |= 1u << (bit & 31u);
+                  }
+               }
+      }
+   }
+   *out_bytes = bytes;
+   return (uint8_t *)bm;
+}
+
+/* Append a sparse resource's residency bitmap to its mirror's texels. */
+static bool
+vp_sparse_append(struct pipe_resource *res, struct vp_tex_mirror *m, uint8_t **texbuf,
+                 size_t *bytes)
+{
+   uint32_t bm_bytes = 0;
+   uint8_t *bm = vp_sparse_bitmap(res, m, &bm_bytes);
+   if (!bm)
+      return true;
+   const size_t at = ALIGN(*bytes, 4);
+   uint8_t *nb = realloc(*texbuf, at + bm_bytes);
+   if (!nb) {
+      free(bm);
+      return false;
+   }
+   memcpy(nb + at, bm, bm_bytes);
+   free(bm);
+   *texbuf = nb;
+   *bytes = at + bm_bytes;
+   m->res_off = (uint32_t)at;
+   return true;
+}
+
+static void
+vp_tex_residency_out(const struct vp_tex_mirror *m, struct vp_tex_params *tp)
+{
+   if (!tp)
+      return;
+   tp->residency = m->res_off ? m->dev_addr + m->res_off : 0u;
+   tp->res_page = m->res_page;
+   tp->res_layer_bits = m->res_layer_bits;
+   memcpy(tp->res_level, m->res_level, sizeof tp->res_level);
 }
 
 /* Ensure a sampled texture is uploaded + resident. The mip chain is read back to
@@ -2848,21 +3071,23 @@ vp_tex_rebase_level(struct vp_tex_params *tex, uint64_t *tex_dev, uint32_t base_
  * texels. Returns the device address. */
 static bool
 vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
-              struct pipe_resource *res, uint32_t w, uint32_t h,
-              uint32_t vx_format, uint32_t bpp,
+              struct pipe_resource *res, enum pipe_format src_format,
+              uint32_t w, uint32_t h, uint32_t vx_format, uint32_t bpp,
               uint64_t *tex_dev, uint32_t mip_off[VX_TEX_LOD_MAX + 1],
-              uint32_t *layer_stride_out)
+              uint32_t *layer_stride_out, struct vp_tex_params *res_out)
 {
    struct vp_tex_mirror m;
-   if (vp_screen_tex_mirror_get(pipe->screen, res, vx_format, &m)) {
+   if (vp_screen_tex_mirror_get(pipe->screen, res, vx_format, src_format, &m)) {
       memcpy(mip_off, m.mip_off, sizeof(m.mip_off));
       *layer_stride_out = m.layer_stride;
       *tex_dev = m.dev_addr;
+      vp_tex_residency_out(&m, res_out);
       return true;
    }
    memset(&m, 0, sizeof m);
    m.res = res;
    m.vx_format = vx_format;
+   m.src_format = src_format;
    /* No host range means no write can ever invalidate the mirror, so it is
     * recorded stale and re-uploaded on every use rather than trusted. */
    m.dirty = !vp_resource_host_range(res, &m.host_base, &m.size);
@@ -2905,7 +3130,7 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
          level_off[l] = total;
          total += wl * hl * dl;
       }
-      const size_t bytes = (size_t)total * bpp;
+      size_t bytes = (size_t)total * bpp;
       uint8_t *texbuf = malloc(bytes);
       bool ok = texbuf != NULL && (is_raw || rowbuf != NULL);
       for (uint32_t l = 0; ok && l <= last; l++) {
@@ -2919,12 +3144,14 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
             if (!map) { ok = false; break; }
             uint8_t *dst = texbuf + ((size_t)level_off[l] + (size_t)z * wl * hl) * bpp;
             vp_decode_slice(dst, map, xfer->stride, wl, hl, bpp, is_raw,
-                            rowbuf, res->format);
+                            rowbuf, src_format);
             pipe_texture_unmap(pipe, xfer);
          }
       }
       for (uint32_t l = 0; l <= (uint32_t)VX_TEX_LOD_MAX; l++)
          mip_off[l] = level_off[l <= last ? l : last] * bpp;
+      if (ok)
+         ok = vp_sparse_append(res, &m, &texbuf, &bytes);
       if (ok)
          ok = vp_dev_upload(vp->dev, texbuf, bytes, &m.buf, &m.dev_addr);
       free(texbuf);
@@ -2932,6 +3159,37 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
       if (!ok) return false;
       m.layer_stride = 0u;   /* 3D derives per-level slice sizes from dims */
       memcpy(m.mip_off, mip_off, sizeof(m.mip_off));
+      if (!vp_screen_tex_mirror_put(pipe->screen, &m)) {
+         vx_buffer_release(m.buf);
+         return false;
+      }
+      *tex_dev = m.dev_addr;
+      *layer_stride_out = 0u;
+      vp_tex_residency_out(&m, res_out);
+      return true;
+   }
+
+   /* A texel buffer is one row of `w` texels, decoded from the whole buffer so
+    * every view of it shares the mirror; a view's offset is applied by its user. */
+   if (res->target == PIPE_BUFFER) {
+      const size_t bytes = (size_t)w * bpp;
+      uint8_t *texbuf = malloc(bytes ? bytes : 1u);
+      struct pipe_transfer *xfer = NULL;
+      const uint8_t *map = texbuf ? pipe_buffer_map(pipe, res, PIPE_MAP_READ, &xfer) : NULL;
+      bool ok = map != NULL && (is_raw || rowbuf != NULL);
+      if (ok)
+         vp_decode_slice(texbuf, map, res->width0, w, 1, bpp, is_raw, rowbuf, src_format);
+      if (map)
+         pipe_buffer_unmap(pipe, xfer);
+      if (ok)
+         ok = vp_dev_upload(vp->dev, texbuf, bytes, &m.buf, &m.dev_addr);
+      free(texbuf);
+      free(rowbuf);
+      if (!ok)
+         return false;
+      memset(mip_off, 0, sizeof(m.mip_off));
+      memset(m.mip_off, 0, sizeof(m.mip_off));
+      m.layer_stride = 0u;
       if (!vp_screen_tex_mirror_put(pipe->screen, &m)) {
          vx_buffer_release(m.buf);
          return false;
@@ -2965,7 +3223,7 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
          if (!map) { ok = false; break; }
          uint8_t *dst = lbase + (size_t)off_texels[l] * bpp;
          vp_decode_slice(dst, map, xfer->stride, wl, hl, bpp, is_raw,
-                         rowbuf, res->format);
+                         rowbuf, src_format);
          pipe_texture_unmap(pipe, xfer);
       }
    }
@@ -2973,9 +3231,11 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
    for (uint32_t l = 0; l <= (uint32_t)VX_TEX_LOD_MAX; l++)
       mip_off[l] = off_texels[l <= last ? l : last] * bpp;
 
+   size_t up_bytes = (size_t)layer_stride * layers;
    if (ok)
-      ok = vp_dev_upload(vp->dev, texbuf, (size_t)layer_stride * layers,
-                         &m.buf, &m.dev_addr);
+      ok = vp_sparse_append(res, &m, &texbuf, &up_bytes);
+   if (ok)
+      ok = vp_dev_upload(vp->dev, texbuf, up_bytes, &m.buf, &m.dev_addr);
    free(texbuf);
    free(rowbuf);
    if (!ok) return false;
@@ -2987,6 +3247,7 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
    }
    *tex_dev = m.dev_addr;
    *layer_stride_out = m.layer_stride;
+   vp_tex_residency_out(&m, res_out);
    return true;
 }
 
@@ -3019,15 +3280,15 @@ vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
          continue;
       struct lp_descriptor d;
       memcpy(&d, blob + off, sizeof d);
-      const struct vp_tex_view *v = d.texture.base ? vp_find_view(vp, d.texture.base)
-                                                   : NULL;
+      const struct vp_tex_view *v = d.texture.base ? vp_find_view_desc(vp, &d) : NULL;
       if (!v || !v->res->width0 || !v->res->height0)
          continue;
       struct pipe_resource *res = v->res;
-      if (util_format_is_pure_integer(res->format) &&
-          vp_vx_tex_format(res->format, NULL) == VX_TEX_FORMAT_A8R8G8B8) {
+      const enum pipe_format vfmt = v->format ? v->format : res->format;
+      if (util_format_is_pure_integer(vfmt) &&
+          vp_vx_tex_format(vfmt, NULL) == VX_TEX_FORMAT_A8R8G8B8) {
          mesa_logw("vortexpipe: bindless texture format %s has no device path",
-                   util_format_name(res->format));
+                   util_format_name(vfmt));
          goto fail;
       }
 
@@ -3044,17 +3305,29 @@ vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
          smp.border = vp_vx_border_rgba(d.sampler.border_color);
       }
       struct vp_tex_params tp;
-      vp_tex_params_init(&tp, res, v->target, v->layers, v->swizzle,
+      vp_tex_params_init(&tp, res, vfmt, v->target, v->layers, v->swizzle,
                          has_smp ? &smp : NULL);
       uint32_t bpp = 4;
-      (void)vp_vx_tex_format(res->format, &bpp);
+      (void)vp_vx_tex_format(vfmt, &bpp);
       uint64_t tex_dev = 0;
-      if (!vp_tex_ensure(pipe, vp, res, res->width0, res->height0, tp.format, bpp,
-                         &tex_dev, tp.mip_off, &tp.layer_stride)) {
-         mesa_loge("vortexpipe: bindless texture upload failed");
-         goto fail;
+      if (v->target == PIPE_BUFFER) {
+         const uint32_t blk = util_format_get_blocksize(vfmt);
+         if (!vp_tex_buffer_view(pipe, vp, res, vfmt,
+                                 (uint32_t)((const uint8_t *)d.texture.base -
+                                            (const uint8_t *)v->base),
+                                 d.texture.width * blk, &tp, &tex_dev)) {
+            mesa_loge("vortexpipe: texel buffer upload failed");
+            goto fail;
+         }
+      } else {
+         if (!vp_tex_ensure(pipe, vp, res, vfmt, res->width0, res->height0, tp.format, bpp,
+                            &tex_dev, tp.mip_off, &tp.layer_stride, &tp)) {
+            mesa_loge("vortexpipe: bindless texture upload failed");
+            goto fail;
+         }
+         vp_tex_rebase_level(&tp, &tex_dev, d.texture.first_level, d.texture.last_level);
+         vp_tex_first_layer(&tp, &tex_dev, v->first_layer);
       }
-      vp_tex_rebase_level(&tp, &tex_dev, d.texture.first_level, d.texture.last_level);
 
       if (n == cap) {
          cap = cap ? cap * 2 : 16;
@@ -4439,11 +4712,6 @@ vp_draw_vbo(struct pipe_context *pipe,
                    "compiled for SW texturing — skipping hardware RASTER+OM path");
          gfx_hw = false;
       }
-      /* NPOT textures cannot be addressed by the FF vx_tex4 unit (power-of-two
-       * only). A HW-TEX texture()/textureLod/textureBias FS routes an NPOT texture
-       * to its co-compiled SW sampler at runtime (the GFX_SW_TEX_FILTER_NPOT bit
-       * drives the same emit_tex branch a mipmapped sampler takes), so an
-       * NPOT-textured draw stays on the device path — no llvmpipe drop. */
       /* Viewport transform for the device front end. Gallium already reduced
        * the app's VkViewport to window-space scale/translate (captured in
        * set_viewport_states); forward slot 0 so the device setup maps
@@ -4620,39 +4888,50 @@ vp_draw_vbo(struct pipe_context *pipe,
             : VX_OM_DEPTH_FORMAT_D24S8;
          om.stencil_export = fs && fs->fs_writes_stencil && !fs->fs_early_tests;
 
-         /* gather the bound texture for TEX stage 0, if any. POT textures use
-          * the FF vx_tex4 unit; NPOT textures reach this point only on an FS
-          * compiled for sw_tex (gated above), where the SW sampler addresses
-          * them via width/height. Either way carry the real integer dims. */
-         struct vp_tex_params tex = { 0 };
-         bool tex_used = false;
-         uint32_t tw = 0, th = 0;
-         /* Select the per-draw sampled texture from the FS descriptor (multi-
-          * texture); no-op when the FS has no bindless handle. */
+         /* gather the bound textures, one per TEX stage the FS samples, with
+          * their real integer dims. Each stage is resolved from its own FS
+          * descriptor into the cur_tex state; stage 0 goes last, so that state
+          * ends on it. Only a single-stage FS may fall back to the captured
+          * texture when its descriptor does not resolve: with two, the state
+          * left behind is the other stage's, so the draw cannot stay on the
+          * device. */
+         struct vp_tex_params tex[VX_TEX_STAGE_COUNT];
+         memset(tex, 0, sizeof tex);
+         uint32_t tws[VX_TEX_STAGE_COUNT] = { 0 }, ths[VX_TEX_STAGE_COUNT] = { 0 };
          const bool fs_samples = fs && fs->fs_uses_tex;
-         if (fs_samples) {
-            vp_resolve_tex_from_desc(pipe, vp, fs);
-         }
-         /* An integer texture this driver cannot carry must leave the device path
-          * before the upload: util_format_read_4ub has no 8-unorm unpack for a
-          * pure-integer format and would call through a NULL pointer. The test sits
-          * after the per-draw resolve so it sees the texture this draw samples. */
-         if (fs_samples && vp->cur_tex &&
-             util_format_is_pure_integer(vp->cur_tex->format) &&
-             vp_vx_tex_format(vp->cur_tex->format, NULL) == VX_TEX_FORMAT_A8R8G8B8) {
-            vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-            if (ibuf)  vx_buffer_release(ibuf);
-            why = VP_CPU_TEXTURE;
-            goto llvmpipe;
-         }
-         if (fs_samples && vp->cur_tex) {
-            tw = vp->cur_tex->width0;
-            th = vp->cur_tex->height0;
-            if (tw && th) {
-               vp_tex_params_init(&tex, vp->cur_tex, vp->cur_tex_target,
-                                  vp->cur_tex_layers, vp->cur_tex_swizzle,
-                                  vp->cur_sampler);
-               tex_used = true;
+         const unsigned num_stages = (fs_samples && fs->num_tex_stages) ? fs->num_tex_stages : 1u;
+         unsigned num_tex = 0;
+         for (int s = (int)num_stages - 1; s >= 0; --s) {
+            if (fs_samples && !vp_resolve_tex_from_desc(pipe, vp, fs, (unsigned)s) &&
+                num_stages > 1) {
+               vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
+               if (ibuf)  vx_buffer_release(ibuf);
+               why = VP_CPU_TEXTURE;
+               goto llvmpipe;
+            }
+            /* An integer texture this driver cannot carry must leave the device
+             * path before the upload: util_format_read_4ub has no 8-unorm unpack
+             * for a pure-integer format and would call through a NULL pointer.
+             * The test sits after the per-draw resolve so it sees the texture
+             * this draw samples. */
+            if (fs_samples && vp->cur_tex &&
+                util_format_is_pure_integer(vp_cur_tex_format(vp)) &&
+                vp_vx_tex_format(vp_cur_tex_format(vp), NULL) == VX_TEX_FORMAT_A8R8G8B8) {
+               vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
+               if (ibuf)  vx_buffer_release(ibuf);
+               why = VP_CPU_TEXTURE;
+               goto llvmpipe;
+            }
+            if (fs_samples && vp->cur_tex) {
+               tws[s] = vp->cur_tex->width0;
+               ths[s] = vp->cur_tex->height0;
+               if (tws[s] && ths[s]) {
+                  vp_tex_params_init(&tex[s], vp->cur_tex, vp_cur_tex_format(vp),
+                                     vp->cur_tex_target, vp->cur_tex_layers,
+                                     vp->cur_tex_swizzle, vp->cur_sampler);
+                  if (s == 0)
+                     num_tex = num_stages;
+               }
             }
          }
 
@@ -4670,22 +4949,36 @@ vp_draw_vbo(struct pipe_context *pipe,
          /* Resident colour/depth (cleared/initialised once per pass) + resident
           * texture: the OM renders straight into the device buffers, no per-draw
           * framebuffer round-trip or texture re-upload. */
-         uint64_t color_dev = 0, depth_dev = 0, tex_dev = 0;
+         uint64_t color_dev = 0, depth_dev = 0;
+         uint64_t tex_dev[VX_TEX_STAGE_COUNT] = { 0 };
          bool drew = vp_fb_ensure(pipe, vp, w, h, first_layer, &om,
                                   &color_dev, &depth_dev);
-         if (drew && tex_used) {
+         for (int s = (int)num_tex - 1; drew && s >= 0; --s) {
+            if (num_tex > 1)
+               drew = vp_resolve_tex_from_desc(pipe, vp, fs, (unsigned)s);
+            if (!drew)
+               break;
             uint32_t tex_bpp = 4;
-            (void)vp_vx_tex_format(vp->cur_tex->format, &tex_bpp);
-            drew = vp_tex_ensure(pipe, vp, vp->cur_tex, tw, th, tex.format,
-                                 tex_bpp, &tex_dev, tex.mip_off, &tex.layer_stride);
-            /* Sampler-view baseMipLevel: re-base the (view-independent) resident
-             * chain so the shader's level 0 is resource level N. Offset the base to
-             * level N, make mip_off relative to it (level i -> resource level N+i),
-             * and report the base-level dims. Both the SW sampler and the HW TEX
-             * DCRs read these, so the two paths stay consistent. */
-            if (drew)
-               vp_tex_rebase_level(&tex, &tex_dev, vp->cur_tex_first_level,
-                                   vp->cur_tex_last_level);
+            (void)vp_vx_tex_format(vp_cur_tex_format(vp), &tex_bpp);
+            if (vp->cur_tex_target == PIPE_BUFFER) {
+               drew = vp_tex_buffer_view(pipe, vp, vp->cur_tex, vp_cur_tex_format(vp),
+                                         vp->cur_tex_buf_offset, vp->cur_tex_buf_size,
+                                         &tex[s], &tex_dev[s]);
+            } else {
+               drew = vp_tex_ensure(pipe, vp, vp->cur_tex, vp_cur_tex_format(vp), tws[s], ths[s],
+                                    tex[s].format, tex_bpp, &tex_dev[s], tex[s].mip_off,
+                                    &tex[s].layer_stride, &tex[s]);
+               /* Sampler-view baseMipLevel: re-base the (view-independent) resident
+                * chain so the shader's level 0 is resource level N. Offset the base
+                * to level N, make mip_off relative to it (level i -> resource level
+                * N+i), and report the base-level dims. Both the SW sampler and the
+                * HW TEX DCRs read these, so the two paths stay consistent. */
+               if (drew) {
+                  vp_tex_rebase_level(&tex[s], &tex_dev[s], vp->cur_tex_first_level,
+                                      vp->cur_tex_last_level);
+                  vp_tex_first_layer(&tex[s], &tex_dev[s], vp->cur_tex_first_layer);
+               }
+            }
          }
 
          /* A draw whose FS writes >1 colour output AND targets >1 bound
@@ -4787,6 +5080,14 @@ vp_draw_vbo(struct pipe_context *pipe,
             if (!m) { vscbxfer[i] = NULL; continue; }
             vs_consts.data[i] = (const uint8_t *)m + vp->vs_cbuf_off[i];
             vs_consts.size[i] = vp->vs_cbuf_sz[i];
+            if (vs->vs_uses_tex && drew &&
+                !vp_build_tex_heap(pipe, vp, vs->descs, vs->num_descs, (int)i,
+                                   vs_consts.data[i], vs_consts.size[i],
+                                   &vs_consts.heap[i])) {
+               mesa_loge("vortexpipe: vertex shader textures could not be made "
+                         "resident");
+               drew = false;
+            }
          }
          if (drew) {
             /* Claim the fixed FS device address for this variant, releasing
@@ -4837,8 +5138,7 @@ vp_draw_vbo(struct pipe_context *pipe,
                                                                       : NULL,
                                      index_dev,
                                      color_dev, depth_dev, w, h, &om,
-                                     tex_used ? tex_dev : 0,
-                                     tex_used ? &tex : NULL,
+                                     num_tex, tex_dev, tex,
                                      &rs, vmask ? v : 0u, drawid_offset,
                                      info->index_size ? draws[0].index_bias
                                                       : (int32_t)draws[0].start,
@@ -4863,6 +5163,10 @@ vp_draw_vbo(struct pipe_context *pipe,
          }
          for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++)
             if (vscbxfer[i]) pipe_buffer_unmap(pipe, vscbxfer[i]);
+         for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
+            free((void *)vs_consts.heap[i].slot);
+            free((void *)vs_consts.heap[i].entries);
+         }
          if (drew) {
             vp->rfb_dirty = true;   /* device colour ahead of the resource */
             vp->rfb_zdirty |= om.depth_test && om.depth_write;
@@ -4870,9 +5174,9 @@ vp_draw_vbo(struct pipe_context *pipe,
             vp->draws_device++;
             vp_dbg("vortexpipe: draw_vbo -> Vortex VS+RASTER+OM (one OP_DRAW) "
                    "(%u verts x %u instances from %u, %ux%u, depth_test=%d, early_tests=%d, "
-                   "earlyz=%d, textured=%d)",
+                   "earlyz=%d, textures=%u)",
                    count, info->instance_count, info->start_instance, w, h,
-                   om.depth_test, om.early_tests, om.earlyz_safe, tex_used);
+                   om.depth_test, om.early_tests, om.earlyz_safe, num_tex);
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
             if (ibuf) vx_buffer_release(ibuf);
             return;
@@ -5868,14 +6172,15 @@ vp_blit_device(struct pipe_context *pipe, struct vp_context *vp,
                                ? VX_TEX_FILTER_BILINEAR : VX_TEX_FILTER_POINT;
    smp.wrap_u = smp.wrap_v = smp.wrap_w = VX_TEX_WRAP_CLAMP;
    struct vp_tex_params tp;
-   vp_tex_params_init(&tp, src, src->target, src->array_size ? src->array_size : 1u,
+   vp_tex_params_init(&tp, src, info->src.format, src->target,
+                      src->array_size ? src->array_size : 1u,
                       0x688u /* identity swizzle */, &smp);
    tp.format = vp_vx_tex_format(info->src.format, NULL);
    uint32_t sbpp = 4;
    (void)vp_vx_tex_format(src->format, &sbpp);
    uint64_t tex_dev = 0;
-   if (!vp_tex_ensure(pipe, vp, src, src->width0, src->height0, tp.format, sbpp,
-                      &tex_dev, tp.mip_off, &tp.layer_stride))
+   if (!vp_tex_ensure(pipe, vp, src, src->format, src->width0, src->height0, tp.format, sbpp,
+                      &tex_dev, tp.mip_off, &tp.layer_stride, NULL))
       return false;
    vp_tex_rebase_level(&tp, &tex_dev, info->src.level, info->src.level);
    gfx_sw_texstate_t ts;

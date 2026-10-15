@@ -173,7 +173,10 @@ vp_screen_resident_dirty_mapped(struct pipe_screen *screen)
       vps->resident[i].dirty = true;
    }
    for (unsigned i = 0; i < vps->n_tex_mirror; i++) {
-      if (vps->tex_mirror[i].res->bind & PIPE_BIND_LINEAR)
+      /* A sparse image's residency changes with its page bindings, which
+       * reach llvmpipe without a gallium call here. */
+      if ((vps->tex_mirror[i].res->bind & PIPE_BIND_LINEAR) ||
+          (vps->tex_mirror[i].res->flags & PIPE_RESOURCE_FLAG_SPARSE))
          vps->tex_mirror[i].dirty = true;
    }
    simple_mtx_unlock(&vps->resident_lock);
@@ -264,14 +267,15 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
 
 bool
 vp_screen_tex_mirror_get(struct pipe_screen *screen, struct pipe_resource *res,
-                         uint32_t vx_format, struct vp_tex_mirror *out)
+                         uint32_t vx_format, enum pipe_format src_format,
+                         struct vp_tex_mirror *out)
 {
    struct vp_screen *vps = vp_reg_get(screen);
    bool hit = false;
    simple_mtx_lock(&vps->resident_lock);
    for (unsigned i = 0; i < vps->n_tex_mirror; i++) {
       const struct vp_tex_mirror *m = &vps->tex_mirror[i];
-      if (m->res == res && m->vx_format == vx_format) {
+      if (m->res == res && m->vx_format == vx_format && m->src_format == src_format) {
          if (!m->dirty) {
             *out = *m;
             hit = true;
@@ -290,7 +294,8 @@ vp_screen_tex_mirror_put(struct pipe_screen *screen, const struct vp_tex_mirror 
    simple_mtx_lock(&vps->resident_lock);
    for (unsigned i = 0; i < vps->n_tex_mirror; i++) {
       struct vp_tex_mirror *e = &vps->tex_mirror[i];
-      if (e->res == m->res && e->vx_format == m->vx_format) {
+      if (e->res == m->res && e->vx_format == m->vx_format &&
+          e->src_format == m->src_format) {
          if (e->buf != m->buf)
             vx_buffer_release(e->buf);
          *e = *m;

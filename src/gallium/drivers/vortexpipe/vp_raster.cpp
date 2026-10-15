@@ -108,14 +108,11 @@ vp_log2u(uint32_t n)
 /* The resident SW-sampler descriptor for one texture view under one sampler.
  * Descriptor-only filter bits (the shader reads them; they never reach the HW
  * TEX_FILTER DCR): mag tap (bit0, from tex->filter), min tap (bit3), mip-linear
- * (bit1), mip-enable (bit2), NPOT (bit4) and extended format (bit5). A mipmapped,
- * non-power-of-two OR extended-format sampler routes to the SW sampler, which
- * resolves min-vs-mag per sample from these, addresses NPOT by width/height, and
- * decodes the extended formats the FF unit has neither a decoder nor a texel
- * stride for. The mip-0 integer dims are carried so the SW sampler can address
- * NPOT textures; POT textures leave width==1<<logdim so it keeps the bit-exact
- * shift path. Depth formats carry the real VX format so the SW sampler reads and
- * compares raw depth; colour textures stay A8R8G8B8. */
+ * (bit1), mip-enable (bit2) and extended format (bit5). An extended-format
+ * sampler routes to the SW sampler, which decodes the formats the FF unit has
+ * neither a decoder nor a texel stride for. The mip-0 integer dims address any
+ * size, power of two or not, on both. Depth formats carry the real VX format so
+ * the SW sampler reads and compares raw depth; colour textures stay A8R8G8B8. */
 extern "C" void
 vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev, const struct vp_tex_params *tex)
 {
@@ -133,13 +130,15 @@ vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev, const struct vp_tex_pa
    ts->lod_bias = tex->lod_bias;
    ts->depth    = tex->depth;
    ts->wrap_w   = tex->wrap_w;
-   const bool tex_pot = tex->width && tex->height
-      && !(tex->width & (tex->width - 1u)) && !(tex->height & (tex->height - 1u));
+   ts->levels   = tex->levels ? tex->levels : 1u;
+   ts->residency = tex->residency;
+   ts->res_page = tex->res_page;
+   ts->res_layer_bits = tex->res_layer_bits;
+   memcpy(ts->res_level, tex->res_level, sizeof ts->res_level);
    ts->filter = tex->filter
       | (tex->min_filter == VX_TEX_FILTER_BILINEAR ? GFX_SW_TEX_FILTER_MIN_BILINEAR : 0u)
       | (tex->mip_linear ? VX_TEX_FILTER_MIP_LINEAR : 0u)
       | (tex->mip_enable ? GFX_SW_TEX_FILTER_MIP_ENABLE : 0u)
-      | (tex_pot ? 0u : GFX_SW_TEX_FILTER_NPOT)
       | (ts->format > (uint32_t)VX_TEX_FORMAT_FF_MAX ? GFX_SW_TEX_FILTER_EXT_FORMAT : 0u);
    ts->wrap   = (tex->wrap_v << 16) | tex->wrap_u;
    ts->border = tex->border;
@@ -787,7 +786,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                uint64_t color_dev, uint64_t depth_dev,
                uint32_t width, uint32_t height,
                const struct vp_om_params *om,
-               uint64_t tex_dev, const struct vp_tex_params *tex,
+               uint32_t num_tex, const uint64_t *tex_dev, const struct vp_tex_params *tex,
                const struct vp_rast_state *rs, uint32_t view_index,
                uint32_t draw_id, int32_t first_vertex_param,
                bool sw_tex, bool sw_om, bool sw_raster,
@@ -898,6 +897,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
     * own table, handed to it in VP_ARG_DESC. */
    vx_buffer_h vs_desc_buf = NULL;
    vx_buffer_h vs_cbuf_bufs[GFX_FS_DESC_SLOTS] = { NULL };
+   vx_buffer_h vs_heap_bufs[GFX_FS_DESC_SLOTS] = { NULL };  /* per-set bindless texture heap */
    vx_buffer_h vs_res_bufs[VP_MAX_DESCS] = { NULL };
    uint8_t    *vs_desc_stage[GFX_FS_DESC_SLOTS] = { NULL };
    vx_buffer_h mrtbuf = NULL;                          /* gfx_sw_omcolor_t[] */
@@ -1297,25 +1297,24 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                "vx_enqueue_write(fs_desc)");
       argblk[GFX_FS_ARG_DESC] = fs_desc_dev;
 
-      /* SW sampler: build the resident texture descriptor and hand the FS its
-       * device address (arg[1]). The FS (compiled with sw_tex) then samples via
-       * gfx_tex_sample_sw over the LSU instead of the FF TEX unit. The descriptor
-       * outlives vx_enqueue_draw / vx_queue_finish (declared in this scope). */
-      /* Build the resident descriptor whenever a texture is bound, not only for
-       * sw_tex: the HW-tex FS reads logdim from it to compute the mip LOD
-       * (vx_tex_auto_lod), since the TEX DCRs are host-write-only. The SW sampler
-       * additionally consumes format/filter/wrap/mip_off/base from it. */
-      gfx_sw_texstate_t texstate{};
-      if (tex_dev && tex) {
-         vp_texstate_fill(&texstate, tex_dev, tex);
+      /* The resident texture descriptors, one per TEX stage in stage order: the
+       * FS reaches stage s at arg[1] + s * sizeof(gfx_sw_texstate_t). Built
+       * whenever a texture is bound, not only for sw_tex: every FS resolves its
+       * level and tap from the dims, LOD clamps and filter word they hold (the
+       * TEX DCRs are host-write-only), and its software arm samples from them.
+       * They outlive vx_enqueue_draw / vx_queue_finish (declared in this scope). */
+      gfx_sw_texstate_t texstate[VX_TEX_STAGE_COUNT]{};
+      if (num_tex) {
+         for (uint32_t s = 0; s < num_tex; ++s)
+            vp_texstate_fill(&texstate[s], tex_dev[s], &tex[s]);
          if (!pool->texstate_buf) {
-            VP_CHECK(vx_buffer_create(dev, sizeof(gfx_sw_texstate_t), 0,
+            VP_CHECK(vx_buffer_create(dev, sizeof(texstate), 0,
                                       &pool->texstate_buf), "vx_buffer_create(texstate)");
             VP_CHECK(vx_buffer_address(pool->texstate_buf, &pool->texstate_dev),
                      "vx_buffer_address(texstate)");
          }
-         VP_CHECK(vx_enqueue_write(q, pool->texstate_buf, 0, &texstate,
-                                   sizeof(texstate), 0, NULL, NULL),
+         VP_CHECK(vx_enqueue_write(q, pool->texstate_buf, 0, texstate,
+                                   num_tex * sizeof(gfx_sw_texstate_t), 0, NULL, NULL),
                   "vx_enqueue_write(texstate)");
          argblk[1] = pool->texstate_dev;
       }
@@ -1492,6 +1491,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                  vs_consts->descs[d].kind == VP_DESC_IMAGE ||
                  vs_consts->descs[d].kind == VP_DESC_AS) &&
                 vs_consts->descs[d].cbuf_index == i) { has_desc = true; break; }
+         if (vs_consts->heap[i].count)
+            has_desc = true;
          if (has_desc) {
             vs_desc_stage[i] = (uint8_t *)malloc(vs_consts->size[i]);
             if (!vs_desc_stage[i]) { mesa_loge("vortexpipe: raster: vs desc OOM"); goto done; }
@@ -1597,6 +1598,22 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                   wb[n_wb].off  = 0;
                   wb[n_wb].size = rsz;
                   n_wb++;
+               }
+            }
+            const struct vp_tex_heap &heap = vs_consts->heap[i];
+            if (heap.count) {
+               const uint32_t hbytes = heap.count * (uint32_t)sizeof(gfx_sw_texstate_t);
+               uint64_t heap_dev = 0;
+               VP_CHECK(vx_buffer_create(dev, hbytes, 0, &vs_heap_bufs[i]),
+                        "vx_buffer_create(vs tex heap)");
+               VP_CHECK(vx_buffer_address(vs_heap_bufs[i], &heap_dev),
+                        "vx_buffer_address(vs tex heap)");
+               VP_CHECK(vx_enqueue_write(q, vs_heap_bufs[i], 0, heap.entries, hbytes,
+                                         0, NULL, NULL),
+                        "vx_enqueue_write(vs tex heap)");
+               for (uint32_t k = 0; k < heap.count; k++) {
+                  const uint64_t a = heap_dev + (uint64_t)k * sizeof(gfx_sw_texstate_t);
+                  memcpy(vs_desc_stage[i] + heap.slot[k], &a, sizeof a);
                }
             }
             upload = vs_desc_stage[i];
@@ -1817,30 +1834,33 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       DCRW(VX_DCR_OM_APERTURE_DEPTH_ONLY,   depth_only ? 1u : 0u);
       }
 
-      /* TEX unit (stage 0): the texels are residency-cached at tex_dev (A8R8G8B8
-       * for the FF formats this path serves); program the sampler. Untextured
-       * draws (tex_dev==0) leave TEX state alone. SW-textured draws (sw_tex)
-       * skip the FF TEX config —
-       * the FS samples in software from the resident descriptor (argblk[1]). */
-      if (tex_dev && tex && !sw_tex) {
-         uint32_t logw = vp_log2u(tex->width);
-         uint32_t logh = vp_log2u(tex->height);
-         DCRW(VX_DCR_TEX_STAGE,        0);
-         DCRW(VX_DCR_TEX_LOGDIM,       (logh << 16) | logw);
+      /* TEX unit, one DCR bank per stage the FS samples: the texels are
+       * residency-cached at tex_dev[s] (A8R8G8B8 for the FF formats this path
+       * serves). SW-textured draws (sw_tex) skip the FF TEX config -- the FS
+       * samples in software from the resident descriptors (argblk[1]). */
+      for (uint32_t s = 0; s < num_tex && !sw_tex; ++s) {
+         const struct vp_tex_params *ts = &tex[s];
+         DCRW(VX_DCR_TEX_STAGE,        s);
+         DCRW(VX_DCR_TEX_DIM,          (ts->height << 16) | ts->width);
          DCRW(VX_DCR_TEX_FORMAT,       VX_TEX_FORMAT_A8R8G8B8);
-         DCRW(VX_DCR_TEX_FILTER,       tex->filter);
-         DCRW(VX_DCR_TEX_WRAP,         (tex->wrap_v << 16) | tex->wrap_u);
+         DCRW(VX_DCR_TEX_FILTER,       ts->filter);
+         DCRW(VX_DCR_TEX_WRAP,         (ts->wrap_v << 16) | ts->wrap_u);
          /* The colour a tap outside [0,1) resolves to under WRAP_BORDER. The
           * unit substitutes it after the format decode, so it is already in the
           * decoded ARGB8888 the blend works in. Written unconditionally: it is
           * read only for a border wrap, and a stale value under any other wrap
           * would be a state leak between draws. */
-         DCRW(VX_DCR_TEX_BORDER,       tex->border);
-         DCRW(VX_DCR_TEX_ADDR,         (uint32_t)(tex_dev / 64));
+         DCRW(VX_DCR_TEX_BORDER,       ts->border);
+         /* The unit's base is 64-byte granular, while a view's first level or
+          * layer can start anywhere in the resident chain: the remainder rides
+          * in every level's offset, which the unit adds after the layer. */
+         const uint32_t base_rem = (uint32_t)(tex_dev[s] & 63u);
+         DCRW(VX_DCR_TEX_ADDR,         (uint32_t)(tex_dev[s] / 64));
+         DCRW(VX_DCR_TEX_LAYER_STRIDE, ts->layer_stride);
          /* Per-LOD mip byte offsets: the TEX unit indexes mipoff[selected lod]
           * (VX_tex_core) to reach that level's texels within the resident base. */
          for (uint32_t j = 0; j <= (uint32_t)VX_TEX_LOD_MAX; ++j)
-            DCRW(VX_DCR_TEX_MIPOFF_BASE + j, tex->mip_off[j]);
+            DCRW(VX_DCR_TEX_MIPOFF_BASE + j, ts->mip_off[j] + base_rem);
       }
 
       LAUNCH(&fli);
@@ -1888,6 +1908,8 @@ done:
       if (b) vx_buffer_release(b);
    if (vs_desc_buf) vx_buffer_release(vs_desc_buf);
    for (vx_buffer_h b : vs_cbuf_bufs)
+      if (b) vx_buffer_release(b);
+   for (vx_buffer_h b : vs_heap_bufs)
       if (b) vx_buffer_release(b);
    for (vx_buffer_h b : vs_res_bufs)
       if (b) vx_buffer_release(b);

@@ -172,12 +172,10 @@ struct vp_mrt_params {
    uint32_t color_format[GFX_OM_MAX_RT];     /* VX_OM_COLOR_FORMAT_* */
 };
 
-/* The texture bound for a draw -- mip 0 dims + the sampler's filter/wrap.
- * POT dims use the FF vx_tex4 unit; NPOT dims are sampled by the SW path
- * (multiply addressing). The texels themselves are uploaded +
- * kept device-resident by the caller (vp_context texture residency) and passed
- * to vp_raster_draw as a device address; a zero tex_dev means an untextured
- * draw (the params are then ignored). */
+/* The texture bound to one TEX stage for a draw -- mip 0 dims + the sampler's
+ * filter/wrap. The texels themselves are uploaded + kept device-resident by the
+ * caller (vp_context texture residency) and passed to vp_raster_draw as a device
+ * address; num_tex == 0 means an untextured draw. */
 struct vp_tex_params {
    uint32_t    width;
    uint32_t    height;
@@ -199,6 +197,12 @@ struct vp_tex_params {
    bool        is_3d;       /* depth counts 3D slices (minified per level), not layers */
    uint32_t    wrap_w;      /* VX_TEX_WRAP_* for the 3D depth (r) axis */
    uint32_t    border;      /* CLAMP_TO_BORDER colour, ARGB8888 */
+   uint32_t    levels;      /* mip levels the view exposes */
+   /* Sparse page residency (see gfx_sw_texstate_t); residency 0 = fully resident. */
+   uint64_t    residency;
+   uint32_t    res_page;
+   uint32_t    res_layer_bits;
+   uint32_t    res_level[VX_TEX_LOD_MAX + 1];
 };
 
 /* Build the resident SW-sampler descriptor for a texture whose (rebased) chain
@@ -246,8 +250,9 @@ void vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev,
 /* color_dev / depth_dev are the device addresses of the render-pass-resident
  * colour + depth buffers (vp_context framebuffer residency): the OM renders
  * straight into them — no per-draw colour upload / readback, no per-draw depth
- * clear (the caller clears/initialises them once per pass). tex_dev is the
- * resident texture buffer (0 = untextured). */
+ * clear (the caller clears/initialises them once per pass). tex_dev[s] and
+ * tex[s] are the resident texture and sampler state of TEX stage s, for the
+ * num_tex stages the FS samples (0 = untextured). */
 bool vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                     struct vp_raster_pool *pool,
                     const void *vs_vxbin, size_t vs_vxbin_size,
@@ -262,7 +267,8 @@ bool vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                     uint64_t color_dev, uint64_t depth_dev,
                     uint32_t width, uint32_t height,
                     const struct vp_om_params *om,
-                    uint64_t tex_dev, const struct vp_tex_params *tex,
+                    uint32_t num_tex, const uint64_t *tex_dev,
+                    const struct vp_tex_params *tex,
                     const struct vp_rast_state *rs, uint32_t view_index,
                     uint32_t draw_id, int32_t first_vertex_param,
                     bool sw_tex, bool sw_om, bool sw_raster,

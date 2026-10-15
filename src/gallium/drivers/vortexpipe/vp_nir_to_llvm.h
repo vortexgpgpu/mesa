@@ -269,9 +269,10 @@ bool vp_nir_uses_tex(struct nir_shader *nir);
 /* True when the shader calls the gfx_sw ABI: a texture instruction, or a load
  * from an image of unknown format. */
 bool vp_nir_uses_sw_abi(struct nir_shader *nir);
-/* True when a fragment shader samples more than one texture, so each texture op
- * goes through its own bindless SW-sampler descriptor (the draw builds a heap). */
-bool vp_nir_fs_bindless_tex(struct nir_shader *nir);
+/* The fragment shader's texture descriptors as TEX stages (cbufs/offs hold
+ * VX_TEX_STAGE_COUNT entries), or -1 when it samples bindlessly through its own
+ * SW-sampler descriptors (the draw builds a heap). */
+int vp_nir_fs_tex_stages(struct nir_shader *nir, unsigned *cbufs, unsigned *offs);
 /* True when the shader accesses global memory through a buffer device address. */
 bool vp_nir_uses_global(struct nir_shader *nir);
 

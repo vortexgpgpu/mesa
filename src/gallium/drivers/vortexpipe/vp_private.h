@@ -28,6 +28,7 @@
 #include "VX_types.h"            /* VX_TEX_LOD_MAX */
 #include "vp_nir_to_llvm.h"      /* struct vp_vs_layout */
 #include "gfx_fs_desc_abi.h"     /* GFX_OM_MAX_RT */
+#include "gallivm/lp_bld_jit_types.h" /* struct lp_jit_texture */
 
 /* vp_raster.cpp is C++; the declarations below are defined in C translation
  * units, so their linkage has to be spelled out or the C++ caller looks for a
@@ -149,19 +150,29 @@ struct vp_resident {
 struct vp_tex_mirror {
    struct pipe_resource *res;
    uint32_t              vx_format;
+   /* The format the texels are read as: a view may reinterpret its resource,
+    * and two source formats can decode to the same device format. */
+   enum pipe_format      src_format;
    const uint8_t        *host_base;
    uint32_t              size;
    vx_buffer_h           buf;
    uint64_t              dev_addr;
    uint32_t              mip_off[VX_TEX_LOD_MAX + 1];
    uint32_t              layer_stride;
+   /* A sparse resource's page residency bitmap follows its texels in `buf`, at
+    * res_off bytes (0 = none); see gfx_sw_texstate_t for the other fields. */
+   uint32_t              res_off;
+   uint32_t              res_page;
+   uint32_t              res_layer_bits;
+   uint32_t              res_level[VX_TEX_LOD_MAX + 1];
    bool                  dirty;
 };
 
 /* Copy out the clean mirror of `res` converted to `vx_format`. False when there
  * is none or it is stale, and the caller must upload and vp_screen_tex_mirror_put. */
 bool vp_screen_tex_mirror_get(struct pipe_screen *screen, struct pipe_resource *res,
-                              uint32_t vx_format, struct vp_tex_mirror *out);
+                              uint32_t vx_format, enum pipe_format src_format,
+                              struct vp_tex_mirror *out);
 
 /* Record a freshly uploaded mirror, taking ownership of its buffer and releasing
  * the one it replaces. */
@@ -323,20 +334,28 @@ struct vp_cso {
    bool            bindless_tex;
    /* The kernel dereferences buffer device addresses (global memory). */
    bool            uses_global;
-   /* Fragment TEX-stage-0 texture descriptor location: the (cbuf_index, byte
-    * offset) of the sampled image's lp_descriptor within its descriptor-set
-    * blob, from the tex instruction's nir_tex_src_texture_handle. Lets the draw
-    * pick the *actually sampled* texture per draw (lp_jit_texture.base at +0),
-    * instead of the last-created handle. has_tex_desc=false ⇒ fall back to the
-    * captured cur_tex (single-texture shaders / no bindless handle). */
+   /* Fragment texture descriptor locations, per TEX stage (tex_desc_cbuf/
+    * tex_desc_offset): the (cbuf_index, byte offset) of each sampled image's
+    * lp_descriptor within its descriptor-set blob, from the tex instruction's
+    * nir_tex_src_texture_handle. Lets the draw pick the *actually sampled*
+    * texture per draw (lp_jit_texture.base at +0), instead of the last-created
+    * handle. has_tex_desc=false ⇒ fall back to the captured cur_tex
+    * (single-texture shaders / no bindless handle). */
    bool     has_tex_desc;
    /* The fragment shader samples a texture at all. A shader that does not has
     * no business with cur_tex, which is only the last texture captured. */
    bool     fs_uses_tex;
-   /* FS samples more than one texture: the draw builds a bindless heap. */
+   /* FS samples more textures than the TEX unit has stages, or by a handle
+    * that is not a fixed descriptor: the draw builds a bindless heap. */
    bool     fs_bindless_tex;
-   unsigned tex_desc_cbuf;
-   unsigned tex_desc_offset;
+   /* The TEX stages the FS samples (descriptor k is stage k); 0 under
+    * fs_bindless_tex, whose ops never reach the unit. */
+   unsigned num_tex_stages;
+   /* The vertex shader samples a texture. Outside the fragment stage every
+    * texture is bindless, so the draw builds the VS its own heap. */
+   bool     vs_uses_tex;
+   unsigned tex_desc_cbuf[VX_TEX_STAGE_COUNT];
+   unsigned tex_desc_offset[VX_TEX_STAGE_COUNT];
    /* Residency: the vxbin loaded onto the device once and reused across
     * draws (compile-once + upload-resident-once — no per-draw module reload,
     * no /tmp round-trip). Lazily loaded by vp_raster_draw, released on delete.
@@ -467,6 +486,15 @@ struct vp_tex_view {
    uint32_t              swizzle;   /* packed component map r|g<<3|b<<6|a<<9 */
    unsigned              first_level;
    unsigned              last_level;
+   enum pipe_format      format;    /* the view's format, which may reinterpret res */
+   unsigned              first_layer;
+   unsigned              buf_offset;  /* texel buffer view: its byte range */
+   unsigned              buf_size;
+   /* What a descriptor of this view holds, so a descriptor finds its own view
+    * among several of one resource: llvmpipe's static sample functions and its
+    * texture record (base, size, levels, first-layer offset). */
+   void                 *functions;
+   struct lp_jit_texture jit;
 };
 
 /* Captured vertex-input layout. The VS kernel fetches one thread's
@@ -821,8 +849,12 @@ struct vp_context {
    unsigned               cur_tex_first_level; /* bound view's baseMipLevel */
    unsigned               cur_tex_last_level;  /* bound view's last mip level */
    uint32_t               cur_tex_swizzle;     /* bound view's packed component map */
+   enum pipe_format       cur_tex_format;      /* bound view's format */
    unsigned               cur_tex_target;      /* bound view's target (PIPE_TEXTURE_*) */
    unsigned               cur_tex_layers;      /* bound view's array-layer count */
+   unsigned               cur_tex_first_layer; /* bound view's first array layer */
+   unsigned               cur_tex_buf_offset;  /* texel-buffer view: byte offset, size */
+   unsigned               cur_tex_buf_size;
    struct vp_sampler_cso *cur_sampler;    /* &cur_sampler_store, or NULL */
    struct vp_sampler_cso  cur_sampler_store;
    /* The sampler a descriptor-resolved texture names (sampler_index plus the
