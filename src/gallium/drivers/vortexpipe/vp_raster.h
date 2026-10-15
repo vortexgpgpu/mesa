@@ -75,6 +75,74 @@ void                   vp_raster_pool_destroy(struct vp_raster_pool *pool);
 /* Release the front end shared by every context of `dev`; at device teardown. */
 void vp_raster_frontend_release(vx_device_h dev);
 
+/* The format the fixed-function merger is programmed with for an attachment it
+ * stores. An sRGB attachment arrives already encoded by the shader, and an
+ * integer one packed into the byte format of its texel width, so both store as
+ * plain bytes: a passthrough blend carries them exactly and the logic op is
+ * bitwise. */
+static inline uint32_t
+vp_om_ff_store_format(uint32_t f)
+{
+   switch (f) {
+   case VX_OM_COLOR_FORMAT_SRGB8A8:
+      return VX_OM_COLOR_FORMAT_A8R8G8B8;
+   case VX_OM_COLOR_FORMAT_R8UI:
+   case VX_OM_COLOR_FORMAT_R8I:
+      return VX_OM_COLOR_FORMAT_R8;
+   case VX_OM_COLOR_FORMAT_RG8UI:
+   case VX_OM_COLOR_FORMAT_RG8I:
+   case VX_OM_COLOR_FORMAT_R16UI:
+   case VX_OM_COLOR_FORMAT_R16I:
+      return VX_OM_COLOR_FORMAT_RG8;
+   case VX_OM_COLOR_FORMAT_RGBA8UI:
+   case VX_OM_COLOR_FORMAT_RGBA8I:
+   case VX_OM_COLOR_FORMAT_RG16UI:
+   case VX_OM_COLOR_FORMAT_RG16I:
+   case VX_OM_COLOR_FORMAT_R32UI:
+   case VX_OM_COLOR_FORMAT_R32I:
+   case VX_OM_COLOR_FORMAT_RGB10A2UI:
+      return VX_OM_COLOR_FORMAT_A8R8G8B8;
+   default:
+      return f;
+   }
+}
+
+/* An integer attachment the fixed-function merger stores (at most 32 bits). */
+static inline bool
+vp_om_ff_int_format(uint32_t f)
+{
+   return f >= VX_OM_COLOR_FORMAT_R8UI && vp_om_ff_store_format(f) != f;
+}
+
+/* An integer attachment's writemask (RGBA bits) as the merger's byte mask over
+ * the packed word: each channel enables the bytes it occupies, and the one- and
+ * two-byte formats sit where R8 and RG8 keep their red and green. */
+static inline uint32_t
+vp_om_ff_int_writemask(uint32_t f, uint32_t m)
+{
+   switch (f) {
+   case VX_OM_COLOR_FORMAT_R8UI:
+   case VX_OM_COLOR_FORMAT_R8I:
+      return (m & 0x1u) << 2;
+   case VX_OM_COLOR_FORMAT_RG8UI:
+   case VX_OM_COLOR_FORMAT_RG8I:
+      return ((m & 0x1u) << 2) | (m & 0x2u);
+   case VX_OM_COLOR_FORMAT_R16UI:
+   case VX_OM_COLOR_FORMAT_R16I:
+      return (m & 0x1u) ? 0x6u : 0x0u;
+   case VX_OM_COLOR_FORMAT_RG16UI:
+   case VX_OM_COLOR_FORMAT_RG16I:
+      return ((m & 0x1u) ? 0x3u : 0x0u) | ((m & 0x2u) ? 0xcu : 0x0u);
+   case VX_OM_COLOR_FORMAT_R32UI:
+   case VX_OM_COLOR_FORMAT_R32I:
+      return (m & 0x1u) ? 0xfu : 0x0u;
+   case VX_OM_COLOR_FORMAT_RGB10A2UI:
+      return (m & 0xfu) ? 0xfu : 0x0u;
+   default:
+      return m & 0xfu;
+   }
+}
+
 /* Output-merger state for a draw -- the Gallium depth-stencil + blend
  * state, translated to the Vortex OM encoding (see vp_context.c). */
 struct vp_om_params {

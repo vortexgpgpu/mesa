@@ -276,6 +276,14 @@ struct vp_fs_variant_key {
     * (VX_OM_COLOR_FORMAT_R16F and above), which the variant hands to the merger
     * as raw output lanes instead of a packed word. */
    uint8_t              wide_mask;
+   /* One bit per render target: set when the attachment is sRGB and merges on
+    * the fixed-function merger, which stores it as A8R8G8B8 bytes the shader
+    * has already encoded. */
+   uint8_t              srgb_mask;
+   /* Per render target: the VX_OM_COLOR_FORMAT_* of an integer attachment the
+    * fixed-function merger stores, which the variant packs from its raw output
+    * lanes into the merger's byte format; 0 for any other attachment. */
+   uint8_t              int_fmt[GFX_OM_MAX_RT];
    /* How the fragment depth is formed for the depth attachment (VP_FS_Z_*). */
    uint8_t              zfmt;
 };
@@ -427,6 +435,8 @@ struct vp_blend_cso {
    uint32_t rt_blend_func[GFX_OM_MAX_RT];
    uint32_t rt_colormask[GFX_OM_MAX_RT];
    uint32_t logic_op;          /* VX_OM_LOGIC_OP_* */
+   /* One bit per attachment that blends (a logic op is not a blend). */
+   uint8_t  rt_blend_mask;
    /* Some attachment blends with a second-source factor, which only the
     * software merger implements. */
    bool     uses_src1;
@@ -615,6 +625,9 @@ struct vp_context {
    bool           fb_color_ok;
    uint8_t        fb_color_bgra_mask;
    uint8_t        fb_color_wide_mask;   /* attachments merged from raw lanes */
+   /* Integer attachments the fixed-function merger can store; merged from raw
+    * lanes instead when the draw merges in software. */
+   uint8_t        fb_color_int_mask;
    /* Each attachment's storage format, as the merger encodes it, and its texel
     * width. Anything but A8R8G8B8 forces the software merger -- the
     * fixed-function one has no colour-format register -- and the width is what

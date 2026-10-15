@@ -706,6 +706,42 @@ vp_format_sampled(enum pipe_format format)
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
    case PIPE_FORMAT_R11G11B10_FLOAT:
    case PIPE_FORMAT_R9G9B9E5_FLOAT:
+   /* more field layouts, uploaded verbatim and decoded by the SW sampler */
+   case PIPE_FORMAT_R5G6B5_UNORM:
+   case PIPE_FORMAT_A1B5G5R5_UNORM:
+   case PIPE_FORMAT_A1R5G5B5_UNORM:
+   case PIPE_FORMAT_R5G5B5A1_UNORM:
+   case PIPE_FORMAT_B4G4R4A4_UNORM:
+   case PIPE_FORMAT_R4G4B4A4_UNORM:
+   case PIPE_FORMAT_A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UINT:
+   case PIPE_FORMAT_B8G8R8A8_SINT:
+   case PIPE_FORMAT_B8G8R8A8_SNORM:
+   case PIPE_FORMAT_B10G10R10A2_UNORM:
+   case PIPE_FORMAT_B10G10R10A2_SNORM:
+   case PIPE_FORMAT_B10G10R10A2_UINT:
+   case PIPE_FORMAT_R10G10B10A2_SNORM:
+   case PIPE_FORMAT_R32G32B32_UINT:
+   case PIPE_FORMAT_R32G32B32_SINT:
+   case PIPE_FORMAT_R32G32B32_FLOAT:
+   /* block-compressed, stored compressed and decoded per texel by the SW
+    * sampler (VX_TEX_FORMAT_BC*) */
+   case PIPE_FORMAT_DXT1_RGB:
+   case PIPE_FORMAT_DXT1_RGBA:
+   case PIPE_FORMAT_DXT3_RGBA:
+   case PIPE_FORMAT_DXT5_RGBA:
+   case PIPE_FORMAT_DXT1_SRGB:
+   case PIPE_FORMAT_DXT1_SRGBA:
+   case PIPE_FORMAT_DXT3_SRGBA:
+   case PIPE_FORMAT_DXT5_SRGBA:
+   case PIPE_FORMAT_RGTC1_UNORM:
+   case PIPE_FORMAT_RGTC1_SNORM:
+   case PIPE_FORMAT_RGTC2_UNORM:
+   case PIPE_FORMAT_RGTC2_SNORM:
+   case PIPE_FORMAT_BPTC_RGB_UFLOAT:
+   case PIPE_FORMAT_BPTC_RGB_FLOAT:
+   case PIPE_FORMAT_BPTC_RGBA_UNORM:
+   case PIPE_FORMAT_BPTC_SRGBA:
    /* depth, including the packed formats whose depth aspect converts to D32F,
     * and stencil, sampled as an 8-bit unsigned integer */
    case PIPE_FORMAT_Z16_UNORM:
@@ -737,16 +773,16 @@ vp_format_render_target(enum pipe_format format)
    case PIPE_FORMAT_B8G8R8X8_UNORM:
    case PIPE_FORMAT_R8G8B8A8_UNORM:
    case PIPE_FORMAT_R8G8B8X8_UNORM:
-   /* Narrower and sRGB attachments merge in software: the fixed-function
-    * merger has no colour-format register, so it can only write A8R8G8B8.
-    * The software merger addresses a texel at its own width and applies the
-    * transfer function on both sides of the blend. */
+   /* R8 and RG8 merge on the fixed-function merger at their own texel width;
+    * an sRGB attachment does too when it does not blend, encoded by the
+    * shader, and merges in software when it does. */
    case PIPE_FORMAT_R8_UNORM:
    case PIPE_FORMAT_R8G8_UNORM:
    case PIPE_FORMAT_R8G8B8A8_SRGB:
    case PIPE_FORMAT_B8G8R8A8_SRGB:
-   /* Wide formats merge in software from the shader's raw output lanes: float
-    * and unorm blend in float, integer formats store their low bits. */
+   /* The rest: R5G6B5, A1R5G5B5 and the integer formats of at most 32 bits
+    * merge on the fixed-function merger, the others in software from the
+    * shader's raw output lanes (float and unorm blend in float). */
    case PIPE_FORMAT_R16_FLOAT:
    case PIPE_FORMAT_R16G16_FLOAT:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
@@ -776,6 +812,38 @@ vp_format_render_target(enum pipe_format format)
    case PIPE_FORMAT_R32G32B32A32_UINT:
    case PIPE_FORMAT_R32G32B32A32_SINT:
    case PIPE_FORMAT_R10G10B10A2_UINT:
+   /* field-described formats the software merger encodes */
+   case PIPE_FORMAT_R8_SNORM:
+   case PIPE_FORMAT_R8G8_SNORM:
+   case PIPE_FORMAT_R8G8B8A8_SNORM:
+   case PIPE_FORMAT_B8G8R8A8_SNORM:
+   case PIPE_FORMAT_B8G8R8A8_UINT:
+   case PIPE_FORMAT_B8G8R8A8_SINT:
+   case PIPE_FORMAT_B10G10R10A2_UNORM:
+   case PIPE_FORMAT_B10G10R10A2_SNORM:
+   case PIPE_FORMAT_B10G10R10A2_UINT:
+   case PIPE_FORMAT_R10G10B10A2_SNORM:
+   case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_R16_SNORM:
+   case PIPE_FORMAT_R16G16_UNORM:
+   case PIPE_FORMAT_R16G16_SNORM:
+   case PIPE_FORMAT_R16G16B16A16_UNORM:
+   case PIPE_FORMAT_R16G16B16A16_SNORM:
+   case PIPE_FORMAT_R32G32B32_FLOAT:
+   case PIPE_FORMAT_R32G32B32_UINT:
+   case PIPE_FORMAT_R32G32B32_SINT:
+   case PIPE_FORMAT_A4R4G4B4_UNORM:
+   case PIPE_FORMAT_R5G6B5_UNORM:
+   case PIPE_FORMAT_A1B5G5R5_UNORM:
+   case PIPE_FORMAT_A1R5G5B5_UNORM:
+   case PIPE_FORMAT_B4G4R4A4_UNORM:
+   case PIPE_FORMAT_R4G4B4A4_UNORM:
+   case PIPE_FORMAT_R5G5B5A1_UNORM:
+   case PIPE_FORMAT_A8_UNORM:
+   case PIPE_FORMAT_X6R10_UNORM:
+   case PIPE_FORMAT_X6R10X6G10_UNORM:
+   case PIPE_FORMAT_X4R12_UNORM:
+   case PIPE_FORMAT_X4R12X4G12_UNORM:
       return true;
    default:
       return false;
@@ -811,6 +879,9 @@ static bool
 vp_format_shader_image(enum pipe_format format)
 {
    switch (format) {
+   /* written without a format, through the view's own encode */
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_A8_UNORM:
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
    case PIPE_FORMAT_R32G32B32A32_UINT:
    case PIPE_FORMAT_R32G32B32A32_SINT:

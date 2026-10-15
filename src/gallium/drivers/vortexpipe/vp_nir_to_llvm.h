@@ -58,7 +58,9 @@ struct vp_sw_routing {
  * (0 or 1 = single-sample), and `bgra_mask` the channel order of each colour
  * attachment, one bit per render target (clear = red in the low byte, set =
  * blue), `wide_mask` the attachments merged from raw output lanes (wide
- * formats), and `zfmt` the depth attachment's VP_FS_Z_*; all are ignored for
+ * formats), `srgb_mask` the attachments the shader sRGB-encodes for the
+ * fixed-function merger, `int_fmt` (GFX_OM_MAX_RT entries, or NULL) the
+ * integer format each attachment packs for that merger (0: none), and `zfmt` the depth attachment's VP_FS_Z_*; all are ignored for
  * VS/compute. Two fragment shaders differing
  * only in these are different kernels, which is why they are translation inputs
  * rather than draw-time arguments. */
@@ -75,7 +77,7 @@ bool vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
                     struct vp_vs_layout *out_vs,
                     const struct vp_sw_routing *routing,
                     unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
-                    unsigned zfmt);
+                    uint8_t srgb_mask, const uint8_t *int_fmt, unsigned zfmt);
 
 /* Release a string returned via vp_nir_to_llvm()'s out_ir. */
 void vp_free_ir(char *ir);

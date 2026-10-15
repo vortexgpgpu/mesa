@@ -232,6 +232,8 @@ struct vp_tr {
    unsigned       fs_samples;   /* samples per pixel; 1 = single-sample */
    uint8_t        fs_bgra_mask; /* per-RT: blue-first, not red-first */
    uint8_t        fs_wide_mask; /* per-RT: merged from raw output lanes */
+   uint8_t        fs_srgb_mask; /* per-RT: sRGB-encoded before packing */
+   uint8_t        fs_int_fmt[GFX_OM_MAX_RT]; /* per-RT: integer format packed, or 0 */
    unsigned       fs_zfmt;      /* VP_FS_Z_*: how the fragment depth is formed */
    LLVMValueRef   fs_zclampf_lo, fs_zclampf_hi; /* a float target's depth clamp */
    /* The shader declares early fragment tests: the wrapper runs the exact
@@ -1909,6 +1911,7 @@ emit_deref(struct vp_tr *t, nir_deref_instr *d)
 }
 
 static void emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in);
+static void emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in);
 
 /* RTU emit helpers (defined after the TEX emitters, below). */
 static LLVMValueRef emit_vx_rt_get(struct vp_tr *t, unsigned slot, LLVMValueRef status);
@@ -2984,8 +2987,11 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       bool store = (in->intrinsic == nir_intrinsic_image_store ||
                     in->intrinsic == nir_intrinsic_bindless_image_store);
       enum pipe_format fmt = nir_intrinsic_format(in);
-      if (fmt == PIPE_FORMAT_NONE && !store) {
-         emit_image_load_typeless(t, in);
+      if (fmt == PIPE_FORMAT_NONE) {
+         if (store)
+            emit_image_store_typeless(t, in);
+         else
+            emit_image_load_typeless(t, in);
          break;
       }
       /* Storage layouts by class: verbatim 32-bit lanes (RAW32: R/RG/RGBA x
@@ -3578,6 +3584,77 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
       LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, c, false) };
       LLVMValueRef p = LLVMBuildGEP2(t->b, LLVMArrayType(t->i32, 4), out, idx, 2, "");
       ssa_set(t, in->def.index, c, LLVMBuildLoad2(t->b, t->i32, p, "texel"));
+   }
+}
+
+/* A store to an image whose format the shader does not know: gfx_image_store_sw
+ * encodes the four lanes by the view's VX texel format, the one the descriptor
+ * carries for a typeless load. A discarded fragment skips it, as it skips every
+ * side effect. */
+static void
+emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
+{
+   if (nir_src_bit_size(in->src[3]) != 32) {
+      mesa_logw("vortexpipe: typeless image store of %u-bit lanes", nir_src_bit_size(in->src[3]));
+      VP_FAIL(t);
+      return;
+   }
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+   LLVMValueRef desc = intr_src(t, in, 0);
+   LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64,
+      LLVMBuildIntToPtr(t->b, desc, t->ptr, ""), "imgbase");
+   LLVMValueRef boff = LLVMBuildZExt(t->b,
+      img_desc_u32(t, desc, offsetof(struct lp_jit_image, base_offset)), t->i64, "");
+   if (dim == GLSL_SAMPLER_DIM_MS) {
+      LLVMValueRef sample = LLVMBuildZExt(t->b, ssa_get(t, in->src[2].ssa->index, 0),
+                                          t->i64, "");
+      LLVMValueRef sstride = LLVMBuildZExt(t->b,
+         img_desc_u32(t, desc, offsetof(struct lp_jit_image, sample_stride)), t->i64, "");
+      boff = LLVMBuildAdd(t->b, boff, LLVMBuildMul(t->b, sample, sstride, ""), "");
+   }
+   LLVMValueRef addr = LLVMBuildAdd(t->b, base, boff, "imgaddr");
+   if (t->iptr != t->i64)
+      addr = LLVMBuildTrunc(t->b, addr, t->iptr, "");
+   LLVMValueRef row = img_desc_u32(t, desc, offsetof(struct lp_jit_image, row_stride));
+   LLVMValueRef istride = img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride));
+   LLVMValueRef fmt = img_desc_u32(t, desc, offsetof(struct lp_descriptor, functions));
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   const unsigned ncoord = in->src[1].ssa->num_components;
+   LLVMValueRef x = ssa_get(t, in->src[1].ssa->index, 0);
+   LLVMValueRef y = (dim == GLSL_SAMPLER_DIM_BUF || dim == GLSL_SAMPLER_DIM_1D || ncoord < 2)
+      ? zero : ssa_get(t, in->src[1].ssa->index, 1);
+   const bool layered = nir_intrinsic_image_array(in) || dim == GLSL_SAMPLER_DIM_3D;
+   LLVMValueRef layer = (layered && ncoord >= 3) ? ssa_get(t, in->src[1].ssa->index, 2)
+                                                 : zero;
+   LLVMValueRef lanes = tex_i32_scratch(t);
+   for (unsigned c = 0; c < 4; c++) {
+      LLVMValueRef v = c < nir_src_num_components(in->src[3])
+                     ? ssa_get(t, in->src[3].ssa->index, c) : NULL;
+      LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, c, false) };
+      LLVMBuildStore(t->b, v ? v : zero,
+                     LLVMBuildGEP2(t->b, LLVMArrayType(t->i32, 4), lanes, idx, 2, ""));
+   }
+   LLVMBasicBlockRef bb_done = NULL;
+   if (t->is_fs && t->fs_live) {
+      LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+      LLVMBasicBlockRef bb_st = LLVMAppendBasicBlockInContext(t->ctx, fn, "imgst");
+      bb_done = LLVMAppendBasicBlockInContext(t->ctx, fn, "imgst_done");
+      LLVMValueRef live = LLVMBuildLoad2(t->b, t->i32, t->fs_live, "live.v");
+      LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntNE, live, zero, ""), bb_st, bb_done);
+      LLVMPositionBuilderAtEnd(t->b, bb_st);
+   }
+   LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->i32,
+                             t->ptr };
+   LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 8, false);
+   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_image_store_sw");
+   if (!fn)
+      fn = LLVMAddFunction(t->mod, "gfx_image_store_sw", fty);
+   LLVMValueRef a[8] = { LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), row, istride,
+                         x, y, layer, fmt, lanes };
+   LLVMBuildCall2(t->b, fty, fn, a, 8, "");
+   if (bb_done) {
+      LLVMBuildBr(t->b, bb_done);
+      LLVMPositionBuilderAtEnd(t->b, bb_done);
    }
 }
 
@@ -6070,21 +6147,118 @@ emit_to_byte(struct vp_tr *t, LLVMValueRef f)
    return LLVMBuildFPToUI(t->b, v, t->i32, "");
 }
 
-/* One render target's four output floats at out_addr + off, packed into the
- * 8-bit pixel word in that target's channel order. */
+/* A linear channel's 8-bit sRGB code, exactly rounded: the number of the 255
+ * code boundaries -- the linear values whose encode lands halfway between two
+ * codes, computed in double here -- that lie at or below it. Eight steps of a
+ * binary search over that table; quantizing to 8-bit linear first would lose
+ * the dark end, where one linear code spans thirteen sRGB ones, and the encode
+ * in float would need a powf per channel. NaN and negatives read 0. */
 static LLVMValueRef
-emit_pack_rgba8(struct vp_tr *t, LLVMValueRef out_addr, unsigned off, bool bgra)
+emit_linear_to_srgb8(struct vp_tr *t, LLVMValueRef c)
+{
+   LLVMTypeRef ty = LLVMArrayType(t->f32, 255);
+   LLVMValueRef g = LLVMGetNamedGlobal(t->mod, "vp_srgb8_bounds");
+   if (!g) {
+      LLVMValueRef v[255];
+      for (unsigned k = 0; k < 255; k++) {
+         const double e = (k + 0.5) / 255.0;
+         const double l = e <= 0.04045 ? e / 12.92 : pow((e + 0.055) / 1.055, 2.4);
+         v[k] = LLVMConstReal(t->f32, (double)(float)l);
+      }
+      g = LLVMAddGlobal(t->mod, ty, "vp_srgb8_bounds");
+      LLVMSetInitializer(g, LLVMConstArray2(t->f32, v, 255));
+      LLVMSetGlobalConstant(g, true);
+      LLVMSetLinkage(g, LLVMPrivateLinkage);
+   }
+   LLVMValueRef idx = LLVMConstInt(t->i32, 0, false);
+   for (unsigned step = 128; step; step >>= 1) {
+      LLVMValueRef cand = LLVMBuildAdd(t->b, idx, LLVMConstInt(t->i32, step, false), "");
+      LLVMValueRef gi[2] = { LLVMConstInt(t->i32, 0, false),
+                             LLVMBuildSub(t->b, cand, LLVMConstInt(t->i32, 1, false), "") };
+      LLVMValueRef bound = LLVMBuildLoad2(t->b, t->f32,
+         LLVMBuildGEP2(t->b, ty, g, gi, 2, ""), "srgb_bound");
+      idx = LLVMBuildSelect(t->b, LLVMBuildFCmp(t->b, LLVMRealOGE, c, bound, ""),
+                            cand, idx, "srgb_code");
+   }
+   return idx;
+}
+
+/* One render target's four output floats at out_addr + off, packed into the
+ * 8-bit pixel word in that target's channel order, its colour channels
+ * sRGB-encoded when `srgb`. */
+static LLVMValueRef
+emit_pack_rgba8(struct vp_tr *t, LLVMValueRef out_addr, unsigned off, bool bgra,
+                bool srgb)
 {
    LLVMValueRef rgba = LLVMConstInt(t->i32, 0, false);
    for (unsigned c = 0; c < 4; c++) {
       const unsigned byte = (bgra && c < 3) ? (2u - c) : c;
       LLVMValueRef fc = LLVMBuildBitCast(t->b,
          emit_load_i32(t, addk(t, out_addr, off + c * 4)), t->f32, "");
-      LLVMValueRef bc8 = LLVMBuildShl(t->b, emit_to_byte(t, fc),
+      LLVMValueRef bc8 = LLVMBuildShl(t->b,
+         (srgb && c < 3) ? emit_linear_to_srgb8(t, fc) : emit_to_byte(t, fc),
          LLVMConstInt(t->i32, byte * 8, false), "");
       rgba = LLVMBuildOr(t->b, rgba, bc8, "");
    }
    return rgba;
+}
+
+/* One integer render target's raw output lanes at out_addr + off, saturated to
+ * its channels as the software merger does and packed into the word the
+ * fixed-function merger stores as bytes: the texel itself for a 4-byte format,
+ * or its bytes where R8 and RG8 keep red and green (bytes 2 and 1). */
+static LLVMValueRef
+emit_pack_int(struct vp_tr *t, LLVMValueRef out_addr, unsigned off, unsigned fmt)
+{
+   unsigned nch, bits;
+   bool sint;
+   switch (fmt) {
+   case VX_OM_COLOR_FORMAT_R8UI:    nch = 1; bits = 8;  sint = false; break;
+   case VX_OM_COLOR_FORMAT_R8I:     nch = 1; bits = 8;  sint = true;  break;
+   case VX_OM_COLOR_FORMAT_RG8UI:   nch = 2; bits = 8;  sint = false; break;
+   case VX_OM_COLOR_FORMAT_RG8I:    nch = 2; bits = 8;  sint = true;  break;
+   case VX_OM_COLOR_FORMAT_RGBA8UI: nch = 4; bits = 8;  sint = false; break;
+   case VX_OM_COLOR_FORMAT_RGBA8I:  nch = 4; bits = 8;  sint = true;  break;
+   case VX_OM_COLOR_FORMAT_R16UI:   nch = 1; bits = 16; sint = false; break;
+   case VX_OM_COLOR_FORMAT_R16I:    nch = 1; bits = 16; sint = true;  break;
+   case VX_OM_COLOR_FORMAT_RG16UI:  nch = 2; bits = 16; sint = false; break;
+   case VX_OM_COLOR_FORMAT_RG16I:   nch = 2; bits = 16; sint = true;  break;
+   case VX_OM_COLOR_FORMAT_R32UI:   nch = 1; bits = 32; sint = false; break;
+   case VX_OM_COLOR_FORMAT_R32I:    nch = 1; bits = 32; sint = true;  break;
+   default:                         nch = 4; bits = 10; sint = false; break; /* RGB10A2UI */
+   }
+   LLVMValueRef texel = LLVMConstInt(t->i32, 0, false);
+   unsigned shift = 0;
+   for (unsigned c = 0; c < nch; c++) {
+      const unsigned w = (fmt == VX_OM_COLOR_FORMAT_RGB10A2UI && c == 3) ? 2u : bits;
+      LLVMValueRef v = emit_load_i32(t, addk(t, out_addr, off + c * 4));
+      if (w < 32) {
+         if (sint) {
+            LLVMValueRef hi = LLVMConstInt(t->i32, (1u << (w - 1)) - 1u, false);
+            LLVMValueRef lo = LLVMConstInt(t->i32, (uint64_t)(int64_t)-(1 << (w - 1)), true);
+            v = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSGT, v, hi, ""), hi, v, "");
+            v = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, v, lo, ""), lo, v, "");
+         } else {
+            LLVMValueRef hi = LLVMConstInt(t->i32, (1u << w) - 1u, false);
+            v = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntUGT, v, hi, ""), hi, v, "");
+         }
+         v = LLVMBuildAnd(t->b, v, LLVMConstInt(t->i32, (1u << w) - 1u, false), "");
+      }
+      if (shift)
+         v = LLVMBuildShl(t->b, v, LLVMConstInt(t->i32, shift, false), "");
+      texel = LLVMBuildOr(t->b, texel, v, "");
+      shift += w;
+   }
+   const unsigned bytes = (nch * bits + 7) / 8;
+   if (bytes >= 4)
+      return texel;
+   LLVMValueRef b0 = LLVMBuildShl(t->b,
+      LLVMBuildAnd(t->b, texel, LLVMConstInt(t->i32, 0xff, false), ""),
+      LLVMConstInt(t->i32, 16, false), "");
+   if (bytes == 1)
+      return b0;
+   return LLVMBuildOr(t->b, b0,
+      LLVMBuildAnd(t->b, texel, LLVMConstInt(t->i32, 0xff00, false), ""), "int_rg8");
 }
 
 /* read arg-block slot k (an i64 device address) widened/narrowed to iptr */
@@ -6747,7 +6921,10 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
        * order-independent. */
       LLVMValueRef rgba_rt[GFX_OM_MAX_RT];
       for (unsigned rt = 0; rt < num_color && rt < GFX_OM_MAX_RT; rt++)
-         rgba_rt[rt] = emit_pack_rgba8(t, out_addr, rt * 16, (t->fs_bgra_mask >> rt) & 1u);
+         rgba_rt[rt] = t->fs_int_fmt[rt]
+            ? emit_pack_int(t, out_addr, rt * 16, t->fs_int_fmt[rt])
+            : emit_pack_rgba8(t, out_addr, rt * 16, (t->fs_bgra_mask >> rt) & 1u,
+                              (t->fs_srgb_mask >> rt) & 1u);
       LLVMValueRef rgba = rgba_rt[0];   /* RT0 (single-RT / FF paths) */
 
       /* gl_FragDepth replaces the interpolated plane: the shader's [0,1] value
@@ -6853,7 +7030,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
                }
             } else {
                emit_store_i32(t, addk(t, mrt_colors_addr, src * 16),
-                              src ? emit_pack_rgba8(t, out_addr, off, bgra) : rgba);
+                              src ? emit_pack_rgba8(t, out_addr, off, bgra, false) : rgba);
             }
          }
          LLVMValueRef lanes_ptr = LLVMBuildIntToPtr(t->b, mrt_colors_addr,
@@ -7484,7 +7661,8 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
                     struct vp_vs_layout *out_vs,
                     const struct vp_sw_routing *routing,
                     unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
-                    unsigned zfmt, const struct vp_vs_fetch_key *vs_fetch)
+                    uint8_t srgb_mask, const uint8_t *int_fmt, unsigned zfmt,
+                    const struct vp_vs_fetch_key *vs_fetch)
 {
    if (out_ir)
       *out_ir = NULL;
@@ -7554,6 +7732,10 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
     * targets of one draw need not agree, so this is a mask. */
    t.fs_bgra_mask = t.is_fs ? bgra_mask : 0u;
    t.fs_wide_mask = (t.is_fs && routing && routing->sw_om) ? wide_mask : 0u;
+   /* The software merger encodes an sRGB target itself, from the packed word. */
+   t.fs_srgb_mask = (t.is_fs && !(routing && routing->sw_om)) ? srgb_mask : 0u;
+   for (unsigned i = 0; i < GFX_OM_MAX_RT; i++)
+      t.fs_int_fmt[i] = (t.is_fs && int_fmt && !(routing && routing->sw_om)) ? int_fmt[i] : 0u;
    t.fs_zfmt = t.is_fs ? zfmt : VP_FS_Z_UNORM24;
    t.fs_early_tests = t.is_fs && nir->info.fs.early_fragment_tests;
    t.ctx   = LLVMContextCreate();
@@ -7879,10 +8061,10 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
                struct vp_vs_layout *out_vs,
                const struct vp_sw_routing *routing,
                unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
-               unsigned zfmt)
+               uint8_t srgb_mask, const uint8_t *int_fmt, unsigned zfmt)
 {
    return vp_nir_to_llvm_impl(nir, out_ir, out_vs, routing, samples, bgra_mask,
-                              wide_mask, zfmt, NULL);
+                              wide_mask, srgb_mask, int_fmt, zfmt, NULL);
 }
 
 bool
@@ -7890,7 +8072,8 @@ vp_nir_to_llvm_vs(struct nir_shader *nir, char **out_ir,
                   struct vp_vs_layout *out_vs,
                   const struct vp_vs_fetch_key *fetch)
 {
-   return vp_nir_to_llvm_impl(nir, out_ir, out_vs, NULL, 1, 0, 0, VP_FS_Z_UNORM24, fetch);
+   return vp_nir_to_llvm_impl(nir, out_ir, out_vs, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
+                              fetch);
 }
 
 void
@@ -8183,9 +8366,9 @@ vp_nir_uses_global(struct nir_shader *nir)
    return false;
 }
 
-/* Does the shader call into the gfx_sw ABI: a texture sample, a load from an
- * image whose format it does not know (decoded by gfx_image_load_sw), or early
- * fragment tests (gfx_ds_early_sw)? */
+/* Does the shader call into the gfx_sw ABI: a texture sample, a load from or
+ * store to an image whose format it does not know (gfx_image_load_sw,
+ * gfx_image_store_sw), or early fragment tests (gfx_ds_early_sw)? */
 bool
 vp_nir_uses_sw_abi(struct nir_shader *nir)
 {
@@ -8200,7 +8383,9 @@ vp_nir_uses_sw_abi(struct nir_shader *nir)
                continue;
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
             if ((in->intrinsic == nir_intrinsic_image_load ||
-                 in->intrinsic == nir_intrinsic_bindless_image_load) &&
+                 in->intrinsic == nir_intrinsic_bindless_image_load ||
+                 in->intrinsic == nir_intrinsic_image_store ||
+                 in->intrinsic == nir_intrinsic_bindless_image_store) &&
                 nir_intrinsic_format(in) == PIPE_FORMAT_NONE)
                return true;
          }

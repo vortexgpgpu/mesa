@@ -168,7 +168,7 @@ vp_create_compute_state(struct pipe_context *pipe,
       cso->trace_cmd_slots = vp_scan_trace_cmd_slots(cs_nir);
       cso->bindless_tex = vp_nir_uses_tex(cs_nir);
       cso->uses_global  = vp_nir_uses_global(cs_nir);
-      if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0, VP_FS_Z_UNORM24)) {
+      if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24)) {
          if (vp_compile_vxbin(ir, VP_STARTUP_FS, vp_nir_uses_sw_abi(cs_nir),
                               &cso->vxbin, &cso->vxbin_size))
             vp_dbg("vortexpipe: compiled shader -> %zu-byte .vxbin",
@@ -941,7 +941,8 @@ vp_fs_uses_sw_texop(struct nir_shader *nir)
  * site. */
 static struct vp_fs_variant_key
 vp_fs_key_make(const struct vp_sw_routing *routing, unsigned samples,
-               uint8_t bgra_mask, uint8_t wide_mask, unsigned zfmt)
+               uint8_t bgra_mask, uint8_t wide_mask, uint8_t srgb_mask,
+               const uint8_t *int_fmt, unsigned zfmt)
 {
    struct vp_fs_variant_key k;
    memset(&k, 0, sizeof(k));
@@ -958,6 +959,17 @@ vp_fs_key_make(const struct vp_sw_routing *routing, unsigned samples,
    }
    if (k.routing.sw_raster) {
       k.routing.sw_om = true;
+   }
+   /* The software merger encodes sRGB itself, and takes integer attachments
+    * from raw lanes like any other wide format. */
+   k.srgb_mask = k.routing.sw_om ? 0u : srgb_mask;
+   for (unsigned i = 0; int_fmt && i < GFX_OM_MAX_RT; i++) {
+      if (!int_fmt[i])
+         continue;
+      if (k.routing.sw_om)
+         k.wide_mask |= (uint8_t)(1u << i);
+      else
+         k.int_fmt[i] = int_fmt[i];
    }
    return k;
 }
@@ -986,6 +998,8 @@ vp_fs_key_equal(const struct vp_fs_variant_key *a,
    return a->samples == b->samples
        && a->bgra_mask == b->bgra_mask
        && a->wide_mask == b->wide_mask
+       && a->srgb_mask == b->srgb_mask
+       && !memcmp(a->int_fmt, b->int_fmt, sizeof a->int_fmt)
        && a->zfmt == b->zfmt
        && a->routing.sw_tex == b->routing.sw_tex
        && a->routing.sw_om == b->routing.sw_om
@@ -1006,7 +1020,8 @@ vp_fs_variant_compile(struct vp_cso *cso, struct vp_fs_variant *v,
     * also report as a warning. Only the toolchain failing afterwards is an
     * error, and the caller needs the two apart to say which happened. */
    if (!vp_nir_to_llvm(cso->fs_nir, &ir, NULL, &v->key.routing, v->key.samples,
-                       v->key.bgra_mask, v->key.wide_mask, v->key.zfmt))
+                       v->key.bgra_mask, v->key.wide_mask, v->key.srgb_mask,
+                       v->key.int_fmt, v->key.zfmt))
       return false;
    /* Co-compile the gfx_sw ABI whenever this variant could call it -- a
     * routed-to-SW unit, or any shader that samples a texture (a mipmapped
@@ -1056,11 +1071,11 @@ vp_fs_variant_get(struct vp_cso *cso, const struct vp_fs_variant_key *key)
    }
    vp_dbg("vortexpipe: compiled FS variant %u -> %zu bytes "
           "(sw_tex=%d sw_om=%d sw_raster=%d samples=%u bgra_mask=0x%x "
-          "wide_mask=0x%x zfmt=%u)",
+          "wide_mask=0x%x srgb_mask=0x%x int_fmt0=%u zfmt=%u)",
           cso->num_fs_variants - 1, v->vxbin_size,
           v->key.routing.sw_tex, v->key.routing.sw_om,
           v->key.routing.sw_raster, v->key.samples, v->key.bgra_mask,
-          v->key.wide_mask, v->key.zfmt);
+          v->key.wide_mask, v->key.srgb_mask, v->key.int_fmt[0], v->key.zfmt);
    return v;
 }
 
@@ -1162,7 +1177,7 @@ vp_create_fs_state(struct pipe_context *pipe,
        * yet, so a pipeline that turns out to render blue-first compiles its
        * variant on its first draw instead. */
       const struct vp_fs_variant_key k0 =
-         vp_fs_key_make(&cso->fs_routing, 1, 0, 0, VP_FS_Z_UNORM24);
+         vp_fs_key_make(&cso->fs_routing, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24);
       if (!vp_fs_variant_get(cso, &k0)) {
          mesa_logw("vortexpipe: FS NIR->LLVM unavailable; "
                    "fragment stage runs on llvmpipe");
@@ -1657,6 +1672,12 @@ vp_om_color_format(enum pipe_format format, uint32_t *out_fmt, uint32_t *out_bpp
    case PIPE_FORMAT_R8G8_UNORM:
       *out_fmt = VX_OM_COLOR_FORMAT_RG8;      *out_bpp = 2; *out_bgra = true;
       return true;
+   case PIPE_FORMAT_B5G6R5_UNORM:
+      *out_fmt = VX_OM_COLOR_FORMAT_R5G6B5;   *out_bpp = 2; *out_bgra = true;
+      return true;
+   case PIPE_FORMAT_B5G5R5A1_UNORM:
+      *out_fmt = VX_OM_COLOR_FORMAT_A1R5G5B5; *out_bpp = 2; *out_bgra = true;
+      return true;
    default:
       break;
    }
@@ -1671,8 +1692,6 @@ vp_om_color_format(enum pipe_format format, uint32_t *out_fmt, uint32_t *out_bpp
       { PIPE_FORMAT_R32G32B32A32_FLOAT, VX_OM_COLOR_FORMAT_RGBA32F,   16 },
       { PIPE_FORMAT_R11G11B10_FLOAT,    VX_OM_COLOR_FORMAT_R11G11B10F, 4 },
       { PIPE_FORMAT_R10G10B10A2_UNORM,  VX_OM_COLOR_FORMAT_RGB10A2,    4 },
-      { PIPE_FORMAT_B5G6R5_UNORM,       VX_OM_COLOR_FORMAT_R5G6B5,     2 },
-      { PIPE_FORMAT_B5G5R5A1_UNORM,     VX_OM_COLOR_FORMAT_A1R5G5B5,   2 },
       { PIPE_FORMAT_R8_UINT,            VX_OM_COLOR_FORMAT_R8UI,       1 },
       { PIPE_FORMAT_R8_SINT,            VX_OM_COLOR_FORMAT_R8I,        1 },
       { PIPE_FORMAT_R8G8_UINT,          VX_OM_COLOR_FORMAT_RG8UI,      2 },
@@ -1692,6 +1711,39 @@ vp_om_color_format(enum pipe_format format, uint32_t *out_fmt, uint32_t *out_bpp
       { PIPE_FORMAT_R32G32B32A32_UINT,  VX_OM_COLOR_FORMAT_RGBA32UI,  16 },
       { PIPE_FORMAT_R32G32B32A32_SINT,  VX_OM_COLOR_FORMAT_RGBA32I,   16 },
       { PIPE_FORMAT_R10G10B10A2_UINT,   VX_OM_COLOR_FORMAT_RGB10A2UI,  4 },
+      /* Gallium names the packed ones least significant field first, Vulkan
+       * (and the VX format) most significant first. */
+      { PIPE_FORMAT_R8_SNORM,           VX_OM_COLOR_FORMAT_R8SN,             1 },
+      { PIPE_FORMAT_R8G8_SNORM,         VX_OM_COLOR_FORMAT_RG8SN,            2 },
+      { PIPE_FORMAT_R8G8B8A8_SNORM,     VX_OM_COLOR_FORMAT_RGBA8SN,          4 },
+      { PIPE_FORMAT_B8G8R8A8_SNORM,     VX_OM_COLOR_FORMAT_BGRA8SN,          4 },
+      { PIPE_FORMAT_B8G8R8A8_UINT,      VX_OM_COLOR_FORMAT_BGRA8UI,          4 },
+      { PIPE_FORMAT_B8G8R8A8_SINT,      VX_OM_COLOR_FORMAT_BGRA8I,           4 },
+      { PIPE_FORMAT_B10G10R10A2_UNORM,  VX_OM_COLOR_FORMAT_A2R10G10B10,      4 },
+      { PIPE_FORMAT_B10G10R10A2_SNORM,  VX_OM_COLOR_FORMAT_A2R10G10B10SN,    4 },
+      { PIPE_FORMAT_B10G10R10A2_UINT,   VX_OM_COLOR_FORMAT_A2R10G10B10UI,    4 },
+      { PIPE_FORMAT_R10G10B10A2_SNORM,  VX_OM_COLOR_FORMAT_A2B10G10R10SN,    4 },
+      { PIPE_FORMAT_R16_UNORM,          VX_OM_COLOR_FORMAT_R16,              2 },
+      { PIPE_FORMAT_R16_SNORM,          VX_OM_COLOR_FORMAT_R16SN,            2 },
+      { PIPE_FORMAT_R16G16_UNORM,       VX_OM_COLOR_FORMAT_RG16,             4 },
+      { PIPE_FORMAT_R16G16_SNORM,       VX_OM_COLOR_FORMAT_RG16SN,           4 },
+      { PIPE_FORMAT_R16G16B16A16_UNORM, VX_OM_COLOR_FORMAT_RGBA16,           8 },
+      { PIPE_FORMAT_R16G16B16A16_SNORM, VX_OM_COLOR_FORMAT_RGBA16SN,         8 },
+      { PIPE_FORMAT_R32G32B32_FLOAT,    VX_OM_COLOR_FORMAT_RGB32F,          12 },
+      { PIPE_FORMAT_R32G32B32_UINT,     VX_OM_COLOR_FORMAT_RGB32UI,         12 },
+      { PIPE_FORMAT_R32G32B32_SINT,     VX_OM_COLOR_FORMAT_RGB32I,          12 },
+      { PIPE_FORMAT_A4R4G4B4_UNORM,     VX_OM_COLOR_FORMAT_B4G4R4A4_PACK16,  2 },
+      { PIPE_FORMAT_R5G6B5_UNORM,       VX_OM_COLOR_FORMAT_B5G6R5_PACK16,    2 },
+      { PIPE_FORMAT_A1B5G5R5_UNORM,     VX_OM_COLOR_FORMAT_R5G5B5A1_PACK16,  2 },
+      { PIPE_FORMAT_A1R5G5B5_UNORM,     VX_OM_COLOR_FORMAT_B5G5R5A1_PACK16,  2 },
+      { PIPE_FORMAT_B4G4R4A4_UNORM,     VX_OM_COLOR_FORMAT_A4R4G4B4_PACK16,  2 },
+      { PIPE_FORMAT_R4G4B4A4_UNORM,     VX_OM_COLOR_FORMAT_A4B4G4R4_PACK16,  2 },
+      { PIPE_FORMAT_R5G5B5A1_UNORM,     VX_OM_COLOR_FORMAT_A1B5G5R5_PACK16,  2 },
+      { PIPE_FORMAT_A8_UNORM,           VX_OM_COLOR_FORMAT_A8,               1 },
+      { PIPE_FORMAT_X6R10_UNORM,        VX_OM_COLOR_FORMAT_R10X6,            2 },
+      { PIPE_FORMAT_X6R10X6G10_UNORM,   VX_OM_COLOR_FORMAT_R10X6G10X6,       4 },
+      { PIPE_FORMAT_X4R12_UNORM,        VX_OM_COLOR_FORMAT_R12X4,            2 },
+      { PIPE_FORMAT_X4R12X4G12_UNORM,   VX_OM_COLOR_FORMAT_R12X4G12X4,       4 },
    };
    for (unsigned i = 0; i < ARRAY_SIZE(wide); i++) {
       if (wide[i].pf == format) {
@@ -1700,6 +1752,41 @@ vp_om_color_format(enum pipe_format format, uint32_t *out_fmt, uint32_t *out_bpp
       }
    }
    return false;
+}
+
+/* The colour formats the fixed-function merger stores: it blends in ARGB8888
+ * and packs R8, RG8, R5G6B5 and A1R5G5B5 on the write. */
+static bool
+vp_om_ff_color_format(uint32_t vxfmt)
+{
+   return vxfmt == VX_OM_COLOR_FORMAT_A8R8G8B8 || vxfmt == VX_OM_COLOR_FORMAT_R8 ||
+          vxfmt == VX_OM_COLOR_FORMAT_RG8 || vxfmt == VX_OM_COLOR_FORMAT_R5G6B5 ||
+          vxfmt == VX_OM_COLOR_FORMAT_A1R5G5B5;
+}
+
+/* Whether attachment i merges on the fixed-function merger: a format it stores,
+ * or an integer one of at most 32 bits it stores as bytes, and for the packed
+ * ones (R5G6B5, A1R5G5B5, RGB10A2UI) a writemask that writes all of the texel's
+ * channels or none (a channel straddles their bytes, so a partial mask merges
+ * in software). An sRGB attachment that does not blend merges there too: the
+ * shader encodes it at float precision and the merger stores the bytes. A
+ * blended one needs the destination decoded to more precision than the 8-bit
+ * blend carries, so it merges in software. */
+static bool
+vp_om_ff_routes(const struct vp_context *vp, unsigned i)
+{
+   const uint32_t f = vp->fb_color_format[i];
+   if (f == VX_OM_COLOR_FORMAT_SRGB8A8)
+      return !(vp->cur_blend && ((vp->cur_blend->rt_blend_mask >> i) & 1u));
+   const bool packed = f == VX_OM_COLOR_FORMAT_R5G6B5 || f == VX_OM_COLOR_FORMAT_A1R5G5B5 ||
+                       f == VX_OM_COLOR_FORMAT_RGB10A2UI;
+   if (!vp_om_ff_color_format(f) && !vp_om_ff_int_format(f))
+      return false;
+   if (!packed)
+      return true;
+   const uint32_t ch = (f == VX_OM_COLOR_FORMAT_R5G6B5) ? 0x7u : 0xfu;
+   const uint32_t m = (vp->cur_blend ? vp->cur_blend->rt_colormask[i] : 0xfu) & ch;
+   return m == 0 || m == ch;
 }
 
 /* Capture colour attachment 0 and the depth/stencil attachment so the
@@ -1864,6 +1951,7 @@ vp_set_framebuffer_state(struct pipe_context *pipe,
    vp->fb_color_ok        = true;
    vp->fb_color_bgra_mask = 0;
    vp->fb_color_wide_mask = 0;
+   vp->fb_color_int_mask  = 0;
    for (unsigned i = 0; i < GFX_OM_MAX_RT; i++) {
       vp->fb_color_format[i] = VX_OM_COLOR_FORMAT_A8R8G8B8;
       vp->fb_color_bpp[i]    = 4;
@@ -1899,7 +1987,9 @@ vp_set_framebuffer_state(struct pipe_context *pipe,
       if (bgra) {
          vp->fb_color_bgra_mask |= (uint8_t)(1u << i);
       }
-      if (vxfmt >= (uint32_t)VX_OM_COLOR_FORMAT_R16F) {
+      if (vp_om_ff_int_format(vxfmt)) {
+         vp->fb_color_int_mask |= (uint8_t)(1u << i);
+      } else if (vxfmt >= (uint32_t)VX_OM_COLOR_FORMAT_R16F && !vp_om_ff_color_format(vxfmt)) {
          vp->fb_color_wide_mask |= (uint8_t)(1u << i);
       }
    }
@@ -2709,6 +2799,25 @@ vp_vx_tex_format(enum pipe_format pf, uint32_t *bpp)
       { PIPE_FORMAT_R16_SNORM,          VX_TEX_FORMAT_R16SN,      2 },
       { PIPE_FORMAT_R16G16_SNORM,       VX_TEX_FORMAT_RG16SN,     4 },
       { PIPE_FORMAT_R16G16B16A16_SNORM, VX_TEX_FORMAT_RGBA16SN,   8 },
+      /* Gallium names these least significant field first, Vulkan (and the
+       * VX format) most significant first. */
+      { PIPE_FORMAT_R5G6B5_UNORM,       VX_TEX_FORMAT_B5G6R5_PACK16,   2 },
+      { PIPE_FORMAT_A1B5G5R5_UNORM,     VX_TEX_FORMAT_R5G5B5A1_PACK16, 2 },
+      { PIPE_FORMAT_A1R5G5B5_UNORM,     VX_TEX_FORMAT_B5G5R5A1_PACK16, 2 },
+      { PIPE_FORMAT_R5G5B5A1_UNORM,     VX_TEX_FORMAT_A1B5G5R5_PACK16, 2 },
+      { PIPE_FORMAT_B4G4R4A4_UNORM,     VX_TEX_FORMAT_A4R4G4B4_PACK16, 2 },
+      { PIPE_FORMAT_R4G4B4A4_UNORM,     VX_TEX_FORMAT_A4B4G4R4_PACK16, 2 },
+      { PIPE_FORMAT_A8_UNORM,           VX_TEX_FORMAT_A8_UNORM,        1 },
+      { PIPE_FORMAT_B8G8R8A8_UINT,      VX_TEX_FORMAT_BGRA8UI,         4 },
+      { PIPE_FORMAT_B8G8R8A8_SINT,      VX_TEX_FORMAT_BGRA8I,          4 },
+      { PIPE_FORMAT_B8G8R8A8_SNORM,     VX_TEX_FORMAT_BGRA8SN,         4 },
+      { PIPE_FORMAT_B10G10R10A2_UNORM,  VX_TEX_FORMAT_A2R10G10B10,     4 },
+      { PIPE_FORMAT_B10G10R10A2_SNORM,  VX_TEX_FORMAT_A2R10G10B10SN,   4 },
+      { PIPE_FORMAT_B10G10R10A2_UINT,   VX_TEX_FORMAT_A2R10G10B10UI,   4 },
+      { PIPE_FORMAT_R10G10B10A2_SNORM,  VX_TEX_FORMAT_A2B10G10R10SN,   4 },
+      { PIPE_FORMAT_R32G32B32_UINT,     VX_TEX_FORMAT_RGB32UI,        12 },
+      { PIPE_FORMAT_R32G32B32_SINT,     VX_TEX_FORMAT_RGB32I,         12 },
+      { PIPE_FORMAT_R32G32B32_FLOAT,    VX_TEX_FORMAT_RGB32F,         12 },
       /* The stencil aspect of a packed depth/stencil texture, read in place
        * from the packed texel. */
       { PIPE_FORMAT_X24S8_UINT,         VX_TEX_FORMAT_X24S8,      4 },
@@ -2719,6 +2828,32 @@ vp_vx_tex_format(enum pipe_format pf, uint32_t *bpp)
       if (field[i].pf == pf) {
          if (bpp) *bpp = field[i].bpp;
          return field[i].vx;
+      }
+   }
+   /* Block-compressed formats upload their blocks verbatim and the SW sampler
+    * decodes the texel a tap lands on; `bpp` is the bytes of a 4x4 block. */
+   static const struct { enum pipe_format pf; uint32_t vx; uint32_t bpp; } block[] = {
+      { PIPE_FORMAT_DXT1_RGB,         VX_TEX_FORMAT_BC1,        8 },
+      { PIPE_FORMAT_DXT1_RGBA,        VX_TEX_FORMAT_BC1A,       8 },
+      { PIPE_FORMAT_DXT3_RGBA,        VX_TEX_FORMAT_BC2,       16 },
+      { PIPE_FORMAT_DXT5_RGBA,        VX_TEX_FORMAT_BC3,       16 },
+      { PIPE_FORMAT_RGTC1_UNORM,      VX_TEX_FORMAT_BC4,        8 },
+      { PIPE_FORMAT_RGTC1_SNORM,      VX_TEX_FORMAT_BC4SN,      8 },
+      { PIPE_FORMAT_RGTC2_UNORM,      VX_TEX_FORMAT_BC5,       16 },
+      { PIPE_FORMAT_RGTC2_SNORM,      VX_TEX_FORMAT_BC5SN,     16 },
+      { PIPE_FORMAT_BPTC_RGB_UFLOAT,  VX_TEX_FORMAT_BC6UF,     16 },
+      { PIPE_FORMAT_BPTC_RGB_FLOAT,   VX_TEX_FORMAT_BC6SF,     16 },
+      { PIPE_FORMAT_BPTC_RGBA_UNORM,  VX_TEX_FORMAT_BC7,       16 },
+      { PIPE_FORMAT_DXT1_SRGB,        VX_TEX_FORMAT_BC1_SRGB,   8 },
+      { PIPE_FORMAT_DXT1_SRGBA,       VX_TEX_FORMAT_BC1A_SRGB,  8 },
+      { PIPE_FORMAT_DXT3_SRGBA,       VX_TEX_FORMAT_BC2_SRGB,  16 },
+      { PIPE_FORMAT_DXT5_SRGBA,       VX_TEX_FORMAT_BC3_SRGB,  16 },
+      { PIPE_FORMAT_BPTC_SRGBA,       VX_TEX_FORMAT_BC7_SRGB,  16 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(block); i++) {
+      if (block[i].pf == pf) {
+         if (bpp) *bpp = block[i].bpp;
+         return block[i].vx;
       }
    }
    if (bpp) *bpp = 4;
@@ -2747,6 +2882,8 @@ vp_vx_image_format(enum pipe_format pf)
    case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT: return VX_TEX_FORMAT_D32S8;
    case PIPE_FORMAT_X32_S8X24_UINT:      return VX_TEX_FORMAT_X32S8;
    case PIPE_FORMAT_S8_UINT:             return VX_TEX_FORMAT_R8UI;
+   case PIPE_FORMAT_B5G6R5_UNORM:        return VX_TEX_FORMAT_R5G6B5_PACK16;
+   case PIPE_FORMAT_B5G5R5A1_UNORM:      return VX_TEX_FORMAT_A1R5G5B5_PACK16;
    default:
       break;
    }
@@ -3121,6 +3258,21 @@ vp_tex_residency_out(const struct vp_tex_mirror *m, struct vp_tex_params *tp)
  * A8R8G8B8; anything the SW sampler decodes itself (depth, float) copies its raw
  * texels. Returns the device address. */
 static bool
+vp_vx_tex_format_is_block(uint32_t vx_format)
+{
+   return vx_format >= (uint32_t)VX_TEX_FORMAT_BC1 &&
+          vx_format <= (uint32_t)VX_TEX_FORMAT_BC7_SRGB;
+}
+
+/* The units a level is stored in along one axis of `n` texels: texels, or the
+ * 4-texel blocks of a block-compressed format. */
+static uint32_t
+vp_tex_units(uint32_t n, bool blk)
+{
+   return blk ? (n + 3u) / 4u : n;
+}
+
+static bool
 vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
               struct pipe_resource *res, enum pipe_format src_format,
               uint32_t w, uint32_t h, uint32_t vx_format, uint32_t bpp,
@@ -3165,6 +3317,9 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
                        vx_format != (uint32_t)VX_TEX_FORMAT_SRGB8A8;
    /* Scratch row for decoding a source-format row to R8G8B8A8 (colour path). */
    uint8_t *rowbuf = is_raw ? NULL : malloc((size_t)w * 4);
+   /* A block-compressed level is laid out in 4x4 blocks of `bpp` bytes: its
+    * units are blocks, ceil(w/4) by ceil(h/4), copied a block row at a time. */
+   const bool blk = vp_vx_tex_format_is_block(vx_format);
 
    if (is_3d) {
       /* Per-level, all-slices layout: level l holds max(depth>>l,1) slices of
@@ -3179,7 +3334,7 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
          uint32_t hl = (h >> l) ? (h >> l) : 1u;
          uint32_t dl = (res->depth0 >> l) ? (res->depth0 >> l) : 1u;
          level_off[l] = total;
-         total += wl * hl * dl;
+         total += vp_tex_units(wl, blk) * vp_tex_units(hl, blk) * dl;
       }
       size_t bytes = (size_t)total * bpp;
       uint8_t *texbuf = malloc(bytes);
@@ -3193,8 +3348,9 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
             uint8_t *map = pipe_texture_map(pipe, res, l, z, PIPE_MAP_READ,
                                             0, 0, wl, hl, &xfer);
             if (!map) { ok = false; break; }
-            uint8_t *dst = texbuf + ((size_t)level_off[l] + (size_t)z * wl * hl) * bpp;
-            vp_decode_slice(dst, map, xfer->stride, wl, hl, bpp, is_raw,
+            const uint32_t uw = vp_tex_units(wl, blk), uh = vp_tex_units(hl, blk);
+            uint8_t *dst = texbuf + ((size_t)level_off[l] + (size_t)z * uw * uh) * bpp;
+            vp_decode_slice(dst, map, xfer->stride, uw, uh, bpp, is_raw,
                             rowbuf, src_format);
             pipe_texture_unmap(pipe, xfer);
          }
@@ -3257,7 +3413,7 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
       uint32_t wl = (w >> l) ? (w >> l) : 1u;
       uint32_t hl = (h >> l) ? (h >> l) : 1u;
       off_texels[l] = total;
-      total += wl * hl;
+      total += vp_tex_units(wl, blk) * vp_tex_units(hl, blk);
    }
    const uint32_t layer_stride = total * bpp;   /* one layer's mip-chain bytes */
 
@@ -3273,8 +3429,8 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
                                          0, 0, wl, hl, &xfer);
          if (!map) { ok = false; break; }
          uint8_t *dst = lbase + (size_t)off_texels[l] * bpp;
-         vp_decode_slice(dst, map, xfer->stride, wl, hl, bpp, is_raw,
-                         rowbuf, src_format);
+         vp_decode_slice(dst, map, xfer->stride, vp_tex_units(wl, blk),
+                         vp_tex_units(hl, blk), bpp, is_raw, rowbuf, src_format);
          pipe_texture_unmap(pipe, xfer);
       }
    }
@@ -3631,6 +3787,7 @@ vp_create_blend_state(struct pipe_context *pipe,
                (VX_OM_BLEND_FUNC_ZERO << 24) | (VX_OM_BLEND_FUNC_ZERO << 16) |
                (VX_OM_BLEND_FUNC_ONE  << 8)  | (VX_OM_BLEND_FUNC_ONE  << 0);
          } else if (r->blend_enable) {
+            cso->rt_blend_mask |= (uint8_t)(1u << i);
             cso->uses_src1 |= util_blend_factor_is_dual_src(r->rgb_src_factor) ||
                               util_blend_factor_is_dual_src(r->alpha_src_factor) ||
                               util_blend_factor_is_dual_src(r->rgb_dst_factor) ||
@@ -4671,7 +4828,7 @@ vp_draw_vbo(struct pipe_context *pipe,
          if (vp->cur_blend && vp->cur_blend->uses_src1)
             routing.sw_om = true;
          for (unsigned i = 0; i < vp->fb_nr_cbufs; i++) {
-            if (vp->fb_color_format[i] != VX_OM_COLOR_FORMAT_A8R8G8B8) {
+            if (!vp_om_ff_routes(vp, i)) {
                routing.sw_om = true;
                break;
             }
@@ -4695,9 +4852,18 @@ vp_draw_vbo(struct pipe_context *pipe,
                                   vp_fs_zfmt(vp->fb_depth) == VP_FS_Z_FLOAT32,
                                   fs->fs_num_color))
             routing.sw_om = true;
+         uint8_t srgb_mask = 0;
+         uint8_t int_fmt[GFX_OM_MAX_RT] = { 0 };
+         for (unsigned i = 0; i < vp->fb_nr_cbufs && i < GFX_OM_MAX_RT; i++) {
+            if (vp->fb_color_format[i] == VX_OM_COLOR_FORMAT_SRGB8A8)
+               srgb_mask |= (uint8_t)(1u << i);
+            if ((vp->fb_color_int_mask >> i) & 1u)
+               int_fmt[i] = (uint8_t)vp->fb_color_format[i];
+         }
          const struct vp_fs_variant_key key =
             vp_fs_key_make(&routing, vp->fb_samples, vp->fb_color_bgra_mask,
-                           vp->fb_color_wide_mask, vp_fs_zfmt(vp->fb_depth));
+                           vp->fb_color_wide_mask, srgb_mask, int_fmt,
+                           vp_fs_zfmt(vp->fb_depth));
          fsv = vp_fs_variant_get(fs, &key);
       }
 
@@ -6182,8 +6348,10 @@ vp_blit_raw_device(struct pipe_context *pipe, struct vp_context *vp,
  * merger's encoders, slice by slice, within the scissor. A 3D source is sampled
  * at each destination slice's depth, filtered between source slices; an array
  * source takes the layer that depth lands on. Returns false, having done
- * nothing, for a blit outside that: depth/stencil, integer, multisample,
- * blended, swizzled or windowed. */
+ * nothing, for a blit outside that: depth/stencil, multisample, blended,
+ * swizzled or windowed. An integer blit samples the stored integers, which the
+ * encoders saturate to the destination's fields; Vulkan allows it only between
+ * integer formats, unfiltered. */
 static bool
 vp_blit_device(struct pipe_context *pipe, struct vp_context *vp,
                const struct pipe_blit_info *info)
@@ -6195,8 +6363,10 @@ vp_blit_device(struct pipe_context *pipe, struct vp_context *vp,
        !(info->mask & PIPE_MASK_RGBA) || src->nr_samples > 1 || dst->nr_samples > 1 ||
        src->target == PIPE_BUFFER || dst->target == PIPE_BUFFER ||
        !info->src.box.depth || !info->dst.box.depth ||
-       util_format_is_pure_integer(info->src.format) ||
-       util_format_is_pure_integer(info->dst.format) ||
+       util_format_is_pure_integer(info->src.format) !=
+          util_format_is_pure_integer(info->dst.format) ||
+       (util_format_is_pure_integer(info->src.format) &&
+        info->filter != PIPE_TEX_FILTER_NEAREST) ||
        util_format_is_depth_or_stencil(info->src.format) ||
        util_format_is_depth_or_stencil(info->dst.format))
       return false;

@@ -1800,13 +1800,25 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          DCRW(VX_DCR_OM_RT_SELECT,     k);
          DCRW(VX_DCR_OM_CBUF_ADDR,     (uint32_t)((mrt_active ? mrt->color_dev[k]
                                                               : color_dev) / 64));
-         DCRW(VX_DCR_OM_CBUF_PITCH,    mrt_active ? mrt->pitch[k] : width * 4);
-         DCRW(VX_DCR_OM_CBUF_WRITEMASK, mrt_active ? mrt->colormask[k]
-                                                   : om->colormask);
-         DCRW(VX_DCR_OM_BLEND_MODE,    mrt_active ? mrt->blend_mode[k]
-                                                  : om->blend_mode);
-         DCRW(VX_DCR_OM_BLEND_FUNC,    mrt_active ? mrt->blend_func[k]
-                                                  : om->blend_func);
+         DCRW(VX_DCR_OM_CBUF_PITCH,    mrt_active ? mrt->pitch[k] : width * om->color_bpp);
+         const uint32_t cfmt = mrt_active ? mrt->color_format[k] : om->color_format;
+         uint32_t cmask = mrt_active ? mrt->colormask[k] : om->colormask;
+         uint32_t bmode = mrt_active ? mrt->blend_mode[k] : om->blend_mode;
+         uint32_t bfunc = mrt_active ? mrt->blend_func[k] : om->blend_func;
+         /* An integer attachment never blends; its writemask covers the bytes
+          * each channel was packed into. */
+         if (vp_om_ff_int_format(cfmt)) {
+            cmask = vp_om_ff_int_writemask(cfmt, cmask);
+            if ((bmode & 0xffffu) != VX_OM_BLEND_MODE_LOGICOP) {
+               bmode = (VX_OM_BLEND_MODE_ADD << 16) | VX_OM_BLEND_MODE_ADD;
+               bfunc = (VX_OM_BLEND_FUNC_ZERO << 24) | (VX_OM_BLEND_FUNC_ZERO << 16)
+                     | (VX_OM_BLEND_FUNC_ONE  << 8)  | (VX_OM_BLEND_FUNC_ONE  << 0);
+            }
+         }
+         DCRW(VX_DCR_OM_CBUF_FORMAT,   vp_om_ff_store_format(cfmt));
+         DCRW(VX_DCR_OM_CBUF_WRITEMASK, cmask);
+         DCRW(VX_DCR_OM_BLEND_MODE,    bmode);
+         DCRW(VX_DCR_OM_BLEND_FUNC,    bfunc);
          DCRW(VX_DCR_OM_BLEND_CONST,   mrt_active ? mrt->blend_const[k]
                                                   : om->blend_const);
          /* The logic op is pipeline-wide in Vulkan, so every attachment gets
