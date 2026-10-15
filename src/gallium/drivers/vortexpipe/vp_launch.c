@@ -53,11 +53,9 @@
 #define VP_JIT_BUF_SIZE  8
 
 /* A storage-image descriptor's lp_jit_image occupies the first bytes of its
- * lp_descriptor slot (image union at offset 0): base pointer at +0 (aliases
- * lp_jit_buffer.ptr), height at +12, row_stride at +24, base_offset at +40. */
+ * lp_descriptor slot (image union at offset 0), its base pointer at +0 (aliasing
+ * lp_jit_buffer.ptr); vp_desc_image_bytes sizes it. */
 #define VP_JIT_IMG_BASE        0
-#define VP_JIT_IMG_HEIGHT      12
-#define VP_JIT_IMG_ROW_STRIDE  24
 
 /* ---- acceleration-structure (BVH) device copy (Phase 7.6) --------- *
  *
@@ -1255,14 +1253,10 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
           * is both read and written each frame; an image the shader only loads
           * is uploaded and released without the readback. */
          uint64_t host_base = 0;
-         uint16_t height    = 0;
-         uint32_t row       = 0;
-         memcpy(&host_base, slot + VP_JIT_IMG_BASE,        sizeof host_base);
-         memcpy(&height,    slot + VP_JIT_IMG_HEIGHT,      sizeof height);
-         memcpy(&row,       slot + VP_JIT_IMG_ROW_STRIDE,  sizeof row);
-         if (!host_base || !height || !row)
-            continue;
+         memcpy(&host_base, slot + VP_JIT_IMG_BASE, sizeof host_base);
          uint32_t isize = vp_desc_image_bytes(slot);
+         if (!host_base || !isize)
+            continue;
          vp_desc_image_stamp_format(slot);
          void *img_upload = (void *)(uintptr_t)host_base;
          bool dirty = true;

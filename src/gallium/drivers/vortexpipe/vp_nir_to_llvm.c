@@ -1912,6 +1912,79 @@ emit_deref(struct vp_tr *t, nir_deref_instr *d)
 
 static void emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in);
 static void emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in);
+static LLVMValueRef emit_image_texel_off(struct vp_tr *t, nir_intrinsic_instr *in,
+                                         LLVMValueRef desc, unsigned bpp);
+
+/* A storage image access's texel coordinates, i32: x; the row y, none for a
+ * buffer or 1D image; and the layer -- an array layer (taken from y for a 1D
+ * array), a cube face (6 * cube + face in a cube array), a 3D slice, or a
+ * subpass input's view layer. A component the coordinate lacks is 0. */
+static void
+img_texel_coords(struct vp_tr *t, nir_intrinsic_instr *in,
+                 LLVMValueRef *x, LLVMValueRef *y, LLVMValueRef *layer)
+{
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+   const bool array = nir_intrinsic_image_array(in);
+   const unsigned n = in->src[1].ssa->num_components;
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef c[3];
+   for (unsigned i = 0; i < 3; i++)
+      c[i] = i < n ? ssa_get(t, in->src[1].ssa->index, i) : zero;
+   *x = c[0];
+   *y = (dim == GLSL_SAMPLER_DIM_BUF || dim == GLSL_SAMPLER_DIM_1D) ? zero : c[1];
+   if (dim == GLSL_SAMPLER_DIM_1D && array)
+      *layer = c[1];
+   else if (array || dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE ||
+            dim == GLSL_SAMPLER_DIM_SUBPASS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
+      *layer = c[2];
+   else
+      *layer = zero;
+}
+
+/* A storage-image value in the 32-bit lane the encoders take: a 16-bit float
+ * widened to f32 bits, a 16-bit integer extended by the format's sign. */
+static LLVMValueRef
+img_lane_in(struct vp_tr *t, LLVMValueRef v, unsigned bits, bool is_float, bool sint)
+{
+   if (bits != 16)
+      return v;
+   LLVMTypeRef i16 = LLVMInt16TypeInContext(t->ctx);
+   v = LLVMBuildTruncOrBitCast(t->b, v, i16, "");
+   if (is_float)
+      return LLVMBuildBitCast(t->b, LLVMBuildFPExt(t->b,
+         LLVMBuildBitCast(t->b, v, LLVMHalfTypeInContext(t->ctx), ""), t->f32, ""), t->i32, "");
+   return sint ? LLVMBuildSExt(t->b, v, t->i32, "") : LLVMBuildZExt(t->b, v, t->i32, "");
+}
+
+/* A decoded 32-bit lane narrowed to a 16-bit result: a float rounded to half,
+ * an integer's low half. */
+static LLVMValueRef
+img_lane_out(struct vp_tr *t, LLVMValueRef v, unsigned bits, bool is_float)
+{
+   if (bits != 16)
+      return v;
+   LLVMTypeRef i16 = LLVMInt16TypeInContext(t->ctx);
+   if (is_float)
+      return LLVMBuildBitCast(t->b, LLVMBuildFPTrunc(t->b,
+         LLVMBuildBitCast(t->b, v, t->f32, ""), LLVMHalfTypeInContext(t->ctx), ""), i16, "");
+   return LLVMBuildTrunc(t->b, v, i16, "");
+}
+
+/* An integer lane saturated to a field of `bits`, unsigned or signed. */
+static LLVMValueRef
+img_int_sat(struct vp_tr *t, LLVMValueRef v, unsigned bits, bool sint)
+{
+   if (bits >= 32)
+      return v;
+   if (sint) {
+      LLVMValueRef hi = LLVMConstInt(t->i32, (1u << (bits - 1)) - 1u, false);
+      LLVMValueRef lo = LLVMConstInt(t->i32, (uint64_t)(int64_t)-(1 << (bits - 1)), true);
+      v = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSGT, v, hi, ""), hi, v, "");
+      return LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, v, lo, ""), lo, v, "");
+   }
+   LLVMValueRef hi = LLVMConstInt(t->i32, (1u << bits) - 1u, false);
+   return LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntUGT, v, hi, ""), hi, v, "");
+}
 
 /* RTU emit helpers (defined after the TEX emitters, below). */
 static LLVMValueRef emit_vx_rt_get(struct vp_tr *t, unsigned slot, LLVMValueRef status);
@@ -2947,6 +3020,26 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          t->fs_live);
       break;
    }
+   /* A storage view has one level; its sample count rides in the descriptor,
+    * where a single-sample image may hold 0. */
+   case nir_intrinsic_image_levels:
+   case nir_intrinsic_bindless_image_levels:
+      ssa_set(t, in->def.index, 0, LLVMConstInt(t->i32, 1, false));
+      break;
+   case nir_intrinsic_image_samples:
+   case nir_intrinsic_bindless_image_samples: {
+      LLVMValueRef desc = intr_src(t, in, 0);
+      LLVMValueRef a = LLVMBuildAdd(t->b, desc, LLVMConstInt(LLVMTypeOf(desc),
+                                    offsetof(struct lp_jit_image, num_samples), false), "");
+      LLVMValueRef ns = LLVMBuildZExt(t->b,
+         LLVMBuildLoad2(t->b, LLVMInt8TypeInContext(t->ctx),
+                        LLVMBuildIntToPtr(t->b, a, t->ptr, ""), "img_samples"),
+         t->i32, "");
+      LLVMValueRef one = LLVMConstInt(t->i32, 1, false);
+      ssa_set(t, in->def.index, 0,
+              LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntUGT, ns, one, ""), ns, one, ""));
+      break;
+   }
    /* imageSize: the extent lavapipe recorded in the descriptor's lp_jit_image --
     * elements for a texel buffer, then width/height, with the layer count of an
     * array image (depth) as its last component; a cube array counts cubes. */
@@ -2977,9 +3070,9 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       break;
    }
    /* Storage-image load/store. The image is a bindless descriptor whose device
-    * address is src[0]; the pixel address is base + base_offset + x*bpp +
-    * y*row_stride (single-mip 2D). A format outside the table fails loud rather
-    * than writing wrong pixels. */
+    * address is src[0]; the texel is at base + emit_image_texel_off (row, layer
+    * or slice, and sample). A format outside the table fails loud rather than
+    * writing wrong pixels. */
    case nir_intrinsic_image_load:
    case nir_intrinsic_bindless_image_load:
    case nir_intrinsic_image_store:
@@ -3067,29 +3160,19 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       LLVMValueRef desc = intr_src(t, in, 0);
       LLVMValueRef dp   = LLVMBuildIntToPtr(t->b, desc, t->ptr, "");
       LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64, dp, "imgbase");
-      LLVMValueRef boff = LLVMBuildZExt(t->b,
-         img_desc_u32(t, desc, VP_JIT_IMG_BASE_OFFSET), t->i64, "");
-      LLVMValueRef row  = LLVMBuildZExt(t->b,
-         img_desc_u32(t, desc, VP_JIT_IMG_ROW_STRIDE), t->i64, "");
-      LLVMValueRef x = LLVMBuildZExt(t->b, ssa_get(t, in->src[1].ssa->index, 0),
-                                     t->i64, "");
-      /* A texel buffer or 1D image has no row: its coordinate's y is undefined. */
-      const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
-      LLVMValueRef y = (dim == GLSL_SAMPLER_DIM_BUF || dim == GLSL_SAMPLER_DIM_1D)
-         ? LLVMConstInt(t->i64, 0, false)
-         : LLVMBuildZExt(t->b, ssa_get(t, in->src[1].ssa->index, 1), t->i64, "");
-      LLVMValueRef off = LLVMBuildAdd(t->b, boff,
-         LLVMBuildAdd(t->b, LLVMBuildMul(t->b, x, LLVMConstInt(t->i64, bpp, false), ""),
-                            LLVMBuildMul(t->b, y, row, ""), ""), "");
-      LLVMValueRef addr = LLVMBuildAdd(t->b, base, off, "");
+      LLVMValueRef addr = LLVMBuildAdd(t->b, base, emit_image_texel_off(t, in, desc, bpp), "");
       LLVMTypeRef i16 = LLVMInt16TypeInContext(t->ctx);
       LLVMTypeRef half = LLVMHalfTypeInContext(t->ctx);
+      const bool sint = store &&
+         nir_alu_type_get_base_type(nir_intrinsic_src_type(in)) == nir_type_int;
       if (store) {
          addr = emit_store_addr(t, addr);
+         const unsigned sbits = nir_src_bit_size(in->src[3]);
+#define IMG_SRC(c) img_lane_in(t, ssa_get(t, in->src[3].ssa->index, c), sbits, is_float, sint)
          if (cls == IMG_RAW32) {
             for (unsigned c = 0; c < nchan; c++) {
-               LLVMValueRef v = ssa_get(t, in->src[3].ssa->index, c);
-               if (!v) continue;
+               if (!ssa_get(t, in->src[3].ssa->index, c)) continue;
+               LLVMValueRef v = IMG_SRC(c);
                LLVMValueRef a = LLVMBuildAdd(t->b, addr,
                   LLVMConstInt(t->i64, c * 4u, false), "");
                LLVMBuildStore(t->b, v, LLVMBuildIntToPtr(t->b, a, t->ptr, ""));
@@ -3097,8 +3180,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          } else if (cls == IMG_ELEM) {
             LLVMTypeRef et = LLVMIntTypeInContext(t->ctx, esz * 8u);
             for (unsigned c = 0; c < nchan; c++) {
-               LLVMValueRef v = ssa_get(t, in->src[3].ssa->index, c);
-               if (!v) continue;
+               if (!ssa_get(t, in->src[3].ssa->index, c)) continue;
+               LLVMValueRef v = IMG_SRC(c);
                LLVMValueRef e;
                switch (ek) {
                case EK_F16:
@@ -3113,7 +3196,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
                   e = LLVMBuildTrunc(t->b, f32bits_to_snorm(t, v, esz * 8u), et, "");
                   break;
                default:
-                  e = LLVMBuildTrunc(t->b, v, et, "");
+                  /* an integer out of the field's range saturates */
+                  e = LLVMBuildTrunc(t->b, img_int_sat(t, v, esz * 8u, ek == EK_SINT), et, "");
                   break;
                }
                LLVMValueRef a = LLVMBuildAdd(t->b, addr,
@@ -3122,7 +3206,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
             }
          } else if (cls == IMG_F16) {
             /* one 16-bit half (relay through the same fptrunc as from_float) */
-            LLVMValueRef v = ssa_get(t, in->src[3].ssa->index, 0);
+            LLVMValueRef v = IMG_SRC(0);
             LLVMValueRef h = LLVMBuildBitCast(t->b,
                LLVMBuildFPTrunc(t->b, LLVMBuildBitCast(t->b, v, t->f32, ""), half, ""),
                i16, "");
@@ -3131,8 +3215,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
             /* single 32-bit packed word: UNORM8, R10G10B10A2 (UNORM/UINT), R11G11B10F */
             LLVMValueRef packed = LLVMConstInt(t->i32, 0, false);
             for (unsigned c = 0; c < nchan; c++) {
-               LLVMValueRef v = ssa_get(t, in->src[3].ssa->index, c);
-               if (!v) continue;
+               if (!ssa_get(t, in->src[3].ssa->index, c)) continue;
+               LLVMValueRef v = IMG_SRC(c);
                LLVMValueRef fld;
                unsigned off;
                switch (cls) {
@@ -3141,8 +3225,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
                case IMG_RGB10A2_UNORM:
                   fld = f32bits_to_unorm(t, v, f_ubits[c]); off = f_off[c]; break;
                case IMG_RGB10A2_UINT:
-                  fld = LLVMBuildAnd(t->b, v,
-                     LLVMConstInt(t->i32, (1u << f_ubits[c]) - 1u, false), "");
+                  fld = img_int_sat(t, v, f_ubits[c], false);
                   off = f_off[c]; break;
                default: /* IMG_RG11B10F */
                   fld = f32bits_to_ufloat(t, v, uf_mant[c]); off = uf_off[c]; break;
@@ -3152,6 +3235,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
             }
             LLVMBuildStore(t->b, packed, LLVMBuildIntToPtr(t->b, addr, t->ptr, ""));
          }
+#undef IMG_SRC
       } else {
          /* Image loads always yield a vec4; channels the format lacks read back
           * as 0 (G,B) and 1 (A) per Vulkan storage-image semantics. */
@@ -3160,7 +3244,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
              cls == IMG_RGB10A2_UINT || cls == IMG_RG11B10F)
             word = LLVMBuildLoad2(t->b, t->i32,
                LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), "img");
-         LLVMTypeRef lt = ity(t, in->def.bit_size);
+         LLVMTypeRef lt = t->i32;
          unsigned one = is_float ? 0x3f800000u : 1u;
          for (unsigned c = 0; c < in->def.num_components; c++) {
             LLVMValueRef val;
@@ -3229,7 +3313,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
                   uf_mant[c]);
                break;
             }
-            ssa_set(t, in->def.index, c, val);
+            ssa_set(t, in->def.index, c, img_lane_out(t, val, in->def.bit_size, is_float));
          }
       }
       break;
@@ -3240,7 +3324,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    case nir_intrinsic_bindless_image_atomic_swap: {
       /* Storage-image atomics. Vulkan permits them only on 32-bit single-channel
        * formats (R32_UINT/SINT, R32_FLOAT), so the pixel is one 4-byte word at
-       * the same single-mip 2D address as image load/store. The RMW reuses the
+       * the same address as image load/store. The RMW reuses the
        * device A-extension path: src[0]=image descriptor, src[1]=coordinate,
        * src[2]=sample, src[3]=data (swap: src[3]=compare, src[4]=new). */
       bool is_swap = (in->intrinsic == nir_intrinsic_image_atomic_swap ||
@@ -3248,20 +3332,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       LLVMValueRef desc = intr_src(t, in, 0);
       LLVMValueRef dp   = LLVMBuildIntToPtr(t->b, desc, t->ptr, "");
       LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64, dp, "imgbase");
-      LLVMValueRef boff = LLVMBuildZExt(t->b,
-         img_desc_u32(t, desc, VP_JIT_IMG_BASE_OFFSET), t->i64, "");
-      LLVMValueRef row  = LLVMBuildZExt(t->b,
-         img_desc_u32(t, desc, VP_JIT_IMG_ROW_STRIDE), t->i64, "");
-      LLVMValueRef x = LLVMBuildZExt(t->b, ssa_get(t, in->src[1].ssa->index, 0),
-                                     t->i64, "");
-      const enum glsl_sampler_dim adim = nir_intrinsic_image_dim(in);
-      LLVMValueRef y = (adim == GLSL_SAMPLER_DIM_BUF || adim == GLSL_SAMPLER_DIM_1D)
-         ? LLVMConstInt(t->i64, 0, false)
-         : LLVMBuildZExt(t->b, ssa_get(t, in->src[1].ssa->index, 1), t->i64, "");
-      LLVMValueRef off = LLVMBuildAdd(t->b, boff,
-         LLVMBuildAdd(t->b, LLVMBuildMul(t->b, x, LLVMConstInt(t->i64, 4, false), ""),
-                            LLVMBuildMul(t->b, y, row, ""), ""), "");
-      LLVMValueRef addr = emit_store_addr(t, LLVMBuildAdd(t->b, base, off, ""));
+      LLVMValueRef addr = emit_store_addr(t,
+         LLVMBuildAdd(t->b, base, emit_image_texel_off(t, in, desc, 4), ""));
       LLVMValueRef p = LLVMBuildIntToPtr(t->b, addr, t->ptr, "");
       emit_atomic_at(t, in, p, 3, is_swap);
       break;
@@ -3561,14 +3633,8 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    LLVMValueRef istride = img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride));
    LLVMValueRef fmt = img_desc_u32(t, desc, offsetof(struct lp_descriptor, functions));
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
-   const unsigned ncoord = in->src[1].ssa->num_components;
-   LLVMValueRef x = ssa_get(t, in->src[1].ssa->index, 0);
-   LLVMValueRef y = (dim == GLSL_SAMPLER_DIM_BUF || dim == GLSL_SAMPLER_DIM_1D || ncoord < 2)
-      ? zero : ssa_get(t, in->src[1].ssa->index, 1);
-   const bool layered = nir_intrinsic_image_array(in) || dim == GLSL_SAMPLER_DIM_3D ||
-                        dim == GLSL_SAMPLER_DIM_SUBPASS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS;
-   LLVMValueRef layer = (layered && ncoord >= 3) ? ssa_get(t, in->src[1].ssa->index, 2)
-                                                 : zero;
+   LLVMValueRef x, y, layer;
+   img_texel_coords(t, in, &x, &y, &layer);
 
    LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->i32,
                              t->ptr };
@@ -3585,6 +3651,35 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
       LLVMValueRef p = LLVMBuildGEP2(t->b, LLVMArrayType(t->i32, 4), out, idx, 2, "");
       ssa_set(t, in->def.index, c, LLVMBuildLoad2(t->b, t->i32, p, "texel"));
    }
+}
+
+/* A storage image texel's byte offset from the image base: x by the texel size,
+ * y by the row stride, the layer (img_texel_coords) by the image stride, and a
+ * multisample image's sample by the sample stride. */
+static LLVMValueRef
+emit_image_texel_off(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc, unsigned bpp)
+{
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+   LLVMValueRef c[3];
+   img_texel_coords(t, in, &c[0], &c[1], &c[2]);
+   for (unsigned i = 0; i < 3; i++)
+      c[i] = LLVMBuildZExt(t->b, c[i], t->i64, "");
+   LLVMValueRef row = LLVMBuildZExt(t->b,
+      img_desc_u32(t, desc, offsetof(struct lp_jit_image, row_stride)), t->i64, "");
+   LLVMValueRef istride = LLVMBuildZExt(t->b,
+      img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride)), t->i64, "");
+   LLVMValueRef off = LLVMBuildZExt(t->b,
+      img_desc_u32(t, desc, offsetof(struct lp_jit_image, base_offset)), t->i64, "");
+   off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, c[0], LLVMConstInt(t->i64, bpp, false), ""), "");
+   off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, c[1], row, ""), "");
+   off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, c[2], istride, ""), "");
+   if (dim == GLSL_SAMPLER_DIM_MS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
+      LLVMValueRef sample = LLVMBuildZExt(t->b, ssa_get(t, in->src[2].ssa->index, 0), t->i64, "");
+      LLVMValueRef sstride = LLVMBuildZExt(t->b,
+         img_desc_u32(t, desc, offsetof(struct lp_jit_image, sample_stride)), t->i64, "");
+      off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, sample, sstride, ""), "");
+   }
+   return off;
 }
 
 /* A store to an image whose format the shader does not know: gfx_image_store_sw
@@ -3619,13 +3714,8 @@ emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    LLVMValueRef istride = img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride));
    LLVMValueRef fmt = img_desc_u32(t, desc, offsetof(struct lp_descriptor, functions));
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
-   const unsigned ncoord = in->src[1].ssa->num_components;
-   LLVMValueRef x = ssa_get(t, in->src[1].ssa->index, 0);
-   LLVMValueRef y = (dim == GLSL_SAMPLER_DIM_BUF || dim == GLSL_SAMPLER_DIM_1D || ncoord < 2)
-      ? zero : ssa_get(t, in->src[1].ssa->index, 1);
-   const bool layered = nir_intrinsic_image_array(in) || dim == GLSL_SAMPLER_DIM_3D;
-   LLVMValueRef layer = (layered && ncoord >= 3) ? ssa_get(t, in->src[1].ssa->index, 2)
-                                                 : zero;
+   LLVMValueRef x, y, layer;
+   img_texel_coords(t, in, &x, &y, &layer);
    LLVMValueRef lanes = tex_i32_scratch(t);
    for (unsigned c = 0; c < 4; c++) {
       LLVMValueRef v = c < nir_src_num_components(in->src[3])

@@ -1103,11 +1103,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * pinned by the static_assert above so a llvmpipe layout change fails the
        * build instead of silently corrupting every UBO/SSBO base. */
       const uint32_t VP_JIT_BUF_PTR = 0u, VP_JIT_BUF_SIZE = 8u;
-      /* A storage image's lp_jit_image shares the slot: base pointer at +0
-       * (aliasing lp_jit_buffer.ptr), height at +12, row stride at +24, base
-       * offset at +40. Same layout the compute path reads. */
-      const uint32_t VP_JIT_IMG_BASE = 0u, VP_JIT_IMG_HEIGHT = 12u,
-                     VP_JIT_IMG_ROW_STRIDE = 24u;
+      /* A storage image's lp_jit_image shares the slot, its base pointer at +0
+       * (aliasing lp_jit_buffer.ptr); vp_desc_image_bytes sizes it. */
+      const uint32_t VP_JIT_IMG_BASE = 0u;
       uint64_t fs_desc_table[GFX_FS_DESC_SLOTS] = { 0 };
       for (uint32_t i = 0; fs_consts && i < GFX_FS_DESC_SLOTS; i++) {
          if (!fs_consts->data[i] || !fs_consts->size[i])
@@ -1175,15 +1173,12 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                      continue;
                   }
                   uint8_t *slot = fs_desc_stage[i] + ioff;
-                  uint64_t img_host = 0; uint16_t img_h = 0;
-                  uint32_t img_row = 0;
-                  memcpy(&img_host,     slot + VP_JIT_IMG_BASE,        sizeof img_host);
-                  memcpy(&img_h,        slot + VP_JIT_IMG_HEIGHT,      sizeof img_h);
-                  memcpy(&img_row,      slot + VP_JIT_IMG_ROW_STRIDE,  sizeof img_row);
-                  if (!img_host || !img_h || !img_row) {
+                  uint64_t img_host = 0;
+                  memcpy(&img_host, slot + VP_JIT_IMG_BASE, sizeof img_host);
+                  const uint32_t isize = vp_desc_image_bytes(slot);
+                  if (!img_host || !isize) {
                      continue;
                   }
-                  const uint32_t isize = vp_desc_image_bytes(slot);
                   vp_desc_image_stamp_format(slot);
                   uint32_t ires_off = 0;
                   bool ires_dirty = true;
@@ -1544,15 +1539,12 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                      continue;
                   }
                   uint8_t *slot = vs_desc_stage[i] + ioff;
-                  uint64_t img_host = 0; uint16_t img_h = 0;
-                  uint32_t img_row = 0;
-                  memcpy(&img_host,     slot + VP_JIT_IMG_BASE,        sizeof img_host);
-                  memcpy(&img_h,        slot + VP_JIT_IMG_HEIGHT,      sizeof img_h);
-                  memcpy(&img_row,      slot + VP_JIT_IMG_ROW_STRIDE,  sizeof img_row);
-                  if (!img_host || !img_h || !img_row) {
+                  uint64_t img_host = 0;
+                  memcpy(&img_host, slot + VP_JIT_IMG_BASE, sizeof img_host);
+                  const uint32_t isize = vp_desc_image_bytes(slot);
+                  if (!img_host || !isize) {
                      continue;
                   }
-                  const uint32_t isize = vp_desc_image_bytes(slot);
                   vp_desc_image_stamp_format(slot);
                   VP_CHECK(vx_buffer_create(dev, isize, 0, &vs_res_bufs[d]),
                            "vx_buffer_create(vs_image)");

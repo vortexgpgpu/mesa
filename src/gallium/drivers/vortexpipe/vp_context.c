@@ -2908,14 +2908,25 @@ vp_desc_image_vx_format(const void *desc)
 }
 
 /* Bytes of an image descriptor's backing from its base: every layer (or slice)
- * when it has more than one, else every row. */
+ * when it has more than one, else every row, and every sample plane of a
+ * multisample image. A texel buffer has no rows: it is its elements, from the
+ * view's offset that llvmpipe folded into the base. */
 uint32_t
 vp_desc_image_bytes(const void *desc)
 {
-   const struct lp_jit_image *img = &((const struct lp_descriptor *)desc)->image;
+   const struct lp_descriptor *d = desc;
+   const struct lp_jit_image *img = &d->image;
+   if (!img->row_stride) {
+      const struct lp_texture_functions *f = d->functions;
+      if (!f || f->state.format == PIPE_FORMAT_NONE)
+         return 0;
+      return img->width * util_format_get_blocksize(f->state.format);
+   }
    uint32_t span = (uint32_t)img->height * img->row_stride;
    if (img->depth > 1 && img->img_stride)
       span = (uint32_t)img->depth * img->img_stride;
+   if (img->num_samples > 1 && img->sample_stride)
+      span += (uint32_t)(img->num_samples - 1) * img->sample_stride;
    return img->base_offset + span;
 }
 
