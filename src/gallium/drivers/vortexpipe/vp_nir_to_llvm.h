@@ -60,8 +60,9 @@ struct vp_sw_routing {
  * blue), `wide_mask` the attachments merged from raw output lanes (wide
  * formats), `srgb_mask` the attachments the shader sRGB-encodes for the
  * fixed-function merger, `int_fmt` (GFX_OM_MAX_RT entries, or NULL) the
- * integer format each attachment packs for that merger (0: none), and `zfmt` the depth attachment's VP_FS_Z_*; all are ignored for
- * VS/compute. Two fragment shaders differing
+ * integer format each attachment packs for that merger (0: none), `zfmt` the
+ * depth attachment's VP_FS_Z_*, and `ms_flags` the VP_FS_MS_* coverage
+ * modifiers; all are ignored for VS/compute. Two fragment shaders differing
  * only in these are different kernels, which is why they are translation inputs
  * rather than draw-time arguments. */
 /* How a fragment's depth is formed for the depth attachment: the 24-bit unorm
@@ -73,11 +74,23 @@ enum vp_fs_zfmt {
    VP_FS_Z_FLOAT32,
 };
 
+/* Multisample coverage a fragment variant computes itself: alpha-to-coverage
+ * (output 0's alpha picks how many samples stay covered) and alpha-to-one (that
+ * alpha then becomes 1). */
+enum vp_fs_ms_flags {
+   VP_FS_MS_A2C   = 1u << 0,
+   VP_FS_MS_A2ONE = 1u << 1,
+   /* One invocation per covered sample (sample shading), each shading its own
+    * sample's position and coverage bit. */
+   VP_FS_MS_SAMPLE_RATE = 1u << 2,
+};
+
 bool vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
                     struct vp_vs_layout *out_vs,
                     const struct vp_sw_routing *routing,
                     unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
-                    uint8_t srgb_mask, const uint8_t *int_fmt, unsigned zfmt);
+                    uint8_t srgb_mask, const uint8_t *int_fmt, unsigned zfmt,
+                    unsigned ms_flags);
 
 /* Release a string returned via vp_nir_to_llvm()'s out_ir. */
 void vp_free_ir(char *ir);

@@ -224,6 +224,7 @@ struct vp_rast_state {
    bool     stipple_strip;       /* the lines are one stippled strip's segments */
    uint64_t strip_heads;         /* run-head bitmask (device), 0 = one run */
    uint32_t rast;               /* GFX_FS_RAST_PACK: stipple, smoothing, centre */
+   uint32_t sample_mask;        /* the pipeline's sample mask (GFX_FS_ARG_SMASK) */
 };
 
 /* Per-attachment output-merger state for a draw targeting >1 colour
@@ -278,6 +279,8 @@ struct vp_tex_params {
    bool        unnormalized; /* coordinates are in texels */
    bool        seamless;     /* cube filtering crosses face edges */
    uint32_t    aniso;        /* maxAnisotropy; 0 or 1 => isotropic */
+   uint32_t    samples;      /* a multisample image's samples; 0 otherwise */
+   uint32_t    sample_stride; /* bytes between its sample planes */
    uint32_t    border_t[4]; /* border colour R,G,B,A: float bits, or integers */
    uint32_t    levels;      /* mip levels the view exposes */
    /* Sparse page residency (see gfx_sw_texstate_t); residency 0 = fully resident. */

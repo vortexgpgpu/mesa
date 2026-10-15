@@ -163,6 +163,10 @@ struct vp_tex_mirror {
    uint64_t              dev_addr;
    uint32_t              mip_off[VX_TEX_LOD_MAX + 1];
    uint32_t              layer_stride;
+   /* A multisample image: its samples, and the bytes between their planes, each
+    * plane holding every layer. */
+   uint32_t              samples;
+   uint32_t              sample_stride;
    /* A sparse resource's page residency bitmap follows its texels in `buf`, at
     * res_off bytes (0 = none); see gfx_sw_texstate_t for the other fields. */
    uint32_t              res_off;
@@ -299,6 +303,9 @@ struct vp_fs_variant_key {
    uint8_t              int_fmt[GFX_OM_MAX_RT];
    /* How the fragment depth is formed for the depth attachment (VP_FS_Z_*). */
    uint8_t              zfmt;
+   /* Multisample coverage modifiers (VP_FS_MS_*); alpha-to-coverage and
+    * alpha-to-one apply at one sample too, sample-rate shading only above it. */
+   uint8_t              ms_flags;
 };
 
 /* One compiled fragment shader: its image, and the device residency handles
@@ -428,6 +435,9 @@ struct vp_cso {
     * before it runs is observable, unless it declares early fragment tests. */
    bool     fs_writes_memory;
    bool     fs_early_tests;
+   /* The FS reads gl_SampleID or gl_SamplePosition, or has a sample-qualified
+    * input, which makes it run once per sample. */
+   bool     fs_sample_shading;
 };
 
 /* Captured + VX-encoded output-merger state. create_*_state
@@ -467,6 +477,8 @@ struct vp_blend_cso {
    /* Some attachment blends with a second-source factor, which only the
     * software merger implements. */
    bool     uses_src1;
+   /* Multisample coverage from alpha (VP_FS_MS_A2C | VP_FS_MS_A2ONE). */
+   uint8_t  ms_flags;
 };
 
 /* Captured rasterizer state: the face-cull inputs the device front end
@@ -758,6 +770,8 @@ struct vp_context {
    unsigned              fb_width, fb_height;
    uint8_t               fb_viewmask;         /* multiview: one bit per view */
    unsigned              fb_samples;     /* samples per pixel; 1 = single-sample */
+   unsigned              sample_mask;    /* set_sample_mask: bit k enables sample k */
+   unsigned              min_samples;    /* set_min_samples: samples shaded per pixel */
    /* All bound colour attachments (fb_color == fb_cbufs[0]). A draw to
     * >1 attachment renders each into its own resident device buffer and writes
     * each back at sync. */
@@ -784,19 +798,6 @@ struct vp_context {
     * from fb_color_bpp because the flush back to the resource runs as part of
     * binding the *next* framebuffer, when fb_color_bpp already describes it. */
    unsigned              rfb_bpp;
-   /* Colour format the resident planes hold, carried for the same reason as
-    * rfb_bpp: the multisample resolve runs during that same flush and has to
-    * decode the samples in the format they were written, not the next pass's. */
-   unsigned              rfb_cfmt;
-   /* Destination for the pass-end multisample resolve: one texel per pixel,
-    * folded from rcb's samples on the device. Only allocated when rfb_s > 1;
-    * at one sample the resident plane is already what the resource wants. */
-   vx_buffer_h           rcb_resolved;
-   /* Whether this multisample pass's colour has left through a resolve. The
-    * resolve is its only route out, so a pass that ends without one has
-    * rendered into a plane nothing reads -- worth saying rather than dropping
-    * silently. Meaningless at one sample. */
-   bool                  rfb_resolved;
    /* The level and layer of RT0 and of the depth/stencil attachment the resident
     * planes mirror. Part of their key, so a multiview pass moving to the next
     * view resolves the current one back to its own layer before loading the
@@ -844,6 +845,8 @@ struct vp_context {
                                   const struct pipe_blend_state *);
    void  (*lp_bind_blend_state)(struct pipe_context *, void *);
    void  (*lp_delete_blend_state)(struct pipe_context *, void *);
+   void  (*lp_set_sample_mask)(struct pipe_context *, unsigned);
+   void  (*lp_set_min_samples)(struct pipe_context *, unsigned);
    void  (*lp_set_blend_color)(struct pipe_context *,
                                const struct pipe_blend_color *);
    void  (*lp_set_stencil_ref)(struct pipe_context *,

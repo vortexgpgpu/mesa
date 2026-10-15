@@ -129,6 +129,8 @@ vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev, const struct vp_tex_pa
    ts->compare_func = tex->compare_func;
    ts->swizzle = tex->swizzle;
    ts->layer_stride = tex->layer_stride;
+   ts->samples  = tex->samples;
+   ts->sample_stride = tex->sample_stride;
    ts->min_lod  = tex->min_lod;
    ts->max_lod  = tex->max_lod;
    ts->lod_bias = tex->lod_bias;
@@ -1086,6 +1088,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                                  ? GFX_FS_CLIP_PACK(layout->clip_off, layout->clip_count) : 0u;
       argblk[GFX_FS_ARG_PROVOKE] = rs->provoke;
       argblk[GFX_FS_ARG_RAST] = rs->rast;
+      argblk[GFX_FS_ARG_SMASK] = rs->sample_mask;
 
       /* OM aperture geometry: pad the render target to a power of two on each axis
        * so a fragment export's address is a shift, not a multiply. record_shift 3 =

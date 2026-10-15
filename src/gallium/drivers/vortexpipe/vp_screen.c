@@ -1083,9 +1083,11 @@ vp_screen_is_format_supported(struct pipe_screen *screen,
    /* Without a Vortex device this screen is plain llvmpipe; keep its answer. */
    if (!vps->dev)
       return true;
-   /* The device path is single-sample (see the multisample features reported
-    * off in lvp_device.c). */
-   if (sample_count > 1 || storage_sample_count > 1)
+   /* The rasterizer places the standard 4x pattern and nothing else, so 4 is
+    * the only sample count beyond 1 the device serves -- for every format it
+    * can store, which the merger and the resolve handle per sample. */
+   if ((sample_count > 1 && sample_count != 4) ||
+       (storage_sample_count > 1 && storage_sample_count != 4))
       return false;
    return vp_device_format_supported(format, usage);
 }

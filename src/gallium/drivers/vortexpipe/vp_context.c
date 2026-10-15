@@ -187,7 +187,7 @@ vp_create_compute_state(struct pipe_context *pipe,
       cso->num_tex_pairs = cs_pairs > 0 ? (unsigned)cs_pairs : 0u;
       cso->uses_addr_table  = vp_nir_uses_addr_table(cs_nir);
       cso->typeless_indexed = vp_nir_typeless_indexed(cs_nir);
-      if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24)) {
+      if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24, 0)) {
          if (vp_compile_vxbin(ir, VP_STARTUP_FS, vp_nir_uses_sw_abi(cs_nir),
                               &cso->vxbin, &cso->vxbin_size))
             vp_dbg("vortexpipe: compiled shader -> %zu-byte .vxbin",
@@ -994,7 +994,7 @@ vp_fs_uses_sw_texop(struct nir_shader *nir)
 static struct vp_fs_variant_key
 vp_fs_key_make(const struct vp_sw_routing *routing, unsigned samples,
                uint8_t bgra_mask, uint8_t wide_mask, uint8_t srgb_mask,
-               const uint8_t *int_fmt, unsigned zfmt)
+               const uint8_t *int_fmt, unsigned zfmt, unsigned ms_flags)
 {
    struct vp_fs_variant_key k;
    memset(&k, 0, sizeof(k));
@@ -1003,6 +1003,7 @@ vp_fs_key_make(const struct vp_sw_routing *routing, unsigned samples,
    k.bgra_mask = bgra_mask;
    k.wide_mask = wide_mask;
    k.zfmt = (uint8_t)zfmt;
+   k.ms_flags = (uint8_t)ms_flags;
    if (k.wide_mask) {
       k.routing.sw_om = true;
    }
@@ -1053,6 +1054,7 @@ vp_fs_key_equal(const struct vp_fs_variant_key *a,
        && a->srgb_mask == b->srgb_mask
        && !memcmp(a->int_fmt, b->int_fmt, sizeof a->int_fmt)
        && a->zfmt == b->zfmt
+       && a->ms_flags == b->ms_flags
        && a->routing.sw_tex == b->routing.sw_tex
        && a->routing.sw_om == b->routing.sw_om
        && a->routing.sw_raster == b->routing.sw_raster;
@@ -1073,7 +1075,7 @@ vp_fs_variant_compile(struct vp_cso *cso, struct vp_fs_variant *v,
     * error, and the caller needs the two apart to say which happened. */
    if (!vp_nir_to_llvm(cso->fs_nir, &ir, NULL, &v->key.routing, v->key.samples,
                        v->key.bgra_mask, v->key.wide_mask, v->key.srgb_mask,
-                       v->key.int_fmt, v->key.zfmt))
+                       v->key.int_fmt, v->key.zfmt, v->key.ms_flags))
       return false;
    /* Co-compile the gfx_sw ABI whenever this variant could call it -- a
     * routed-to-SW unit, or any shader that samples a texture (a mipmapped
@@ -1187,6 +1189,8 @@ vp_create_fs_state(struct pipe_context *pipe,
       cso->fs_writes_memory = ((struct nir_shader *)state->ir.nir)->info.writes_memory;
       cso->fs_early_tests =
          ((struct nir_shader *)state->ir.nir)->info.fs.early_fragment_tests;
+      cso->fs_sample_shading =
+         ((struct nir_shader *)state->ir.nir)->info.fs.uses_sample_shading;
       /* The descriptors the FS reaches (SSBO/UBO/AS) — recorded for
        * the descriptor-blob relocation the SSBO path needs (follow-up). */
       vp_scan_descriptors((struct nir_shader *)state->ir.nir,
@@ -1245,7 +1249,7 @@ vp_create_fs_state(struct pipe_context *pipe,
        * yet, so a pipeline that turns out to render blue-first compiles its
        * variant on its first draw instead. */
       const struct vp_fs_variant_key k0 =
-         vp_fs_key_make(&cso->fs_routing, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24);
+         vp_fs_key_make(&cso->fs_routing, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24, 0);
       if (!vp_fs_variant_get(cso, &k0)) {
          mesa_logw("vortexpipe: FS NIR->LLVM unavailable; "
                    "fragment stage runs on llvmpipe");
@@ -2110,16 +2114,6 @@ vp_set_framebuffer_state(struct pipe_context *pipe,
          vp->fb_color_ok = false;
          break;
       }
-      /* The resident planes are expanded across samples a 32-bit word at a
-       * time, and the pass-end resolve is written for that width. A narrow
-       * attachment would be expanded as if it were four bytes wide. */
-      if (bpp != 4 && vp->fb_samples > 1) {
-         mesa_logw("vortexpipe: colour attachment %u is %u bytes per texel, "
-                   "which has no multisample path; this render pass runs on "
-                   "llvmpipe", i, bpp);
-         vp->fb_color_ok = false;
-         break;
-      }
       vp->fb_color_format[i] = vxfmt;
       vp->fb_color_bpp[i]    = bpp;
       if (bgra) {
@@ -2174,32 +2168,20 @@ vp_resource_rw(struct pipe_context *pipe, struct pipe_resource *res,
    return true;
 }
 
-static bool
-vp_fb_color_read(struct pipe_context *pipe, struct vp_context *vp,
-                 unsigned view, void *dst)
-{
-   return vp_resource_rw(pipe, vp->fb_color, vp->fb_cbuf_level[0],
-                         vp->fb_cbuf_layer[0] + view, vp->fb_width, vp->fb_height,
-                         vp->fb_color_bpp[0], dst, false);
-}
-
-/* Expand a single-sample w*h plane in place into the sample-major multisample
- * layout, replicating each pixel across its samples. The buffer must already be
- * w*h*samples words; the source occupies its first w*h. Walked backwards so the
- * expansion cannot overwrite a pixel it has not read yet.
- *
- * Groundwork only: nothing sets a sample count above 1 yet, so this is unreached
- * until the multisample fragment path exists. The row strides the merger reads
- * (om_state_t cbuf_pitch/zbuf_pitch) and the pass-end readback are still
- * single-sample and must move with it. */
+/* Expand a single-sample w*h plane of `bpp`-byte texels in place into the
+ * sample-major multisample layout, replicating each pixel across its samples.
+ * The buffer must already hold w*h*samples texels; the source occupies its first
+ * w*h. Walked backwards so the expansion cannot overwrite a pixel it has not
+ * read yet. */
 static void
-vp_fb_expand_samples(void *buf, unsigned w, unsigned h, unsigned samples)
+vp_fb_expand_samples(void *buf, unsigned w, unsigned h, unsigned bpp, unsigned samples)
 {
-   uint32_t *p = (uint32_t *)buf;
+   uint8_t *p = (uint8_t *)buf;
    for (size_t i = (size_t)w * h; i-- > 0; ) {
-      const uint32_t v = p[i];
-      for (unsigned k = 0; k < samples; k++) {
-         p[i * samples + k] = v;
+      uint8_t v[16];
+      memcpy(v, p + i * bpp, bpp);
+      for (unsigned k = samples; k-- > 0; ) {
+         memcpy(p + (i * samples + k) * bpp, v, bpp);
       }
    }
 }
@@ -2336,6 +2318,8 @@ vp_zs_format_resident(enum pipe_format fmt)
    }
 }
 
+static void vp_dirty_resource(struct pipe_context *pipe, struct pipe_resource *res);
+
 /* The host bytes of sample plane `sample` of one level and layer of a
  * multisample resource, which llvmpipe stores one whole image per sample,
  * `sample_stride` apart. NULL when its storage is not directly addressable. */
@@ -2349,6 +2333,49 @@ vp_sample_plane(struct pipe_resource *res, unsigned level, unsigned layer,
    *row_stride = lpr->row_stride[level];
    return (uint8_t *)lpr->tex_data + lpr->mip_offsets[level]
         + (size_t)layer * lpr->img_stride[level] + (size_t)sample * lpr->sample_stride;
+}
+
+/* Copy one level and layer of a colour attachment between `host` and its
+ * resource. `host` holds a multisample image's samples interleaved within a
+ * pixel, ((y*w + x)*S + k)*bpp, as the merger addresses them; llvmpipe keeps one
+ * whole image per sample. A single-sample resource read for S > 1 samples has
+ * each pixel replicated across them. */
+static bool
+vp_color_rw(struct pipe_context *pipe, struct pipe_resource *res, unsigned level,
+            unsigned layer, unsigned w, unsigned h, unsigned bpp, unsigned S, void *host,
+            bool write)
+{
+   if (!res)
+      return false;
+   if (S <= 1 || res->nr_samples <= 1) {
+      if (S > 1 && write)
+         return false;
+      if (!vp_resource_rw(pipe, res, level, layer, w, h, bpp, host, write))
+         return false;
+      if (S > 1)
+         vp_fb_expand_samples(host, w, h, bpp, S);
+      return true;
+   }
+   llvmpipe_flush_resource(pipe, res, level, !write, true, false, "vortexpipe colour");
+   for (unsigned k = 0; k < S; k++) {
+      unsigned stride = 0;
+      uint8_t *plane = vp_sample_plane(res, level, layer, k, &stride);
+      if (!plane)
+         return false;
+      for (unsigned y = 0; y < h; y++) {
+         uint8_t *m = plane + (size_t)y * stride;
+         uint8_t *t = (uint8_t *)host + (size_t)y * w * S * bpp + (size_t)k * bpp;
+         for (unsigned x = 0; x < w; x++) {
+            if (write)
+               memcpy(m + (size_t)x * bpp, t + (size_t)x * S * bpp, bpp);
+            else
+               memcpy(t + (size_t)x * S * bpp, m + (size_t)x * bpp, bpp);
+         }
+      }
+   }
+   if (write)
+      vp_dirty_resource(pipe, res);
+   return true;
 }
 
 /* Read the depth/stencil attachment into the device's words, sample-major
@@ -2450,56 +2477,6 @@ vp_dev_upload(vx_device_h dev, const void *src, size_t bytes,
 
 /* Copy the resident colour buffer back to the framebuffer's colour resource so
  * the host / a present / an llvmpipe read observes the rendered result. */
-/* Carry a multisample pass out when it ends without a resolve.
- *
- * The resident plane holds the samples interleaved within a row -- pixel i's
- * samples are adjacent -- while llvmpipe holds a multisample resource as one
- * whole-image plane per sample, `sample_stride` apart. A 2D transfer cannot
- * express the second, which is why the ordinary path cannot do this: it has one
- * destination per pixel and needs one per sample. Writing the planes directly
- * is that missing sample index.
- *
- * A pass ending without a resolve is an application reading the attachment it
- * rendered into (sampling it as a sampler2DMS), so leaving the clear hands it a
- * blank image. Returns false if the resource's host range is unavailable, and
- * the caller reports that rather than pretending the colour arrived. */
-static bool
-vp_fb_sync_out_multisample(struct vp_context *vp)
-{
-   const struct llvmpipe_resource *lpr = llvmpipe_resource_const(vp->rfb_res);
-   if (!llvmpipe_resource_is_texture(vp->rfb_res) || !lpr->tex_data ||
-       !lpr->sample_stride || vp->rfb_bpp != 4) {
-      return false;
-   }
-
-   const uint32_t w = vp->rfb_w, h = vp->rfb_h, ns = vp->rfb_s;
-   const size_t   words = (size_t)w * h * ns;
-   uint32_t      *src   = (uint32_t *)malloc(words * 4);
-   if (!src) {
-      return false;
-   }
-   bool ok = vp_buffer_readback(vp->dev, vp->rcb, src, (uint32_t)(words * 4));
-   if (ok) {
-      const unsigned lvl = vp->rfb_level;
-      uint8_t *base = (uint8_t *)lpr->tex_data + lpr->mip_offsets[lvl]
-                    + (size_t)vp->rfb_layer * lpr->img_stride[lvl];
-      for (uint32_t sample = 0; sample < ns; sample++) {
-         uint8_t *plane = base + (size_t)sample * lpr->sample_stride;
-         for (uint32_t y = 0; y < h; y++) {
-            uint32_t *dst = (uint32_t *)(plane + (size_t)y * lpr->row_stride[lvl]);
-            const uint32_t *row = src + (size_t)y * w * ns;
-            for (uint32_t x = 0; x < w; x++) {
-               dst[x] = row[(size_t)x * ns + sample];
-            }
-         }
-      }
-   }
-   free(src);
-   return ok;
-}
-
-static void vp_dirty_resource(struct pipe_context *pipe, struct pipe_resource *res);
-
 /* Write the resident depth/stencil words back to the attachment in its own
  * format -- the inverse of vp_fb_depth_read, for the aspects the pass wrote.
  * Whatever reads the attachment after the pass (an input attachment, a depth
@@ -2563,33 +2540,17 @@ vp_fb_sync_out(struct pipe_context *pipe, struct vp_context *vp)
     * device-only, and only the extra attachments go back. */
    if (!vp->rfb_dirty || !vp->rcb)
       return;
-   /* A multisample pass's resident plane holds one colour per sample, and the
-    * copy below writes one per pixel through a 2D transfer that has no sample
-    * index to write the rest through. Such a pass leaves by its resolve
-    * (vp_blit), which folds the samples on the device and writes the single
-    * texel per pixel the resolve target wants. A pass that ends without one has
-    * rendered somewhere nothing will read, and the attachment keeps whatever
-    * llvmpipe cleared it to -- say so, because the alternative is a blank image
-    * with no explanation. Carrying such a pass out needs the samples written
-    * back to the multisample resource, which a 2D transfer cannot do. */
-   if (vp->rfb_s > 1) {
-      if (vp->rfb_res && !vp->rfb_resolved &&
-          !vp_fb_sync_out_multisample(vp)) {
-         mesa_loge("vortexpipe: a %ux multisample pass ended without a resolve "
-                   "and its colour could not be written back; the attachment "
-                   "keeps its clear", vp->rfb_s);
-      }
-      vp->rfb_dirty = false;
-      return;
-   }
-   const uint32_t bytes = vp->rfb_w * vp->rfb_h * vp->rfb_bpp;
+   /* A multisample pass writes every sample back, so the multisample resource
+    * holds what was rendered whether or not a resolve also read it. */
+   const uint32_t S = vp->rfb_s > 1 ? vp->rfb_s : 1u;
+   const uint32_t bytes = vp->rfb_w * vp->rfb_h * vp->rfb_bpp * S;
    /* One staging buffer serves every attachment, so it has to be as wide as the
     * widest of them. The widths come from rmrt_bpp, not from the framebuffer
     * state: this flush runs while the *next* framebuffer is being bound, and
     * fb_color_bpp already describes that one. */
    uint32_t stage = bytes;
    for (unsigned k = 1; k < vp->rmrt_nr; k++) {
-      const uint32_t kb = vp->rfb_w * vp->rfb_h * vp->rmrt_bpp[k];
+      const uint32_t kb = vp->rfb_w * vp->rfb_h * vp->rmrt_bpp[k] * S;
       if (kb > stage) {
          stage = kb;
       }
@@ -2597,19 +2558,22 @@ vp_fb_sync_out(struct pipe_context *pipe, struct vp_context *vp)
    void *host = malloc(stage);
    if (host && (!vp->rfb_res ||
                 vp_buffer_readback(vp->dev, vp->rcb, host, bytes))) {
-      if (vp->rfb_res)
-         vp_resource_rw(pipe, vp->rfb_res, vp->rfb_level, vp->rfb_layer, vp->rfb_w,
-                        vp->rfb_h, vp->rfb_bpp, host, true);
+      if (vp->rfb_res &&
+          !vp_color_rw(pipe, vp->rfb_res, vp->rfb_level, vp->rfb_layer, vp->rfb_w,
+                       vp->rfb_h, vp->rfb_bpp, S, host, true))
+         mesa_loge("vortexpipe: colour attachment 0 could not be written back; it "
+                   "keeps what it held");
       /* Write each extra colour attachment (1..) back to its resource. */
       for (unsigned k = 1; k < vp->rmrt_nr; k++) {
          if (!vp->rcb_extra[k] || !vp->rmrt_res[k] || !vp->rmrt_bpp[k]) {
             continue;
          }
-         const uint32_t kb = vp->rfb_w * vp->rfb_h * vp->rmrt_bpp[k];
-         if (vp_buffer_readback(vp->dev, vp->rcb_extra[k], host, kb)) {
-            vp_resource_rw(pipe, vp->rmrt_res[k], vp->rmrt_level[k], vp->rmrt_layer[k],
-                           vp->rfb_w, vp->rfb_h, vp->rmrt_bpp[k], host, true);
-         }
+         const uint32_t kb = vp->rfb_w * vp->rfb_h * vp->rmrt_bpp[k] * S;
+         if (!vp_buffer_readback(vp->dev, vp->rcb_extra[k], host, kb) ||
+             !vp_color_rw(pipe, vp->rmrt_res[k], vp->rmrt_level[k], vp->rmrt_layer[k],
+                          vp->rfb_w, vp->rfb_h, vp->rmrt_bpp[k], S, host, true))
+            mesa_loge("vortexpipe: colour attachment %u could not be written back; it "
+                      "keeps what it held", k);
       }
    }
    free(host);
@@ -2624,7 +2588,6 @@ vp_fb_invalidate(struct pipe_context *pipe, struct vp_context *vp)
    vp_fb_sync_out(pipe, vp);
    if (vp->rcb) { vx_buffer_release(vp->rcb); vp->rcb = NULL; }
    if (vp->rzb) { vx_buffer_release(vp->rzb); vp->rzb = NULL; }
-   if (vp->rcb_resolved) { vx_buffer_release(vp->rcb_resolved); vp->rcb_resolved = NULL; }
    /* Drop the extra colour attachments. */
    for (unsigned k = 0; k < GFX_OM_MAX_RT; k++) {
       if (vp->rcb_extra[k]) { vx_buffer_release(vp->rcb_extra[k]); vp->rcb_extra[k] = NULL; }
@@ -2678,19 +2641,17 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
    const uint32_t cdev_bytes = cbytes * S;
    const uint32_t zdev_bytes = zbytes * S;
 
-   /* colour init: capture the attachment's current contents (the render pass's
-    * loadOp=CLEAR already cleared the resource via llvmpipe). The attachment is
-    * single-sample, so every sample of a pixel starts at that pixel's value. */
-   /* A depth-only pass has no colour attachment; the merger still stores the
+   /* colour init: capture the attachment's current contents, every sample of
+    * it (the render pass's loadOp already ran on the resource via llvmpipe). A
+    * depth-only pass has no colour attachment; the merger still stores the
     * fragment's colour, so it gets a device-only plane nothing reads back. */
    void *cinit = malloc(cdev_bytes);
    bool cok = cinit != NULL;
    if (cok && vp->fb_color)
-      cok = vp_fb_color_read(pipe, vp, view, cinit);
+      cok = vp_color_rw(pipe, vp->fb_color, vp->fb_cbuf_level[0], layer, w, h, cbpp, S,
+                        cinit, false);
    else if (cok)
       memset(cinit, 0, cdev_bytes);
-   if (cok && S > 1)
-      vp_fb_expand_samples(cinit, w, h, S);
    if (cok)
       cok = vp_dev_upload(vp->dev, cinit, cdev_bytes, &vp->rcb, color_dev);
    free(cinit);
@@ -2713,16 +2674,6 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
    free(zinit);
    if (!zok) { vx_buffer_release(vp->rcb); vp->rcb = NULL; return false; }
 
-   /* Destination for the pass-end resolve. The samples are folded on the
-    * device, so the host copy reads one texel per pixel out of this rather than
-    * S of them out of the plane above. */
-   if (S > 1 &&
-       vx_buffer_create(vp->dev, cbytes, 0, &vp->rcb_resolved) != VX_SUCCESS) {
-      vx_buffer_release(vp->rcb); vp->rcb = NULL;
-      vx_buffer_release(vp->rzb); vp->rzb = NULL;
-      return false;
-   }
-
    vp->rfb_res = vp->fb_color;
    vp->rfb_w = w; vp->rfb_h = h; vp->rfb_s = vp->fb_samples;
    vp->rfb_level = vp->fb_cbuf_level[0];
@@ -2730,11 +2681,9 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
    vp->rfb_zlevel = vp->fb_zs_level;
    vp->rfb_zlayer = zlayer;
    vp->rfb_bpp = cbpp;
-   vp->rfb_cfmt = vp->fb_color_format[0];
    vp->rfb_dirty = false;
    vp->rfb_zres = vp->fb_depth;
    vp->rfb_zdirty = vp->rfb_sdirty = false;
-   vp->rfb_resolved = false;
    return true;
 }
 
@@ -2805,14 +2754,15 @@ vp_fb_ensure_mrt(struct pipe_context *pipe, struct vp_context *vp,
          if (!vp_mrt_bound(vp, k))
             continue;
          const uint32_t bpp = vp->fb_color_bpp[k] ? vp->fb_color_bpp[k] : 4u;
-         const uint32_t bytes = w * h * bpp;
+         const uint32_t S = vp->fb_samples ? vp->fb_samples : 1u;
+         const uint32_t bytes = w * h * bpp * S;
          uint64_t dev = 0;
          void *cinit = malloc(bytes);
          const unsigned level = vp->fb_cbuf_level[k];
          const unsigned layer = vp->fb_cbuf_layer[k] + view;
          bool ok = cinit && vp->fb_cbufs[k] &&
-                   vp_resource_rw(pipe, vp->fb_cbufs[k], level, layer, w, h, bpp,
-                                  cinit, false);
+                   vp_color_rw(pipe, vp->fb_cbufs[k], level, layer, w, h, bpp, S,
+                               cinit, false);
          if (ok)
             ok = vp_dev_upload(vp->dev, cinit, bytes, &vp->rcb_extra[k], &dev);
          free(cinit);
@@ -3395,6 +3345,8 @@ vp_tex_residency_out(const struct vp_tex_mirror *m, struct vp_tex_params *tp)
    if (!tp)
       return;
    tp->residency = m->res_off ? m->dev_addr + m->res_off : 0u;
+   tp->samples = m->samples;
+   tp->sample_stride = m->sample_stride;
    tp->res_page = m->res_page;
    tp->res_layer_bits = m->res_layer_bits;
    memcpy(tp->res_level, m->res_level, sizeof tp->res_level);
@@ -3565,29 +3517,46 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
       total += vp_tex_units(wl, blk) * vp_tex_units(hl, blk);
    }
    const uint32_t layer_stride = total * bpp;   /* one layer's mip-chain bytes */
+   /* A multisample image (one level) uploads every sample: plane k holds all of
+    * sample k's layers and starts k * sample_stride bytes in. The transfer API
+    * has no sample index, so the planes are read where llvmpipe keeps them. */
+   const uint32_t samples = res->nr_samples > 1 ? res->nr_samples : 1u;
+   const uint32_t sample_stride = layer_stride * layers;
+   if (samples > 1)
+      llvmpipe_flush_resource(pipe, res, 0, true, true, false, "vortexpipe texture");
 
-   uint8_t *texbuf = malloc((size_t)layer_stride * layers);
+   uint8_t *texbuf = malloc((size_t)sample_stride * samples);
    bool ok = texbuf != NULL && (is_raw || rowbuf != NULL);
-   for (uint32_t layer = 0; ok && layer < layers; layer++) {
-      uint8_t *lbase = texbuf + (size_t)layer * layer_stride;
-      for (uint32_t l = 0; ok && l <= last; l++) {
-         uint32_t wl = (w >> l) ? (w >> l) : 1u;
-         uint32_t hl = (h >> l) ? (h >> l) : 1u;
-         struct pipe_transfer *xfer = NULL;
-         uint8_t *map = pipe_texture_map(pipe, res, l, layer, PIPE_MAP_READ,
-                                         0, 0, wl, hl, &xfer);
-         if (!map) { ok = false; break; }
-         uint8_t *dst = lbase + (size_t)off_texels[l] * bpp;
-         vp_decode_slice(dst, map, xfer->stride, vp_tex_units(wl, blk),
-                         vp_tex_units(hl, blk), bpp, is_raw, rowbuf, src_format);
-         pipe_texture_unmap(pipe, xfer);
+   for (uint32_t k = 0; ok && k < samples; k++) {
+      for (uint32_t layer = 0; ok && layer < layers; layer++) {
+         uint8_t *lbase = texbuf + (size_t)k * sample_stride + (size_t)layer * layer_stride;
+         if (samples > 1) {
+            unsigned stride = 0;
+            uint8_t *plane = vp_sample_plane(res, 0, layer, k, &stride);
+            if (!plane) { ok = false; break; }
+            vp_decode_slice(lbase, plane, stride, vp_tex_units(w, blk),
+                            vp_tex_units(h, blk), bpp, is_raw, rowbuf, src_format);
+            continue;
+         }
+         for (uint32_t l = 0; ok && l <= last; l++) {
+            uint32_t wl = (w >> l) ? (w >> l) : 1u;
+            uint32_t hl = (h >> l) ? (h >> l) : 1u;
+            struct pipe_transfer *xfer = NULL;
+            uint8_t *map = pipe_texture_map(pipe, res, l, layer, PIPE_MAP_READ,
+                                            0, 0, wl, hl, &xfer);
+            if (!map) { ok = false; break; }
+            uint8_t *dst = lbase + (size_t)off_texels[l] * bpp;
+            vp_decode_slice(dst, map, xfer->stride, vp_tex_units(wl, blk),
+                            vp_tex_units(hl, blk), bpp, is_raw, rowbuf, src_format);
+            pipe_texture_unmap(pipe, xfer);
+         }
       }
    }
 
    for (uint32_t l = 0; l <= (uint32_t)VX_TEX_LOD_MAX; l++)
       mip_off[l] = off_texels[l <= last ? l : last] * bpp;
 
-   size_t up_bytes = (size_t)layer_stride * layers;
+   size_t up_bytes = (size_t)sample_stride * samples;
    if (ok)
       ok = vp_sparse_append(res, &m, &texbuf, &up_bytes);
    if (ok)
@@ -3596,6 +3565,8 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
    free(rowbuf);
    if (!ok) return false;
    m.layer_stride = (layers > 1) ? layer_stride : 0u;
+   m.samples = samples > 1 ? samples : 0u;
+   m.sample_stride = samples > 1 ? sample_stride : 0u;
    memcpy(m.mip_off, mip_off, sizeof(m.mip_off));
    if (!vp_screen_tex_mirror_put(pipe->screen, &m)) {
       vx_buffer_release(m.buf);
@@ -4047,6 +4018,8 @@ vp_create_blend_state(struct pipe_context *pipe,
    struct vp_blend_cso *cso = CALLOC_STRUCT(vp_blend_cso);
    if (cso) {
       const struct pipe_rt_blend_state *rt = &s->rt[0];
+      cso->ms_flags = (s->alpha_to_coverage ? VP_FS_MS_A2C : 0u) |
+                      (s->alpha_to_one ? VP_FS_MS_A2ONE : 0u);
       cso->blend_enable = rt->blend_enable;
       cso->colormask    = rt->colormask;
       cso->logic_op       = s->logicop_enable ? vp_vx_logic_op(s->logicop_func)
@@ -4155,6 +4128,27 @@ vp_set_stencil_ref(struct pipe_context *pipe, const struct pipe_stencil_ref ref)
    vp->cur_stencil_ref[0] = ref.ref_value[0];
    vp->cur_stencil_ref[1] = ref.ref_value[1];
    vp->lp_set_stencil_ref(pipe, ref);
+}
+
+/* The pipeline's sample mask, which the fragment kernel folds into every
+ * fragment's coverage (GFX_FS_ARG_SMASK). */
+static void
+vp_set_sample_mask(struct pipe_context *pipe, unsigned sample_mask)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   vp->sample_mask = sample_mask;
+   vp->lp_set_sample_mask(pipe, sample_mask);
+}
+
+/* Sample shading: more than one sample per pixel shaded makes the fragment
+ * variant run once per sample (VP_FS_MS_SAMPLE_RATE). */
+static void
+vp_set_min_samples(struct pipe_context *pipe, unsigned min_samples)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   vp->min_samples = min_samples;
+   if (vp->lp_set_min_samples)
+      vp->lp_set_min_samples(pipe, min_samples);
 }
 
 static void
@@ -4425,6 +4419,7 @@ vp_rast_state_make(const struct vp_context *vp, uint32_t cull_mode,
     * by its centre; the fragment stage applies it on a multisample target. */
    if (r && !r->multisample)
       rs.rast |= GFX_FS_RAST_CENTRE;
+   rs.sample_mask = vp->sample_mask;
    if (r && r->line_stipple_enable && lines) {
       rs.rast |= GFX_FS_RAST_PACK(r->line_stipple_pattern, r->line_stipple_factor + 1, false);
       /* A strip's segments carry the counter on, restarting where primitive
@@ -5170,7 +5165,11 @@ vp_draw_vbo(struct pipe_context *pipe,
          const struct vp_fs_variant_key key =
             vp_fs_key_make(&routing, vp->fb_samples, vp->fb_color_bgra_mask,
                            vp->fb_color_wide_mask, srgb_mask, int_fmt,
-                           vp_fs_zfmt(vp->fb_depth));
+                           vp_fs_zfmt(vp->fb_depth),
+                           (vp->cur_blend ? vp->cur_blend->ms_flags : 0u) |
+                           ((vp->fb_samples > 1 &&
+                             (vp->min_samples > 1 || fs->fs_sample_shading))
+                            ? VP_FS_MS_SAMPLE_RATE : 0u));
          fsv = vp_fs_variant_get(fs, &key);
       }
 
@@ -5530,7 +5529,7 @@ vp_draw_vbo(struct pipe_context *pipe,
                /* An unbound attachment, or one the shader leaves unwritten,
                 * gets no writes, through RT0's plane as a placeholder address. */
                if (!vp_mrt_bound(vp, k) || !((fs->fs_color_written >> k) & 1u)) {
-                  mrt.pitch[k]        = w * 4u;
+                  mrt.pitch[k]        = w * 4u * vp->fb_samples;
                   mrt.color_format[k] = VX_OM_COLOR_FORMAT_A8R8G8B8;
                   mrt.blend_mode[k]   = (VX_OM_BLEND_MODE_ADD << 16) | VX_OM_BLEND_MODE_ADD;
                   mrt.blend_func[k]   = (VX_OM_BLEND_FUNC_ZERO << 24)
@@ -5541,7 +5540,7 @@ vp_draw_vbo(struct pipe_context *pipe,
                   continue;
                }
                const bool kbgra = (vp->fb_color_bgra_mask >> k) & 1u;
-               mrt.pitch[k]        = w * vp->fb_color_bpp[k];
+               mrt.pitch[k]        = w * vp->fb_color_bpp[k] * vp->fb_samples;
                mrt.color_format[k] = vp->fb_color_format[k];
                mrt.blend_const[k]  = vp_om_color_order(vp->cur_blend_color,
                                                        kbgra);
@@ -6115,8 +6114,11 @@ vp_copy_region_device(struct pipe_context *pipe, struct vp_context *vp,
        !vp_copy_geom_of(pipe, src, src_level, false, &sg) ||
        !vp_copy_geom_of(pipe, dst, dst_level, true, &dg))
       return false;
+   /* Sample planes copy plane for plane; a single-sample source fills every
+    * sample of a multisample destination, the way a multisampled render to a
+    * single-sampled attachment loads it. */
    if ((src->target == PIPE_BUFFER) != (dst->target == PIPE_BUFFER) ||
-       sg.samples != dg.samples)
+       (sg.samples != dg.samples && sg.samples != 1))
       return false;
    const unsigned bpp = util_format_get_blocksize(src->format);
    if (!bpp || bpp != util_format_get_blocksize(dst->format))
@@ -6155,9 +6157,9 @@ vp_copy_region_device(struct pipe_context *pipe, struct vp_context *vp,
    rect.host_row_pitch = sg.row_pitch;
    rect.host_slice_pitch = sg.slice_pitch;
    bool ok = true;
-   for (unsigned s = 0; ok && s < sg.samples; s++)
-      ok = vp_dev_copy_rect(vp->dev, sg.base + s * sg.sample_stride + s_first,
-                            (uint32_t)s_span,
+   for (unsigned s = 0; ok && s < dg.samples; s++)
+      ok = vp_dev_copy_rect(vp->dev, sg.base + (sg.samples > 1 ? s * sg.sample_stride : 0) +
+                            s_first, (uint32_t)s_span,
                             dg.base + s * dg.sample_stride + d_first,
                             (uint32_t)d_span, &rect);
    return ok;
@@ -6478,66 +6480,6 @@ vp_copy_texture_to_buffer(struct pipe_context *pipe, struct pipe_resource *dst,
    return true;
 }
 
-/* Whether `info` is the resolve that carries the current multisample pass out.
- * Kept apart from performing it, because once it is, forwarding to llvmpipe is
- * not a fallback: llvmpipe holds only the clear for this attachment.
- *
- * Only a whole-attachment, level-0, same-format resolve is claimed. Nothing
- * produces anything else today, and a narrower or reformatting one is better
- * left to llvmpipe -- wrong, but wrong in the direction of the clear -- than
- * served from a plane addressed as if it were full-size. */
-static bool
-vp_blit_is_resident_resolve(const struct vp_context *vp,
-                            const struct pipe_blit_info *info)
-{
-   return info && vp->rfb_s > 1 && vp->rcb && vp->rcb_resolved &&
-          info->src.resource == vp->rfb_res && info->dst.resource &&
-          info->dst.resource->nr_samples <= 1 &&
-          info->src.format == info->dst.format &&
-          info->src.level == 0 && info->dst.level == 0 &&
-          info->src.box.x == 0 && info->src.box.y == 0 &&
-          info->dst.box.x == 0 && info->dst.box.y == 0 &&
-          (unsigned)info->src.box.width  == vp->rfb_w &&
-          (unsigned)info->src.box.height == vp->rfb_h;
-}
-
-/* A multisample pass leaves by its resolve. lavapipe ends such a pass with a
- * blit from the multisample colour attachment to the resolve target, and that
- * attachment's contents live in the resident plane the device merged into --
- * llvmpipe holds only the clear, so forwarding the blit would resolve the
- * clear. Fold the samples on the device instead and write the result straight
- * into the resolve target, which is single-sample and takes an ordinary
- * transfer. This is the only route out: vp_fb_sync_out cannot express one
- * colour per sample through a 2D transfer. */
-static void
-vp_blit_resolve_resident(struct pipe_context *pipe, struct vp_context *vp,
-                         const struct pipe_blit_info *info)
-{
-   if (!vp_raster_resolve_msaa(vp->dev, vp->raster_pool, vp->rcb,
-                               vp->rcb_resolved, vp->rfb_w, vp->rfb_h,
-                               vp->rfb_s, vp->rfb_cfmt)) {
-      mesa_loge("vortexpipe: multisample resolve failed; the resolve target "
-                "keeps what it held");
-      return;
-   }
-
-   const uint32_t bytes = vp->rfb_w * vp->rfb_h * vp->rfb_bpp;
-   void *host = malloc(bytes);
-   bool ok = host && vp_buffer_readback(vp->dev, vp->rcb_resolved, host, bytes);
-   if (ok) {
-      ok = vp_resource_rw(pipe, info->dst.resource, info->dst.level, info->dst.box.z,
-                          vp->rfb_w, vp->rfb_h, vp->rfb_bpp, host, true);
-   }
-   free(host);
-   if (!ok) {
-      mesa_loge("vortexpipe: multisample resolve could not reach the resolve "
-                "target; it keeps what it held");
-      return;
-   }
-   vp_dirty_resource(pipe, info->dst.resource);
-   vp->rfb_resolved = true;
-}
-
 /* Copy a box between a resource level and a tight staging plane. */
 static bool
 vp_box_rw(struct pipe_context *pipe, struct pipe_resource *res, unsigned level,
@@ -6839,14 +6781,199 @@ vp_host_memory_written(struct pipe_context *pipe, const void *ptr, size_t size)
    vp_screen_resident_dirty(pipe->screen, ptr, (uint32_t)size);
 }
 
+static bool vp_blit_resolve_layer(struct pipe_context *pipe, struct vp_context *vp,
+                                  const struct pipe_blit_info *info, uint32_t vxfmt,
+                                  uint32_t bpp, unsigned i);
+
+/* A colour resolve -- an unscaled blit from a multisample image to a
+ * single-sample one of the same format, any box and layer -- folded on the
+ * device: the samples of each pixel average in their format (an integer format
+ * takes sample 0), with msaa_resolve_k. A source the bound pass is rendering is
+ * read from its resident plane; any other is uploaded from its sample planes.
+ * Returns false, having done nothing, for a blit this does not take. */
+static bool
+vp_blit_resolve_device(struct pipe_context *pipe, struct vp_context *vp,
+                       const struct pipe_blit_info *info)
+{
+   struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
+   if (!vp->dev || !src || !dst || src->nr_samples <= 1 || dst->nr_samples > 1 ||
+       src->target == PIPE_BUFFER || dst->target == PIPE_BUFFER ||
+       info->mask != PIPE_MASK_RGBA || info->swizzle_enable ||
+       info->num_window_rectangles || info->dst_sample ||
+       info->src.format != info->dst.format || info->scissor_enable ||
+       info->render_condition_enable || info->alpha_blend ||
+       info->src.box.width != info->dst.box.width ||
+       info->src.box.height != info->dst.box.height ||
+       info->src.box.depth != info->dst.box.depth || info->src.box.depth <= 0 ||
+       info->src.box.width <= 0 || info->src.box.height <= 0 ||
+       info->src.box.x < 0 || info->src.box.y < 0 ||
+       info->dst.box.x < 0 || info->dst.box.y < 0)
+      return false;
+   uint32_t vxfmt = 0, bpp = 0;
+   bool bgra = false;
+   if (!vp_om_color_format(info->src.format, &vxfmt, &bpp, &bgra) ||
+       bpp != util_format_get_blocksize(src->format))
+      return false;
+   bool ok = true;
+   for (int i = 0; i < info->src.box.depth; i++)
+      ok = vp_blit_resolve_layer(pipe, vp, info, vxfmt, bpp, (unsigned)i) && ok;
+   if (!ok) {
+      mesa_loge("vortexpipe: multisample resolve failed on the device; the "
+                "resolve target keeps what it held");
+   }
+   vp_dirty_resource(pipe, dst);
+   return true;
+}
+
+/* One layer of a colour resolve: layer `i` of the blit's box, from the resident
+ * plane when the bound pass renders it. */
+static bool
+vp_blit_resolve_layer(struct pipe_context *pipe, struct vp_context *vp,
+                      const struct pipe_blit_info *info, uint32_t vxfmt, uint32_t bpp,
+                      unsigned i)
+{
+   struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
+   const unsigned S = src->nr_samples;
+   const unsigned level = info->src.level, layer = info->src.box.z + i;
+   /* The resident plane covers the framebuffer, which may be smaller than the
+    * image: a box past it is resolved from the resource after a sync-out. */
+   const bool resident = src == vp->rfb_res && vp->rcb && vp->rfb_s == S &&
+                         vp->rfb_level == level && vp->rfb_layer == layer &&
+                         vp->rfb_bpp == bpp &&
+                         (uint32_t)(info->src.box.x + info->src.box.width) <= vp->rfb_w &&
+                         (uint32_t)(info->src.box.y + info->src.box.height) <= vp->rfb_h;
+   /* The plane covers the framebuffer when resident, the level otherwise. */
+   const uint32_t pw = resident ? vp->rfb_w : u_minify(src->width0, level);
+   const uint32_t ph = resident ? vp->rfb_h : u_minify(src->height0, level);
+   if ((uint32_t)(info->src.box.x + info->src.box.width) > pw ||
+       (uint32_t)(info->src.box.y + info->src.box.height) > ph)
+      return false;
+   /* Neither side may be stale on the host behind a resident copy, nor written
+    * on the host while one is live. */
+   if (!resident && vp_res_in_resident_fb(vp, src))
+      vp_fb_sync_out(pipe, vp);
+   if (vp_res_in_resident_fb(vp, dst))
+      vp_fb_invalidate(pipe, vp);
+   const bool still_resident = resident && vp->rcb && src == vp->rfb_res;
+
+   bool ok = true;
+   vx_buffer_h sbuf = still_resident ? vp->rcb : NULL, rbuf = NULL;
+   const uint32_t plane = pw * ph * bpp;
+   if (!still_resident) {
+      uint64_t addr = 0;
+      void *ms = malloc((size_t)plane * S);
+      ok = ms && vp_color_rw(pipe, src, level, layer, pw, ph, bpp, S, ms, false) &&
+           vp_dev_upload(vp->dev, ms, plane * S, &sbuf, &addr);
+      free(ms);
+   }
+   ok = ok && vx_buffer_create(vp->dev, plane, 0, &rbuf) == VX_SUCCESS &&
+        vp_raster_resolve_msaa(vp->dev, vp->raster_pool, sbuf, rbuf, pw, ph, S, vxfmt);
+   uint8_t *host = ok ? malloc(plane) : NULL;
+   ok = host && vp_buffer_readback(vp->dev, rbuf, host, plane);
+   if (ok) {
+      /* Pack the box's rows tight at the front of the plane. */
+      const unsigned bw = info->src.box.width, bh = info->src.box.height;
+      for (unsigned y = 0; y < bh; y++)
+         memmove(host + (size_t)y * bw * bpp,
+                 host + ((size_t)(info->src.box.y + y) * pw + info->src.box.x) * bpp,
+                 (size_t)bw * bpp);
+      ok = vp_box_rw(pipe, dst, info->dst.level, info->dst.box.z + i, info->dst.box.x,
+                     info->dst.box.y, bw, bh, bpp, host, true);
+   }
+   free(host);
+   if (rbuf)
+      vx_buffer_release(rbuf);
+   if (sbuf && !still_resident)
+      vx_buffer_release(sbuf);
+   return ok;
+}
+
+/* A depth/stencil resolve on the device, one masked texel copy over the
+ * aspects the blit names and every layer of the box: from the first sample
+ * plane for SAMPLE_ZERO (the only mode stencil has), or with the depth field
+ * averaged over every plane for AVERAGE. Returns false, having done nothing,
+ * for a blit this does not take. */
+static bool
+vp_blit_resolve_zs_device(struct pipe_context *pipe, struct vp_context *vp,
+                          const struct pipe_blit_info *info)
+{
+   struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
+   if (!vp->dev || !vp->raster_pool || !src || !dst || src->nr_samples <= 1 ||
+       dst->nr_samples > 1 || !util_format_is_depth_or_stencil(src->format) ||
+       src->format != dst->format || info->src.format != src->format ||
+       info->dst.format != dst->format ||
+       (info->mask & ~PIPE_MASK_ZS) || !(info->mask & PIPE_MASK_ZS) ||
+       info->scissor_enable || info->render_condition_enable ||
+       info->src.box.width != info->dst.box.width ||
+       info->src.box.height != info->dst.box.height ||
+       info->src.box.depth != info->dst.box.depth ||
+       info->src.box.width <= 0 || info->src.box.height <= 0 || info->src.box.depth <= 0 ||
+       info->src.box.x < 0 || info->src.box.y < 0 || info->dst.box.x < 0 || info->dst.box.y < 0)
+      return false;
+   const unsigned bpp = util_format_get_blocksize(src->format);
+   const uint64_t m = ((info->mask & PIPE_MASK_Z) ? vp_zs_bits(src->format, 0) : 0) |
+                      ((info->mask & PIPE_MASK_S) ? vp_zs_bits(src->format, 1) : 0);
+   if (!m || bpp > 8)
+      return false;
+   /* The source is read from its resource, so bring a resident copy back; only
+    * a resident destination has to give its planes up. */
+   if (vp_res_in_resident_fb(vp, dst))
+      vp_fb_invalidate(pipe, vp);
+   else if (vp_res_in_resident_fb(vp, src))
+      vp_fb_sync_out(pipe, vp);
+   struct vp_copy_geom sg, dg;
+   if (!vp_copy_geom_of(pipe, src, info->src.level, false, &sg) ||
+       !vp_copy_geom_of(pipe, dst, info->dst.level, true, &dg) ||
+       sg.slice_pitch > UINT32_MAX || dg.slice_pitch > UINT32_MAX)
+      return false;
+   const unsigned w = info->src.box.width, h = info->src.box.height, d = info->src.box.depth;
+   const uint64_t s_first = info->src.box.z * sg.slice_pitch + info->src.box.y * sg.row_pitch +
+                            (uint64_t)info->src.box.x * bpp;
+   const uint64_t d_first = info->dst.box.z * dg.slice_pitch + info->dst.box.y * dg.row_pitch +
+                            (uint64_t)info->dst.box.x * bpp;
+   const bool average = (info->mask & PIPE_MASK_Z) && !info->sample0_only;
+   const uint64_t s_span = (average ? (uint64_t)(sg.samples - 1) * sg.sample_stride : 0) +
+                           (d - 1) * sg.slice_pitch + (h - 1) * sg.row_pitch + (uint64_t)w * bpp;
+   const uint64_t d_span = (d - 1) * dg.slice_pitch + (h - 1) * dg.row_pitch + (uint64_t)w * bpp;
+   if (s_span > UINT32_MAX || d_span > UINT32_MAX || sg.sample_stride > UINT32_MAX)
+      return false;
+   texel_copy_arg_t a;
+   memset(&a, 0, sizeof a);
+   a.w = w;
+   a.h = h;
+   a.d = d;
+   a.bytes = bpp;
+   a.src_texel = a.dst_texel = bpp;
+   a.src_row = sg.row_pitch;
+   a.src_slice = (uint32_t)sg.slice_pitch;
+   a.dst_row = dg.row_pitch;
+   a.dst_slice = (uint32_t)dg.slice_pitch;
+   for (unsigned k = 0; k < bpp; k++)
+      ((uint8_t *)a.mask)[k] = (uint8_t)(m >> (8 * k));
+   if (average) {
+      const struct util_format_description *desc = util_format_description(src->format);
+      const struct util_format_channel_description *zc = &desc->channel[desc->swizzle[0]];
+      a.samples = sg.samples;
+      a.sample_stride = (uint32_t)sg.sample_stride;
+      a.depth_shift = zc->shift;
+      a.depth_bits = zc->size;
+      a.depth_float = zc->type == UTIL_FORMAT_TYPE_FLOAT;
+   }
+   if (!vp_raster_texel_copy(vp->dev, vp->raster_pool, &a, sg.base + s_first, (uint32_t)s_span,
+                             dg.base + d_first, (uint32_t)d_span))
+      mesa_loge("vortexpipe: depth/stencil resolve failed on the device; the "
+                "resolve target keeps what it held");
+   vp_dirty_resource(pipe, dst);
+   return true;
+}
+
 static void
 vp_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   if (vp_blit_is_resident_resolve(vp, info)) {
-      vp_blit_resolve_resident(pipe, vp, info);
+   if (info && (vp_blit_resolve_device(pipe, vp, info) ||
+                vp_blit_resolve_zs_device(pipe, vp, info)))
       return;
-   }
    bool needs_cpu = false;
    if (info && info->render_condition_enable &&
        vp_render_cond_skips(pipe, vp, &needs_cpu))
@@ -6969,6 +7096,7 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
 
    vp->dev                     = vps->dev;
    vp->raster_pool             = vp_raster_pool_create();
+   vp->sample_mask             = ~0u;
    vp->lp_create_compute_state = pipe->create_compute_state;
    vp->lp_bind_compute_state   = pipe->bind_compute_state;
    vp->lp_delete_compute_state = pipe->delete_compute_state;
@@ -6994,6 +7122,8 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    vp->lp_bind_blend_state     = pipe->bind_blend_state;
    vp->lp_delete_blend_state   = pipe->delete_blend_state;
    vp->lp_set_blend_color      = pipe->set_blend_color;
+   vp->lp_set_sample_mask      = pipe->set_sample_mask;
+   vp->lp_set_min_samples      = pipe->set_min_samples;
    vp->lp_set_stencil_ref      = pipe->set_stencil_ref;
    vp->lp_create_rasterizer_state = pipe->create_rasterizer_state;
    vp->lp_bind_rasterizer_state   = pipe->bind_rasterizer_state;
@@ -7074,6 +7204,8 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    pipe->bind_blend_state     = vp_bind_blend_state;
    pipe->delete_blend_state   = vp_delete_blend_state;
    pipe->set_blend_color      = vp_set_blend_color;
+   pipe->set_sample_mask      = vp_set_sample_mask;
+   pipe->set_min_samples      = vp_set_min_samples;
    pipe->set_stencil_ref      = vp_set_stencil_ref;
    pipe->create_rasterizer_state = vp_create_rasterizer_state;
    pipe->bind_rasterizer_state   = vp_bind_rasterizer_state;

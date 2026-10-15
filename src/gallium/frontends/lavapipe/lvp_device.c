@@ -806,13 +806,6 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
           * transform feedback, neither of which the device has, so the query
           * can never be asked about one. The stream-0 query still works. */
          features->primitivesGeneratedQueryWithNonZeroStreams = false;
-         /* Multisampling is not plumbed on the device path: the fixed-function
-          * output merger is single-sample and the rasterizer tests coverage at
-          * pixel centers only, so a multisample framebuffer would render wrong
-          * pixels rather than fail. Report it unsupported until the device
-          * gains per-sample coverage and merge. */
-         features->sampleRateShading             = false;
-         features->shaderStorageImageMultisample = false;
          /* Atomics: the device A-extension has only 32-bit integer AMOs.
           * 64-bit atomics have no RV32 encoding at all; float atomics would
           * lower to an integer compare-exchange loop but the float-atomic
