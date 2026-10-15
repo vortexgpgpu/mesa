@@ -38,6 +38,10 @@
  * lp_jit_buffer +0 (8 bytes) and its element count at +8 (u32). Pin that layout
  * so a future llvmpipe change to struct lp_jit_buffer fails the build here rather
  * than silently corrupting every relocated UBO/SSBO base address. */
+static_assert(VP_DESC_SLOT_BDA == GFX_FS_DESC_SLOTS,
+              "the BDA table rides the slot after the constant-buffer bases");
+static_assert(VP_DESC_TABLE_SLOTS == VP_DESC_SLOT_SIDEBAND + GFX_FS_DESC_SLOTS,
+              "one slot sideband per constant buffer");
 static_assert(offsetof(struct lp_jit_buffer, u) == 0,
               "lp_jit_buffer data pointer must be at offset 0");
 static_assert(sizeof(((struct lp_jit_buffer *)0)->u) == 8,
@@ -897,13 +901,19 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    vx_buffer_h fs_res_bufs[VP_MAX_DESCS] = { NULL };   /* UBO/SSBO resources */
    uint8_t    *fs_desc_stage[GFX_FS_DESC_SLOTS] = { NULL }; /* per-set relocated blob */
    vx_buffer_h fs_heap_bufs[GFX_FS_DESC_SLOTS] = { NULL };  /* per-set bindless texture heap */
+   void *fs_heap_stage[GFX_FS_DESC_SLOTS] = { NULL };     /* and its host staging */
+   vx_buffer_h fs_pair_buf = NULL;                          /* separate texture/sampler pairs */
+   vx_buffer_h vs_pair_buf = NULL;
+   vx_buffer_h fs_partner_buf = NULL, vs_partner_buf = NULL; /* texture partner tables */
+   void *fs_partner_stage = NULL, *vs_partner_stage = NULL;
    /* The same set for the vertex stage. The VS overlays its own meanings on
     * arg-block slots 0-4, so it reaches its constant buffers only through its
     * own table, handed to it in VP_ARG_DESC. */
    vx_buffer_h vs_desc_buf = NULL;
    vx_buffer_h vs_cbuf_bufs[GFX_FS_DESC_SLOTS] = { NULL };
    vx_buffer_h vs_heap_bufs[GFX_FS_DESC_SLOTS] = { NULL };  /* per-set bindless texture heap */
-   vx_buffer_h vs_res_bufs[VP_MAX_DESCS] = { NULL };
+   void *vs_heap_stage[GFX_FS_DESC_SLOTS] = { NULL };     /* and its host staging */
+   vx_buffer_h vs_res_bufs[VP_MAX_DESCS] = { NULL };  /* borrowed from the screen */
    uint8_t    *vs_desc_stage[GFX_FS_DESC_SLOTS] = { NULL };
    vx_buffer_h mrtbuf = NULL;                          /* gfx_sw_omcolor_t[] */
 
@@ -923,6 +933,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
     * released once the queue has drained. Both stages share the one context, so
     * a structure bound to both is copied once. */
    struct vp_as_ctx *asc = NULL;
+
+   /* The draw's buffer-device-address translation table. */
+   struct vp_bda bda = {};
 
    /* kernels resolved from the residency caches below (the modules persist
     * across draws — caller-owned VS/FS slots + the pool's front end). */
@@ -1088,15 +1101,22 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       argblk[GFX_FS_ARG_APERTURE] =
          GFX_FS_APERTURE_PACK(ap_xbits, ap_ybits, ap_shift);
 
+      /* Buffer device addresses: one translation table for the draw, shared by
+       * both stages so a store from one is what the other reads. Resolved
+       * before any descriptor (vp_bda_begin). */
+      if (!vp_bda_begin(screen, dev, q,
+                        (fs_consts && fs_consts->uses_addr_table) ||
+                        (vs_consts && vs_consts->uses_addr_table), &bda))
+         goto done;
+
       /* Build the resident FS descriptor table — one device buffer per bound
        * fragment constant buffer (push constants, UBOs, and the descriptor set
-       * blob), then a small i64[GFX_FS_DESC_SLOTS] table of their device base
-       * addresses. The fragment kernel reads it via load_ubo/load_push_constant
-       * (table[i]+off, direct) and load_ssbo (deref the blob at table[1]). The
-       * table is always supplied (zero-filled when descriptor-free) so the FS's
-       * table reads never dereference a null arg pointer. Per-dispatch + resident.
-       * UBO/SSBO descriptor-pointer relocation is implemented below;
-       * only AS descriptors (ray-query-in-FS) remain a follow-up. */
+       * blob), then the i64[VP_DESC_TABLE_SLOTS] table of their device base
+       * addresses and the per-draw tables after them. The fragment kernel
+       * reads it via load_ubo/load_push_constant (table[i]+off, direct) and
+       * load_ssbo (deref the blob at table[1]). The table is always supplied
+       * (zero-filled when descriptor-free) so the FS's table reads never
+       * dereference a null arg pointer. */
       /* Each descriptor set N's blob is the fragment constant buffer at index N+1
        * (lavapipe binds descriptor set N at index N+1). A UBO/SSBO descriptor's
        * lp_jit_buffer places the data pointer at +0 and the byte size at +8 —
@@ -1106,7 +1126,20 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       /* A storage image's lp_jit_image shares the slot, its base pointer at +0
        * (aliasing lp_jit_buffer.ptr); vp_desc_image_bytes sizes it. */
       const uint32_t VP_JIT_IMG_BASE = 0u;
-      uint64_t fs_desc_table[GFX_FS_DESC_SLOTS] = { 0 };
+      uint64_t fs_desc_table[VP_DESC_TABLE_SLOTS] = { 0 };
+      fs_desc_table[VP_DESC_SLOT_BDA] = fs_consts && fs_consts->uses_addr_table ? bda.dev_addr : 0;
+      if (fs_consts && !vp_tex_partners_upload(dev, q, &fs_consts->partners, &fs_partner_buf,
+                                               &fs_partner_stage,
+                                               &fs_desc_table[VP_DESC_SLOT_PARTNER]))
+         goto done;
+      if (fs_consts && fs_consts->num_pairs) {
+         const uint32_t pbytes = fs_consts->num_pairs * (uint32_t)sizeof(gfx_sw_texstate_t);
+         VP_CHECK(vx_buffer_create(dev, pbytes, 0, &fs_pair_buf), "vx_buffer_create(fs tex pairs)");
+         VP_CHECK(vx_buffer_address(fs_pair_buf, &fs_desc_table[VP_DESC_SLOT_TEXPAIR]),
+                  "vx_buffer_address(fs tex pairs)");
+         VP_CHECK(vx_enqueue_write(q, fs_pair_buf, 0, fs_consts->pairs, pbytes, 0, NULL, NULL),
+                  "vx_enqueue_write(fs tex pairs)");
+      }
       for (uint32_t i = 0; fs_consts && i < GFX_FS_DESC_SLOTS; i++) {
          if (!fs_consts->data[i] || !fs_consts->size[i])
             continue;
@@ -1124,8 +1157,6 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                  fs_consts->descs[d].kind == VP_DESC_IMAGE ||
                  fs_consts->descs[d].kind == VP_DESC_AS) &&
                 fs_consts->descs[d].cbuf_index == i) { has_desc = true; break; }
-         if (fs_consts->heap[i].count)
-            has_desc = true;
          if (has_desc) {
             fs_desc_stage[i] = (uint8_t *)malloc(fs_consts->size[i]);
             if (!fs_desc_stage[i]) { mesa_loge("vortexpipe: raster: fs desc OOM"); goto done; }
@@ -1181,11 +1212,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                   }
                   vp_desc_image_stamp_format(slot);
                   uint32_t ires_off = 0;
-                  bool ires_dirty = true;
                   uint64_t idev = vp_screen_resident_addr(screen,
                                                           (const void *)(uintptr_t)img_host,
                                                           isize, &fs_res_bufs[d],
-                                                          &ires_off, &ires_dirty);
+                                                          &ires_off);
                   if (!idev) {
                      mesa_loge("vortexpipe: raster: no device memory for FS image");
                      goto done;
@@ -1193,14 +1223,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                   /* Uploaded even when only written: a shader may store to part
                    * of an image and leave the rest, and the untouched part has
                    * to come back as it went in. */
-                  if (ires_dirty) {
-                     VP_CHECK(vx_enqueue_write(q, fs_res_bufs[d], ires_off,
-                                               (void *)(uintptr_t)img_host, isize,
-                                               0, NULL, NULL),
-                              "vx_enqueue_write(fs_image)");
-                     vp_screen_resident_clean(screen,
-                                              (const void *)(uintptr_t)img_host, isize);
-                  }
+                  if (!vp_screen_resident_upload(screen, q,
+                                                 (const void *)(uintptr_t)img_host, isize))
+                     goto done;
                   memcpy(slot + VP_JIT_IMG_BASE, &idev, sizeof idev);
                   if (fs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb)) {
                      wb[n_wb].buf  = fs_res_bufs[d];
@@ -1232,21 +1257,15 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                 * draw. The handle is borrowed from the screen and must not be
                 * released with the draw. */
                uint32_t res_off = 0;
-               bool res_dirty = true;
                uint64_t res_dev = vp_screen_resident_addr(screen,
                                                           (const void *)(uintptr_t)host_ptr,
-                                                          rsz, &fs_res_bufs[d], &res_off,
-                                                          &res_dirty);
+                                                          rsz, &fs_res_bufs[d], &res_off);
                if (!res_dev) {
                   mesa_loge("vortexpipe: raster: no device memory for FS resource");
                   goto done;
                }
-               if (res_dirty) {
-                  VP_CHECK(vx_enqueue_write(q, fs_res_bufs[d], res_off,
-                                            (void *)(uintptr_t)host_ptr, rsz, 0, NULL, NULL),
-                           "vx_enqueue_write(fs_res)");
-                  vp_screen_resident_clean(screen, (const void *)(uintptr_t)host_ptr, rsz);
-               }
+               if (!vp_screen_resident_upload(screen, q, (const void *)(uintptr_t)host_ptr, rsz))
+                  goto done;
                memcpy(fs_desc_stage[i] + off + VP_JIT_BUF_PTR, &res_dev, sizeof res_dev);
                if (fs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb)) {
                   wb[n_wb].buf  = fs_res_bufs[d];
@@ -1254,25 +1273,6 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                   wb[n_wb].off  = res_off;
                   wb[n_wb].size = rsz;
                   n_wb++;
-               }
-            }
-            /* A sampled image's descriptor leads with a host pointer the device
-             * has no use for; a bindless texture op reads its SW-sampler
-             * descriptor's device address there instead. */
-            const struct vp_tex_heap &heap = fs_consts->heap[i];
-            if (heap.count) {
-               const uint32_t hbytes = heap.count * (uint32_t)sizeof(gfx_sw_texstate_t);
-               uint64_t heap_dev = 0;
-               VP_CHECK(vx_buffer_create(dev, hbytes, 0, &fs_heap_bufs[i]),
-                        "vx_buffer_create(fs tex heap)");
-               VP_CHECK(vx_buffer_address(fs_heap_bufs[i], &heap_dev),
-                        "vx_buffer_address(fs tex heap)");
-               VP_CHECK(vx_enqueue_write(q, fs_heap_bufs[i], 0, heap.entries, hbytes,
-                                         0, NULL, NULL),
-                        "vx_enqueue_write(fs tex heap)");
-               for (uint32_t k = 0; k < heap.count; k++) {
-                  const uint64_t a = heap_dev + (uint64_t)k * sizeof(gfx_sw_texstate_t);
-                  memcpy(fs_desc_stage[i] + heap.slot[k], &a, sizeof a);
                }
             }
             upload = fs_desc_stage[i];
@@ -1285,6 +1285,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          VP_CHECK(vx_enqueue_write(q, fs_cbuf_bufs[i], 0, upload,
                                    fs_consts->size[i], 0, NULL, NULL),
                   "vx_enqueue_write(fs_cbuf)");
+         if (!vp_desc_sideband_upload(dev, q, &fs_consts->heap[i], fs_consts->size[i],
+                                      &fs_heap_bufs[i], &fs_heap_stage[i],
+                                      &fs_desc_table[VP_DESC_SLOT_SIDEBAND + i]))
+            goto done;
          fs_desc_table[i] = cb_dev;
       }
       VP_CHECK(vx_buffer_create(dev, sizeof(fs_desc_table), 0, &fs_desc_buf),
@@ -1416,26 +1420,17 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          uint64_t buf_dev[VP_MAX_VERTEX_ATTRIBS] = { 0 };
          uint32_t buf_off[VP_MAX_VERTEX_ATTRIBS] = { 0 };
          for (uint32_t j = 0; j < vin->num_bufs; j++) {
-            /* Resident: buf_data[j] is the whole vertex-buffer resource, so the
-             * entry keys on exactly the resource's range and every later draw
-             * from the same geometry resolves to the same device buffer instead
-             * of allocating a new one per draw. */
-            bool vdirty = true;
+            /* Resident, so every later draw from the same geometry resolves
+             * to the same device buffer instead of allocating one per draw. */
             buf_dev[j] = vp_screen_resident_addr(screen, vin->buf_data[j],
                                                  vin->buf_size[j],
-                                                 &vbufs_dev[j], &buf_off[j], &vdirty);
+                                                 &vbufs_dev[j], &buf_off[j]);
             if (!buf_dev[j]) {
                mesa_loge("vortexpipe: raster: no device memory for vertex buffer");
                goto done;
             }
-            if (vdirty) {
-               VP_CHECK(vx_enqueue_write(q, vbufs_dev[j], buf_off[j], vin->buf_data[j],
-                                         vin->buf_size[j], 0, NULL, NULL),
-                        "vx_enqueue_write(vbuf)");
-               vp_screen_resident_clean(screen, vin->buf_data[j], vin->buf_size[j]);
-            } else {
-               vp_dbg("vortexpipe: raster: vbuf upload skipped (clean)");
-            }
+            if (!vp_screen_resident_upload(screen, q, vin->buf_data[j], vin->buf_size[j]))
+               goto done;
          }
          vp_attr_table_fill(vs_attr_table, vin, buf_dev);
          VP_CHECK(vx_buffer_create(dev, sizeof(vs_attr_table), 0, &tbuf),
@@ -1480,7 +1475,20 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * dereference a null pointer. Slots 0-4 carry vertex meanings, so without
        * this table a VS UBO read resolves against the attribute table and a
        * push-constant read against the VS output buffer. */
-      uint64_t vs_desc_table[GFX_FS_DESC_SLOTS] = { 0 };
+      uint64_t vs_desc_table[VP_DESC_TABLE_SLOTS] = { 0 };
+      vs_desc_table[VP_DESC_SLOT_BDA] = vs_consts && vs_consts->uses_addr_table ? bda.dev_addr : 0;
+      if (vs_consts && !vp_tex_partners_upload(dev, q, &vs_consts->partners, &vs_partner_buf,
+                                               &vs_partner_stage,
+                                               &vs_desc_table[VP_DESC_SLOT_PARTNER]))
+         goto done;
+      if (vs_consts && vs_consts->num_pairs) {
+         const uint32_t pbytes = vs_consts->num_pairs * (uint32_t)sizeof(gfx_sw_texstate_t);
+         VP_CHECK(vx_buffer_create(dev, pbytes, 0, &vs_pair_buf), "vx_buffer_create(vs tex pairs)");
+         VP_CHECK(vx_buffer_address(vs_pair_buf, &vs_desc_table[VP_DESC_SLOT_TEXPAIR]),
+                  "vx_buffer_address(vs tex pairs)");
+         VP_CHECK(vx_enqueue_write(q, vs_pair_buf, 0, vs_consts->pairs, pbytes, 0, NULL, NULL),
+                  "vx_enqueue_write(vs tex pairs)");
+      }
       for (uint32_t i = 0; vs_consts && i < GFX_FS_DESC_SLOTS; i++) {
          if (!vs_consts->data[i] || !vs_consts->size[i])
             continue;
@@ -1491,8 +1499,6 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                  vs_consts->descs[d].kind == VP_DESC_IMAGE ||
                  vs_consts->descs[d].kind == VP_DESC_AS) &&
                 vs_consts->descs[d].cbuf_index == i) { has_desc = true; break; }
-         if (vs_consts->heap[i].count)
-            has_desc = true;
          if (has_desc) {
             vs_desc_stage[i] = (uint8_t *)malloc(vs_consts->size[i]);
             if (!vs_desc_stage[i]) { mesa_loge("vortexpipe: raster: vs desc OOM"); goto done; }
@@ -1531,9 +1537,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                   continue;
                }
                if (vs_consts->descs[d].kind == VP_DESC_IMAGE) {
-                  /* Storage image, over lp_jit_image's layout. This loop gives
-                   * each descriptor its own buffer written at 0, so the image
-                   * follows that rather than the screen's residency table. */
+                  /* Storage image, as in the fragment loop: resident, so a store
+                   * through this descriptor lands in the one device copy of its
+                   * bytes that every other path -- the other stage, the
+                   * translation table -- reads and brings home. */
                   const uint32_t ioff = vs_consts->descs[d].offset;
                   if (ioff + sizeof(struct lp_descriptor) > vs_consts->size[i]) {
                      continue;
@@ -1546,20 +1553,23 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                      continue;
                   }
                   vp_desc_image_stamp_format(slot);
-                  VP_CHECK(vx_buffer_create(dev, isize, 0, &vs_res_bufs[d]),
-                           "vx_buffer_create(vs_image)");
-                  uint64_t idev = 0;
-                  VP_CHECK(vx_buffer_address(vs_res_bufs[d], &idev),
-                           "vx_buffer_address(vs_image)");
-                  VP_CHECK(vx_enqueue_write(q, vs_res_bufs[d], 0,
-                                            (void *)(uintptr_t)img_host, isize,
-                                            0, NULL, NULL),
-                           "vx_enqueue_write(vs_image)");
+                  uint32_t ires_off = 0;
+                  uint64_t idev = vp_screen_resident_addr(screen,
+                                                          (const void *)(uintptr_t)img_host,
+                                                          isize, &vs_res_bufs[d],
+                                                          &ires_off);
+                  if (!idev) {
+                     mesa_loge("vortexpipe: raster: no device memory for VS image");
+                     goto done;
+                  }
+                  if (!vp_screen_resident_upload(screen, q,
+                                                 (const void *)(uintptr_t)img_host, isize))
+                     goto done;
                   memcpy(slot + VP_JIT_IMG_BASE, &idev, sizeof idev);
                   if (vs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb)) {
                      wb[n_wb].buf  = vs_res_bufs[d];
                      wb[n_wb].host = img_host;
-                     wb[n_wb].off  = 0;
+                     wb[n_wb].off  = ires_off;
                      wb[n_wb].size = isize;
                      n_wb++;
                   }
@@ -1578,39 +1588,24 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                                            ? vs_consts->descs[d].elem_bytes : 1u);
                if (!host_ptr || !rsz)
                   continue;
-               VP_CHECK(vx_buffer_create(dev, rsz, 0, &vs_res_bufs[d]),
-                        "vx_buffer_create(vs_res)");
-               uint64_t res_dev = 0;
-               VP_CHECK(vx_buffer_address(vs_res_bufs[d], &res_dev),
-                        "vx_buffer_address(vs_res)");
-               VP_CHECK(vx_enqueue_write(q, vs_res_bufs[d], 0,
-                                         (void *)(uintptr_t)host_ptr, rsz, 0, NULL, NULL),
-                        "vx_enqueue_write(vs_res)");
+               /* Resident, as in the fragment loop; the handle is borrowed. */
+               uint32_t res_off = 0;
+               uint64_t res_dev = vp_screen_resident_addr(screen,
+                                                          (const void *)(uintptr_t)host_ptr,
+                                                          rsz, &vs_res_bufs[d], &res_off);
+               if (!res_dev) {
+                  mesa_loge("vortexpipe: raster: no device memory for VS resource");
+                  goto done;
+               }
+               if (!vp_screen_resident_upload(screen, q, (const void *)(uintptr_t)host_ptr, rsz))
+                  goto done;
                memcpy(vs_desc_stage[i] + off + VP_JIT_BUF_PTR, &res_dev, sizeof res_dev);
                if (vs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb)) {
-                  /* This path allocates a buffer per descriptor and writes it
-                   * at 0, so the readback starts there too. */
                   wb[n_wb].buf  = vs_res_bufs[d];
                   wb[n_wb].host = host_ptr;
-                  wb[n_wb].off  = 0;
+                  wb[n_wb].off  = res_off;
                   wb[n_wb].size = rsz;
                   n_wb++;
-               }
-            }
-            const struct vp_tex_heap &heap = vs_consts->heap[i];
-            if (heap.count) {
-               const uint32_t hbytes = heap.count * (uint32_t)sizeof(gfx_sw_texstate_t);
-               uint64_t heap_dev = 0;
-               VP_CHECK(vx_buffer_create(dev, hbytes, 0, &vs_heap_bufs[i]),
-                        "vx_buffer_create(vs tex heap)");
-               VP_CHECK(vx_buffer_address(vs_heap_bufs[i], &heap_dev),
-                        "vx_buffer_address(vs tex heap)");
-               VP_CHECK(vx_enqueue_write(q, vs_heap_bufs[i], 0, heap.entries, hbytes,
-                                         0, NULL, NULL),
-                        "vx_enqueue_write(vs tex heap)");
-               for (uint32_t k = 0; k < heap.count; k++) {
-                  const uint64_t a = heap_dev + (uint64_t)k * sizeof(gfx_sw_texstate_t);
-                  memcpy(vs_desc_stage[i] + heap.slot[k], &a, sizeof a);
                }
             }
             upload = vs_desc_stage[i];
@@ -1623,6 +1618,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          VP_CHECK(vx_enqueue_write(q, vs_cbuf_bufs[i], 0, upload,
                                    vs_consts->size[i], 0, NULL, NULL),
                   "vx_enqueue_write(vs_cbuf)");
+         if (!vp_desc_sideband_upload(dev, q, &vs_consts->heap[i], vs_consts->size[i],
+                                      &vs_heap_bufs[i], &vs_heap_stage[i],
+                                      &vs_desc_table[VP_DESC_SLOT_SIDEBAND + i]))
+            goto done;
          vs_desc_table[i] = cb_dev;
       }
       VP_CHECK(vx_buffer_create(dev, sizeof(vs_desc_table), 0, &vs_desc_buf),
@@ -1888,11 +1887,15 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                                   wb[i].off, wb[i].size, 0, NULL, NULL),
                   "vx_enqueue_read(desc)");
       }
+      if (!vp_bda_enqueue_readback(q, &bda))
+         goto done;
 
       /* The render lands in the resident colour buffer (color_dev); the caller
        * syncs it back to the framebuffer resource at present / pass end. No
        * per-draw colour readback. */
       VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish");
+      if (!vp_bda_writeback(q, &bda))
+         goto done;
       ok = true;
    }
 
@@ -1905,6 +1908,7 @@ done:
    /* After the finish above, never before: the BVH uploads are asynchronous and
     * read the staging blobs this frees. */
    vp_as_end(asc);
+   vp_bda_release(&bda);
    if (tbuf) vx_buffer_release(tbuf);
    if (vsbuf) vx_buffer_release(vsbuf);
    if (fabuf) vx_buffer_release(fabuf);
@@ -1915,13 +1919,21 @@ done:
       if (s) free(s);
    for (vx_buffer_h b : fs_heap_bufs)
       if (b) vx_buffer_release(b);
+   for (void *h : fs_heap_stage)
+      free(h);
+   if (fs_pair_buf) vx_buffer_release(fs_pair_buf);
+   if (vs_pair_buf) vx_buffer_release(vs_pair_buf);
+   if (fs_partner_buf) vx_buffer_release(fs_partner_buf);
+   if (vs_partner_buf) vx_buffer_release(vs_partner_buf);
+   free(fs_partner_stage);
+   free(vs_partner_stage);
    if (vs_desc_buf) vx_buffer_release(vs_desc_buf);
    for (vx_buffer_h b : vs_cbuf_bufs)
       if (b) vx_buffer_release(b);
    for (vx_buffer_h b : vs_heap_bufs)
       if (b) vx_buffer_release(b);
-   for (vx_buffer_h b : vs_res_bufs)
-      if (b) vx_buffer_release(b);
+   for (void *h : vs_heap_stage)
+      free(h);
    for (uint8_t *s : vs_desc_stage)
       if (s) free(s);
    if (mrtbuf) vx_buffer_release(mrtbuf);

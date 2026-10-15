@@ -144,6 +144,19 @@ vp_create_compute_state(struct pipe_context *pipe,
 
    cso->lp_cso = vp->lp_create_compute_state(pipe, state);
 
+   /* A shader built for a subgroup size the warp does not have reasons about
+    * the wrong lanes on the device. The API offers only the warp width, so
+    * this is a driver-internal kernel specialized for llvmpipe, which runs it. */
+   const struct vp_screen *vps = vp_reg_get(pipe->screen);
+   const unsigned req_sg = cs_nir ? cs_nir->info.subgroup_size : 0u;
+   if (cs_nir && vps && vps->hw_num_threads && req_sg >= SUBGROUP_SIZE_REQUIRE_4 &&
+       req_sg != vps->hw_num_threads) {
+      mesa_logw("vortexpipe: compute shader requires %u-lane subgroups, the warp is %u; "
+                "shader runs on llvmpipe", req_sg, vps->hw_num_threads);
+      ralloc_free(cs_nir);
+      cs_nir = NULL;
+   }
+
    /* Translate NIR -> LLVM IR -> Vortex .vxbin and retain it. */
    if (cs_nir) {
       char *ir = NULL;
@@ -167,7 +180,13 @@ vp_create_compute_state(struct pipe_context *pipe,
        * SBT shader-record pointer relocation at launch. */
       cso->trace_cmd_slots = vp_scan_trace_cmd_slots(cs_nir);
       cso->bindless_tex = vp_nir_uses_tex(cs_nir);
-      cso->uses_global  = vp_nir_uses_global(cs_nir);
+      const int cs_partners = vp_nir_tex_partners(cs_nir, cso->tex_partners,
+                                                  VP_MAX_TEX_PARTNERS);
+      cso->num_tex_partners = cs_partners > 0 ? (unsigned)cs_partners : 0u;
+      const int cs_pairs = vp_nir_tex_pairs(cs_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
+      cso->num_tex_pairs = cs_pairs > 0 ? (unsigned)cs_pairs : 0u;
+      cso->uses_addr_table  = vp_nir_uses_addr_table(cs_nir);
+      cso->typeless_indexed = vp_nir_typeless_indexed(cs_nir);
       if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24)) {
          if (vp_compile_vxbin(ir, VP_STARTUP_FS, vp_nir_uses_sw_abi(cs_nir),
                               &cso->vxbin, &cso->vxbin_size))
@@ -287,8 +306,19 @@ static_assert(VP_CPU_REASON_COUNT <= 32, "cpu_reported is a 32-bit mask");
 
 static bool vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
                               const struct vp_desc *descs, uint32_t num_descs,
-                              int cbuf, const uint8_t *blob,
-                              uint32_t bytes, struct vp_tex_heap *heap);
+                              int cbuf, const uint8_t *blob, uint32_t bytes,
+                              bool want_tex, bool want_fmt, struct vp_tex_heap *heap);
+static bool vp_desc_is_view(const struct vp_context *vp, const struct lp_descriptor *d);
+static bool vp_build_tex_partners(struct pipe_context *pipe, struct vp_context *vp,
+                                  const struct vp_tex_partner *pt, unsigned num,
+                                  const void *const data[GFX_FS_DESC_SLOTS],
+                                  const uint32_t size[GFX_FS_DESC_SLOTS],
+                                  struct vp_tex_partners *out);
+static bool vp_build_tex_pairs(struct pipe_context *pipe, struct vp_context *vp,
+                               const struct vp_tex_pair *pairs, unsigned num_pairs,
+                               const void *const data[GFX_FS_DESC_SLOTS],
+                               const uint32_t size[GFX_FS_DESC_SLOTS],
+                               const gfx_sw_texstate_t **out);
 
 static void
 vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
@@ -403,13 +433,21 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
          if (!m) { cxfer[i] = NULL; cb_ok = false; break; }
          cb.data[i] = (const uint8_t *)m + vp->cbuf_off[i];
          cb.size[i] = vp->cbuf_sz[i];
-         if (cso->bindless_tex &&
+         if ((cso->bindless_tex || cso->typeless_indexed) &&
              !vp_build_tex_heap(pipe, vp, cso->descs, cso->num_descs, (int)i,
-                                cb.data[i], cb.size[i], &cb.heap[i])) {
+                                cb.data[i], cb.size[i], cso->bindless_tex,
+                                cso->typeless_indexed, &cb.heap[i])) {
             cb_ok = false;
             break;
          }
       }
+      if (cb_ok && !vp_build_tex_pairs(pipe, vp, cso->tex_pairs, cso->num_tex_pairs,
+                                       cb.data, cb.size, &cb.pairs))
+         cb_ok = false;
+      if (cb_ok && !vp_build_tex_partners(pipe, vp, cso->tex_partners, cso->num_tex_partners,
+                                          cb.data, cb.size, &cb.partners))
+         cb_ok = false;
+      cb.num_pairs = cso->num_tex_pairs;
       if (cb_ok) {
          /* Map any raw shader-buffer slots (e.g. the RT trace-ray command
           * buffer at slot 0) so vp_launch can relocate them into the arg block.
@@ -447,7 +485,7 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
          vp->startup_fs_is_compute = true;
          ran_on_vortex = vp_launch(pipe->screen, vp->dev, cso->vxbin, cso->vxbin_size,
                                    &cso->vx_module, &cso->vx_kernel,
-                                   &cb, cso->descs, cso->num_descs, cso->uses_global,
+                                   &cb, cso->descs, cso->num_descs, cso->uses_addr_table,
                                    ssbos, num_ssbos,
                                    eff_grid, eff_block, info->grid_base,
                                    cso->lmem_size,
@@ -459,9 +497,12 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
          free((void *)cb.heap[i].slot);
          free((void *)cb.heap[i].entries);
+         free((void *)cb.heap[i].formats);
          if (cxfer[i])
             pipe_buffer_unmap(pipe, cxfer[i]);
       }
+      free((void *)cb.pairs);
+      vp_tex_partners_free(&cb.partners);
    }
 
    if (ran_on_vortex) {
@@ -731,6 +772,7 @@ vp_create_vs_state(struct pipe_context *pipe,
    if (state->type == PIPE_SHADER_IR_NIR) {
       vp_scan_descriptors((struct nir_shader *)state->ir.nir,
                           cso->descs, &cso->num_descs);
+      cso->typeless_indexed = vp_nir_typeless_indexed((struct nir_shader *)state->ir.nir);
    }
 
    cso->lp_cso = vp->lp_create_vs_state(pipe, state);
@@ -741,6 +783,13 @@ vp_create_vs_state(struct pipe_context *pipe,
    if (vs_nir) {
       cso->vs_nir = vs_nir;
       cso->vs_uses_tex = vp_nir_uses_tex(vs_nir);
+      /* On the copy the kernel is translated from, which is what reads the table. */
+      cso->uses_addr_table = vp_nir_uses_addr_table(vs_nir);
+      const int vs_partners = vp_nir_tex_partners(vs_nir, cso->tex_partners,
+                                                  VP_MAX_TEX_PARTNERS);
+      cso->num_tex_partners = vs_partners > 0 ? (unsigned)vs_partners : 0u;
+      const int vs_pairs = vp_nir_tex_pairs(vs_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
+      cso->num_tex_pairs = vs_pairs > 0 ? (unsigned)vs_pairs : 0u;
       vp_vs_scan_inputs(vs_nir, cso->vs_input_comps);
       const struct vp_vs_fetch_key raw = { { 0 } };
       vp_vs_variant_select(cso, &raw);
@@ -1139,6 +1188,7 @@ vp_create_fs_state(struct pipe_context *pipe,
        * the descriptor-blob relocation the SSBO path needs (follow-up). */
       vp_scan_descriptors((struct nir_shader *)state->ir.nir,
                           cso->descs, &cso->num_descs);
+      cso->typeless_indexed = vp_nir_typeless_indexed((struct nir_shader *)state->ir.nir);
       cso->fs_uses_tex = vp_nir_uses_tex((struct nir_shader *)state->ir.nir);
       /* The device's own copy of the shader, lowered for a warp rather than for
        * llvmpipe's vector width. Subgroup lowering constant-folds
@@ -1160,17 +1210,32 @@ vp_create_fs_state(struct pipe_context *pipe,
       } else {
          cso->fs_nir = nir_shader_clone(NULL, (struct nir_shader *)state->ir.nir);
       }
+      /* On the copy the kernel is translated from, which is what reads the table. */
+      cso->uses_addr_table = vp_nir_uses_addr_table(cso->fs_nir);
       /* Locate the sampled textures' descriptors, one per TEX stage, so the
        * draw can pick the right texture per stage; false ⇒ fall back to
        * cur_tex. Scanned on the copy the kernel is translated from, which numbers
        * the stages the same way. */
       const int stages = vp_nir_fs_tex_stages(cso->fs_nir,
-                                              cso->tex_desc_cbuf, cso->tex_desc_offset);
+                                              cso->tex_desc_cbuf, cso->tex_desc_offset,
+                                              cso->tex_smp_cbuf, cso->tex_smp_offset);
       cso->fs_bindless_tex = stages < 0;
       cso->num_tex_stages = stages > 0 ? (unsigned)stages : 0u;
-      cso->has_tex_desc = stages > 0 ||
-         vp_scan_tex_descriptor(cso->fs_nir,
-                                &cso->tex_desc_cbuf[0], &cso->tex_desc_offset[0]);
+      cso->has_tex_desc = stages > 0;
+      if (!cso->has_tex_desc &&
+          vp_scan_tex_descriptor(cso->fs_nir, &cso->tex_desc_cbuf[0], &cso->tex_desc_offset[0])) {
+         cso->has_tex_desc = true;
+         cso->tex_smp_cbuf[0] = cso->tex_desc_cbuf[0];
+         cso->tex_smp_offset[0] = cso->tex_desc_offset[0];
+      }
+      /* Only a bindless FS reads pair entries; a staged one takes its sampler
+       * state from the stage's own sampler descriptor. */
+      const int fs_pairs = cso->fs_bindless_tex
+         ? vp_nir_tex_pairs(cso->fs_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS) : 0;
+      const int fs_partners = cso->fs_bindless_tex
+         ? vp_nir_tex_partners(cso->fs_nir, cso->tex_partners, VP_MAX_TEX_PARTNERS) : 0;
+      cso->num_tex_partners = fs_partners > 0 ? (unsigned)fs_partners : 0u;
+      cso->num_tex_pairs = fs_pairs > 0 ? (unsigned)fs_pairs : 0u;
       /* Prime the single-sample red-first variant here, through the same path a
        * draw resolves, so a pipeline that only ever needs one pays its compile
        * at creation rather than inside its first draw. No framebuffer is bound
@@ -1339,6 +1404,48 @@ vp_sampler_from_pipe(const struct pipe_sampler_state *state, struct vp_sampler_c
 static bool vp_view_matches(const struct vp_tex_view *v, const void *functions,
                             const struct lp_jit_texture *jit);
 
+/* A deleted handle's view goes with it: a descriptor still naming it -- an unused
+ * one the application filled before destroying its view -- must not be taken
+ * for a texture whose storage is gone. */
+static void
+vp_delete_texture_handle(struct pipe_context *pipe, uint64_t handle)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   for (unsigned i = 0; i < vp->n_views; ) {
+      if (vp->views[i].handle == handle) {
+         pipe_resource_reference(&vp->views[i].res, NULL);
+         vp->views[i] = vp->views[--vp->n_views];
+      } else {
+         i++;
+      }
+   }
+   vp->lp_delete_texture_handle(pipe, handle);
+}
+
+static uint64_t
+vp_create_image_handle(struct pipe_context *pipe, const struct pipe_image_view *view)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   const uint64_t handle = vp->lp_create_image_handle(pipe, view);
+   const void *f = handle ? ((const struct lp_texture_handle *)(uintptr_t)handle)->functions
+                          : NULL;
+   if (!f)
+      return handle;
+   for (unsigned i = 0; i < vp->n_image_functions; i++)
+      if (vp->image_functions[i] == f)
+         return handle;
+   if (vp->n_image_functions == vp->image_functions_cap) {
+      const unsigned cap = vp->image_functions_cap ? vp->image_functions_cap * 2 : 32;
+      const void **t = realloc(vp->image_functions, cap * sizeof *t);
+      if (!t)
+         return handle;
+      vp->image_functions = t;
+      vp->image_functions_cap = cap;
+   }
+   vp->image_functions[vp->n_image_functions++] = f;
+   return handle;
+}
+
 static uint64_t
 vp_create_texture_handle(struct pipe_context *pipe,
                          struct pipe_sampler_view *view,
@@ -1388,20 +1495,23 @@ vp_create_texture_handle(struct pipe_context *pipe,
             .buf_size = vp->cur_tex_buf_size,
             .functions = handle ? ((const struct lp_texture_handle *)(uintptr_t)handle)->functions
                                 : NULL,
+            .handle = handle,
+            .backed = vp_screen_host_mapped(pipe->screen, base),
          };
          lp_jit_texture_from_pipe(&nv.jit, view);
-         /* Several views of one resource coexist. An entry is dropped when this
-          * capture repeats it, or when it is stale: the allocator recycles both
-          * the resource pointer and the storage address of a destroyed texture,
-          * so an entry pairing either with something else describes a texture
-          * that no longer exists. */
+         /* Several views of one resource coexist, one entry per live handle, so
+          * deleting one handle leaves an identical view's entry in place. Each
+          * entry holds a reference on its resource, so a pointer it carries
+          * cannot come to name another one; an entry whose resource now has
+          * other storage (rebound memory) is dropped as stale. */
          for (unsigned i = 0; i < vp->n_views; ) {
-            const struct vp_tex_view *e = &vp->views[i];
-            const bool stale = (e->res == res) != (e->base == base);
-            if (stale || vp_view_matches(e, nv.functions, &nv.jit))
+            struct vp_tex_view *e = &vp->views[i];
+            if (e->res == res && e->base != base) {
+               pipe_resource_reference(&e->res, NULL);
                vp->views[i] = vp->views[--vp->n_views];
-            else
+            } else {
                i++;
+            }
          }
          if (vp->n_views == vp->views_cap) {
             unsigned cap = vp->views_cap ? vp->views_cap * 2 : 32;
@@ -1412,6 +1522,8 @@ vp_create_texture_handle(struct pipe_context *pipe,
             }
          }
          if (vp->n_views < vp->views_cap) {
+            nv.res = NULL;
+            pipe_resource_reference(&nv.res, res);
             vp->views[vp->n_views++] = nv;
          }
       }
@@ -1475,16 +1587,21 @@ vp_cur_tex_format(const struct vp_context *vp)
 }
 
 /* The view a sampled-image descriptor was written from: an exact match on what
- * the descriptor holds, else -- a descriptor this context never captured -- the
- * last view of the same storage. */
+ * the descriptor holds, else the last view of the same storage. The fallback
+ * needs the descriptor's sample functions to be some captured view's, which
+ * keeps buffer descriptors -- they carry none -- from being taken for a view
+ * their pointer happens to share. A storage image's descriptor carries its
+ * view's functions and may still match; its texture header then goes unused. */
 static const struct vp_tex_view *
 vp_find_view_desc(const struct vp_context *vp, const struct lp_descriptor *d)
 {
+   bool sampled = false;
    for (unsigned i = 0; i < vp->n_views; i++) {
       if (vp_view_matches(&vp->views[i], d->functions, &d->texture))
          return &vp->views[i];
+      sampled |= d->functions && vp->views[i].functions == d->functions;
    }
-   return d->texture.base ? vp_find_view(vp, d->texture.base) : NULL;
+   return sampled && d->texture.base ? vp_find_view(vp, d->texture.base) : NULL;
 }
 
 static const struct vp_tex_view *
@@ -1532,6 +1649,24 @@ vp_resolve_tex_from_desc(struct pipe_context *pipe, struct vp_context *vp,
                                        : vp_find_view(vp, d.texture.base);
    if (!v)
       return false;
+   /* The sampler state comes from the op's sampler descriptor: the texture's
+    * own for a combined image sampler, another for a separate sampler. */
+   struct lp_descriptor sd = d;
+   bool sd_whole = whole;
+   const unsigned sci = fs->tex_smp_cbuf[stage], soff = fs->tex_smp_offset[stage];
+   if (sci != ci || soff != doff) {
+      sd_whole = false;
+      if (sci < GFX_FS_DESC_SLOTS && vp->fs_cbuf[sci] &&
+          soff + sizeof sd <= vp->fs_cbuf_sz[sci]) {
+         struct pipe_transfer *sx = NULL;
+         const uint8_t *sb = pipe_buffer_map(pipe, vp->fs_cbuf[sci], PIPE_MAP_READ, &sx);
+         if (sb) {
+            memcpy(&sd, sb + vp->fs_cbuf_off[sci] + soff, sizeof sd);
+            pipe_buffer_unmap(pipe, sx);
+            sd_whole = true;
+         }
+      }
+   }
    vp->cur_tex        = v->res;
    vp->cur_tex_target = v->target;
    vp->cur_tex_layers = v->layers;
@@ -1544,14 +1679,14 @@ vp_resolve_tex_from_desc(struct pipe_context *pipe, struct vp_context *vp,
    /* The view's component mapping and the descriptor's own sampler, not
     * whichever were created last. */
    vp->cur_tex_swizzle = v->swizzle;
-   if (whole && d.texture.sampler_index < vp->samplers_cap &&
-       vp->sampler_valid[d.texture.sampler_index]) {
-      vp->cur_sampler_desc = vp->samplers[d.texture.sampler_index];
-      vp_sampler_set_lod(&vp->cur_sampler_desc, d.sampler.min_lod,
-                         d.sampler.max_lod, d.sampler.lod_bias);
-      vp->cur_sampler_desc.mip_enable = (d.sampler.max_lod > 0.5f);
-      vp->cur_sampler_desc.border = vp_vx_border_rgba(d.sampler.border_color);
-      memcpy(vp->cur_sampler_desc.border_t, d.sampler.border_color,
+   if (sd_whole && sd.texture.sampler_index < vp->samplers_cap &&
+       vp->sampler_valid[sd.texture.sampler_index]) {
+      vp->cur_sampler_desc = vp->samplers[sd.texture.sampler_index];
+      vp_sampler_set_lod(&vp->cur_sampler_desc, sd.sampler.min_lod,
+                         sd.sampler.max_lod, sd.sampler.lod_bias);
+      vp->cur_sampler_desc.mip_enable = (sd.sampler.max_lod > 0.5f);
+      vp->cur_sampler_desc.border = vp_vx_border_rgba(sd.sampler.border_color);
+      memcpy(vp->cur_sampler_desc.border_t, sd.sampler.border_color,
              sizeof vp->cur_sampler_desc.border_t);
       vp->cur_sampler = &vp->cur_sampler_desc;
    } else if (vp->cur_sampler == &vp->cur_sampler_desc) {
@@ -3469,85 +3604,225 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
    return true;
 }
 
-/* Build one dispatch's bindless texture heap from the descriptor blob it will
- * upload. Each lp_descriptor slot that the launch does not already relocate as a
- * buffer, storage image or acceleration structure, and whose lp_jit_texture.base
- * is a registered view, is a sampled image: its texels are made resident (once,
- * then reused until the resource is written or destroyed) and it gets one heap
- * entry built from that view, the sampler its descriptor names by sampler_index,
- * and the LOD clamp/bias and border the descriptor carries. A texture the device
- * cannot carry fails the whole dispatch over to llvmpipe rather than sampling
- * garbage. */
+/* The SW-sampler descriptor of texture descriptor `d` sampled with sampler
+ * descriptor `sd` (the same one for a combined image sampler): the texture made
+ * resident from its recorded view, the sampler its descriptor names by
+ * sampler_index with that descriptor's LOD clamp/bias and border. 1 when built,
+ * 0 when `d` names no recorded view, -1 when the texture cannot be carried. */
+static int
+vp_texstate_from_descs(struct pipe_context *pipe, struct vp_context *vp,
+                       const struct lp_descriptor *d, const struct lp_descriptor *sd,
+                       gfx_sw_texstate_t *out)
+{
+   const struct vp_tex_view *v = d->texture.base ? vp_find_view_desc(vp, d) : NULL;
+   if (!v || !v->res->width0 || !v->res->height0)
+      return 0;
+   /* A view whose memory is gone sits only in a descriptor no shader uses. */
+   if (v->backed && !vp_screen_host_mapped(pipe->screen, v->base))
+      return 0;
+   struct pipe_resource *res = v->res;
+   const enum pipe_format vfmt = v->format ? v->format : res->format;
+   if (util_format_is_pure_integer(vfmt) &&
+       vp_vx_tex_format(vfmt, NULL) == VX_TEX_FORMAT_A8R8G8B8) {
+      mesa_logw("vortexpipe: bindless texture format %s has no device path",
+                util_format_name(vfmt));
+      return -1;
+   }
+
+   struct vp_sampler_cso smp;
+   const bool has_smp = sd->texture.sampler_index < vp->samplers_cap &&
+                        vp->sampler_valid[sd->texture.sampler_index];
+   if (has_smp) {
+      smp = vp->samplers[sd->texture.sampler_index];
+      /* llvmpipe dedups samplers on their static state only; the LOD clamp,
+       * bias and border live in the descriptor itself. */
+      vp_sampler_set_lod(&smp, sd->sampler.min_lod, sd->sampler.max_lod,
+                         sd->sampler.lod_bias);
+      smp.mip_enable = (sd->sampler.max_lod > 0.5f);
+      smp.border = vp_vx_border_rgba(sd->sampler.border_color);
+      memcpy(smp.border_t, sd->sampler.border_color, sizeof smp.border_t);
+   }
+   struct vp_tex_params tp;
+   vp_tex_params_init(&tp, res, vfmt, v->target, v->layers, v->swizzle,
+                      has_smp ? &smp : NULL);
+   uint32_t bpp = 4;
+   (void)vp_vx_tex_format(vfmt, &bpp);
+   uint64_t tex_dev = 0;
+   if (v->target == PIPE_BUFFER) {
+      const uint32_t blk = util_format_get_blocksize(vfmt);
+      if (!vp_tex_buffer_view(pipe, vp, res, vfmt,
+                              (uint32_t)((const uint8_t *)d->texture.base -
+                                         (const uint8_t *)v->base),
+                              d->texture.width * blk, &tp, &tex_dev)) {
+         mesa_loge("vortexpipe: texel buffer upload failed");
+         return -1;
+      }
+   } else {
+      if (!vp_tex_ensure(pipe, vp, res, vfmt, res->width0, res->height0, tp.format, bpp,
+                         &tex_dev, tp.mip_off, &tp.layer_stride, &tp)) {
+         mesa_loge("vortexpipe: bindless texture upload failed");
+         return -1;
+      }
+      vp_tex_rebase_level(&tp, &tex_dev, d->texture.first_level, d->texture.last_level);
+      vp_tex_first_layer(&tp, &tex_dev, v->first_layer);
+   }
+
+   vp_texstate_fill(out, tex_dev, &tp);
+   return 1;
+}
+
+/* The SW-sampler descriptors of a shader's (texture, separate sampler) pairs,
+ * each built from its texture's descriptor and its sampler's, read from the
+ * bound blobs `data`/`size` (by constant-buffer index). A pair whose descriptors
+ * lie outside their blobs or name no recorded view gets an all-zero entry, which
+ * samples zeros. False when a texture cannot be carried. */
+static bool
+vp_build_tex_pairs(struct pipe_context *pipe, struct vp_context *vp,
+                   const struct vp_tex_pair *pairs, unsigned num_pairs,
+                   const void *const data[GFX_FS_DESC_SLOTS],
+                   const uint32_t size[GFX_FS_DESC_SLOTS],
+                   const gfx_sw_texstate_t **out)
+{
+   *out = NULL;
+   if (!num_pairs)
+      return true;
+   gfx_sw_texstate_t *ent = calloc(num_pairs, sizeof *ent);
+   if (!ent)
+      return false;
+   for (unsigned k = 0; k < num_pairs; k++) {
+      const struct vp_tex_pair *p = &pairs[k];
+      if (p->tex_cbuf >= GFX_FS_DESC_SLOTS || p->smp_cbuf >= GFX_FS_DESC_SLOTS ||
+          !data[p->tex_cbuf] || !data[p->smp_cbuf] ||
+          p->tex_off + sizeof(struct lp_descriptor) > size[p->tex_cbuf] ||
+          p->smp_off + sizeof(struct lp_descriptor) > size[p->smp_cbuf])
+         continue;
+      struct lp_descriptor td, sd;
+      memcpy(&td, (const uint8_t *)data[p->tex_cbuf] + p->tex_off, sizeof td);
+      memcpy(&sd, (const uint8_t *)data[p->smp_cbuf] + p->smp_off, sizeof sd);
+      if (vp_texstate_from_descs(pipe, vp, &td, &sd, &ent[k]) < 0) {
+         free(ent);
+         return false;
+      }
+   }
+   *out = ent;
+   return true;
+}
+
+/* The SW-sampler descriptors of a shader's partners (vp_nir_tex_partners): for
+ * each, every slot of every bound blob the indexed half may name -- a sampled
+ * view for a fixed sampler, a sampler for a fixed texture -- sampled with the
+ * fixed half, by the same rules as a combined descriptor. False when a texture
+ * cannot be carried. */
+static bool
+vp_build_tex_partners(struct pipe_context *pipe, struct vp_context *vp,
+                      const struct vp_tex_partner *pt, unsigned num,
+                      const void *const data[GFX_FS_DESC_SLOTS],
+                      const uint32_t size[GFX_FS_DESC_SLOTS],
+                      struct vp_tex_partners *out)
+{
+   memset(out, 0, sizeof *out);
+   if (!num)
+      return true;
+   out->num = num;
+   uint32_t cap = 0;
+   for (unsigned n = 0; n < GFX_FS_DESC_SLOTS; n++)
+      out->slots[n] = data[n] ? size[n] / VP_DESC_STRIDE : 0;
+   for (unsigned j = 0; j < num; j++) {
+      const struct vp_tex_partner *p = &pt[j];
+      if (p->cbuf >= GFX_FS_DESC_SLOTS || !data[p->cbuf] ||
+          p->off + sizeof(struct lp_descriptor) > size[p->cbuf])
+         continue;
+      struct lp_descriptor fd;
+      memcpy(&fd, (const uint8_t *)data[p->cbuf] + p->off, sizeof fd);
+      for (unsigned n = 0; n < GFX_FS_DESC_SLOTS; n++) {
+         if (!out->slots[n])
+            continue;
+         int32_t *idx = malloc(out->slots[n] * sizeof *idx);
+         if (!idx)
+            goto fail;
+         out->index[j * GFX_FS_DESC_SLOTS + n] = idx;
+         for (uint32_t k = 0; k < out->slots[n]; k++) {
+            idx[k] = -1;
+            struct lp_descriptor d;
+            memcpy(&d, (const uint8_t *)data[n] + k * VP_DESC_STRIDE, sizeof d);
+            /* A separate sampler names a captured sampler and holds no view;
+             * a slot of another kind that passes gets an entry the shader
+             * never indexes. */
+            const bool view = vp_desc_is_view(vp, &d);
+            const bool sampler = !view && d.texture.sampler_index < vp->samplers_cap &&
+                                 vp->sampler_valid[d.texture.sampler_index];
+            if (p->kind == VP_TEX_PARTNER_SAMPLER ? !view : !sampler)
+               continue;
+            if (out->count == cap) {
+               cap = cap ? cap * 2 : 16;
+               gfx_sw_texstate_t *e = realloc(out->entries, cap * sizeof *e);
+               if (!e)
+                  goto fail;
+               out->entries = e;
+            }
+            const int r = p->kind == VP_TEX_PARTNER_SAMPLER
+               ? vp_texstate_from_descs(pipe, vp, &d, &fd, &out->entries[out->count])
+               : vp_texstate_from_descs(pipe, vp, &fd, &d, &out->entries[out->count]);
+            if (r < 0)
+               goto fail;
+            if (r > 0)
+               idx[k] = (int32_t)out->count++;
+         }
+      }
+   }
+   return true;
+
+fail:
+   vp_tex_partners_free(out);
+   return false;
+}
+
+/* Build one blob's slot sideband sources from the descriptor blob the launch
+ * will upload. With `want_tex`, each slot the launch does not already relocate
+ * that holds a captured view (vp_find_view_desc) gets a heap entry: its texels
+ * made resident (once, then reused until the resource is written or destroyed),
+ * the sampler its descriptor names by sampler_index, and the LOD clamp/bias and
+ * border the descriptor carries. With `want_fmt`, each slot holding an image or
+ * texture descriptor (vp_desc_is_view) records its view's VX format. A texture
+ * the device cannot carry fails the whole launch over to llvmpipe rather than
+ * sampling garbage. */
 static bool
 vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
                   const struct vp_desc *descs, uint32_t num_descs, int cbuf,
-                  const uint8_t *blob, uint32_t bytes, struct vp_tex_heap *heap)
+                  const uint8_t *blob, uint32_t bytes, bool want_tex, bool want_fmt,
+                  struct vp_tex_heap *heap)
 {
    STATIC_ASSERT(sizeof(struct lp_descriptor) == VP_DESC_STRIDE);
    uint32_t *slot = NULL;
    gfx_sw_texstate_t *ent = NULL;
+   uint32_t *fmts = NULL;
    uint32_t n = 0, cap = 0;
+   if (want_fmt) {
+      fmts = calloc(DIV_ROUND_UP(bytes, VP_DESC_STRIDE), sizeof *fmts);
+      if (!fmts)
+         goto fail;
+   }
 
    for (uint32_t off = 0; off + sizeof(struct lp_descriptor) <= bytes;
         off += VP_DESC_STRIDE) {
+      struct lp_descriptor d;
+      memcpy(&d, blob + off, sizeof d);
+      if (fmts && vp_desc_is_view(vp, &d))
+         fmts[off / VP_DESC_STRIDE] = vp_desc_image_vx_format(&d);
+      if (!want_tex)
+         continue;
       bool relocated = false;
       for (uint32_t i = 0; i < num_descs && !relocated; i++)
          relocated = descs[i].offset == off &&
                      (cbuf < 0 || descs[i].cbuf_index == (unsigned)cbuf);
       if (relocated)
          continue;
-      struct lp_descriptor d;
-      memcpy(&d, blob + off, sizeof d);
-      const struct vp_tex_view *v = d.texture.base ? vp_find_view_desc(vp, &d) : NULL;
-      if (!v || !v->res->width0 || !v->res->height0)
-         continue;
-      struct pipe_resource *res = v->res;
-      const enum pipe_format vfmt = v->format ? v->format : res->format;
-      if (util_format_is_pure_integer(vfmt) &&
-          vp_vx_tex_format(vfmt, NULL) == VX_TEX_FORMAT_A8R8G8B8) {
-         mesa_logw("vortexpipe: bindless texture format %s has no device path",
-                   util_format_name(vfmt));
+      gfx_sw_texstate_t entry;
+      const int r = vp_texstate_from_descs(pipe, vp, &d, &d, &entry);
+      if (r < 0)
          goto fail;
-      }
-
-      struct vp_sampler_cso smp;
-      const bool has_smp = d.texture.sampler_index < vp->samplers_cap &&
-                           vp->sampler_valid[d.texture.sampler_index];
-      if (has_smp) {
-         smp = vp->samplers[d.texture.sampler_index];
-         /* llvmpipe dedups samplers on their static state only; the LOD clamp,
-          * bias and border live in the descriptor itself. */
-         vp_sampler_set_lod(&smp, d.sampler.min_lod, d.sampler.max_lod,
-                            d.sampler.lod_bias);
-         smp.mip_enable = (d.sampler.max_lod > 0.5f);
-         smp.border = vp_vx_border_rgba(d.sampler.border_color);
-         memcpy(smp.border_t, d.sampler.border_color, sizeof smp.border_t);
-      }
-      struct vp_tex_params tp;
-      vp_tex_params_init(&tp, res, vfmt, v->target, v->layers, v->swizzle,
-                         has_smp ? &smp : NULL);
-      uint32_t bpp = 4;
-      (void)vp_vx_tex_format(vfmt, &bpp);
-      uint64_t tex_dev = 0;
-      if (v->target == PIPE_BUFFER) {
-         const uint32_t blk = util_format_get_blocksize(vfmt);
-         if (!vp_tex_buffer_view(pipe, vp, res, vfmt,
-                                 (uint32_t)((const uint8_t *)d.texture.base -
-                                            (const uint8_t *)v->base),
-                                 d.texture.width * blk, &tp, &tex_dev)) {
-            mesa_loge("vortexpipe: texel buffer upload failed");
-            goto fail;
-         }
-      } else {
-         if (!vp_tex_ensure(pipe, vp, res, vfmt, res->width0, res->height0, tp.format, bpp,
-                            &tex_dev, tp.mip_off, &tp.layer_stride, &tp)) {
-            mesa_loge("vortexpipe: bindless texture upload failed");
-            goto fail;
-         }
-         vp_tex_rebase_level(&tp, &tex_dev, d.texture.first_level, d.texture.last_level);
-         vp_tex_first_layer(&tp, &tex_dev, v->first_layer);
-      }
-
+      if (r == 0)
+         continue;
       if (n == cap) {
          cap = cap ? cap * 2 : 16;
          uint32_t *ns = realloc(slot, cap * sizeof *ns);
@@ -3559,7 +3834,7 @@ vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
             goto fail;
          ent = ne;
       }
-      vp_texstate_fill(&ent[n], tex_dev, &tp);
+      ent[n] = entry;
       slot[n] = off;
       n++;
    }
@@ -3567,11 +3842,29 @@ vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
    heap->count = n;
    heap->slot = slot;
    heap->entries = ent;
+   heap->formats = fmts;
    return true;
 
 fail:
    free(slot);
    free(ent);
+   free(fmts);
+   return false;
+}
+
+/* Is `d` an image or texture descriptor -- does it hold the function table of a
+ * handle llvmpipe made -- so its view's format may be read through it? */
+static bool
+vp_desc_is_view(const struct vp_context *vp, const struct lp_descriptor *d)
+{
+   if (!d->functions)
+      return false;
+   for (unsigned i = 0; i < vp->n_image_functions; i++)
+      if (vp->image_functions[i] == d->functions)
+         return true;
+   for (unsigned i = 0; i < vp->n_views; i++)
+      if (vp->views[i].functions == d->functions)
+         return true;
    return false;
 }
 
@@ -5127,7 +5420,9 @@ vp_draw_vbo(struct pipe_context *pipe,
          struct vp_tex_params tex[VX_TEX_STAGE_COUNT];
          memset(tex, 0, sizeof tex);
          uint32_t tws[VX_TEX_STAGE_COUNT] = { 0 }, ths[VX_TEX_STAGE_COUNT] = { 0 };
-         const bool fs_samples = fs && fs->fs_uses_tex;
+         /* A bindless FS samples through its descriptors' sideband, never
+          * through a TEX stage, so it has no stage texture to gather. */
+         const bool fs_samples = fs && fs->fs_uses_tex && !fs->fs_bindless_tex;
          const unsigned num_stages = (fs_samples && fs->num_tex_stages) ? fs->num_tex_stages : 1u;
          unsigned num_tex = 0;
          for (int s = (int)num_stages - 1; s >= 0; --s) {
@@ -5273,6 +5568,7 @@ vp_draw_vbo(struct pipe_context *pipe,
          memset(&fs_consts, 0, sizeof(fs_consts));
          fs_consts.descs     = fs->descs;
          fs_consts.num_descs = fs->num_descs;
+         fs_consts.uses_addr_table = fs->uses_addr_table;
          struct pipe_transfer *cbxfer[GFX_FS_DESC_SLOTS] = { NULL };
          for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
             if (!vp->fs_cbuf[i] || !vp->fs_cbuf_sz[i])
@@ -5284,14 +5580,29 @@ vp_draw_vbo(struct pipe_context *pipe,
             fs_consts.size[i] = vp->fs_cbuf_sz[i];
             /* A shader sampling several textures reaches each through its own
              * bindless descriptor rather than the single stage-0 one. */
-            if (fs->fs_bindless_tex && drew &&
+            if ((fs->fs_bindless_tex || fs->typeless_indexed) && drew &&
                 !vp_build_tex_heap(pipe, vp, fs->descs, fs->num_descs, (int)i,
                                    fs_consts.data[i], fs_consts.size[i],
+                                   fs->fs_bindless_tex, fs->typeless_indexed,
                                    &fs_consts.heap[i])) {
                mesa_loge("vortexpipe: fragment shader textures could not be made "
                          "resident");
                drew = false;
             }
+         }
+         if (drew && !vp_build_tex_pairs(pipe, vp, fs->tex_pairs, fs->num_tex_pairs,
+                                         fs_consts.data, fs_consts.size, &fs_consts.pairs)) {
+            mesa_loge("vortexpipe: fragment shader texture/sampler pairs could not be "
+                      "made resident");
+            drew = false;
+         }
+         fs_consts.num_pairs = fs->num_tex_pairs;
+         if (drew && !vp_build_tex_partners(pipe, vp, fs->tex_partners,
+                                            fs->num_tex_partners, fs_consts.data,
+                                            fs_consts.size, &fs_consts.partners)) {
+            mesa_loge("vortexpipe: fragment shader texture partners could not be "
+                      "made resident");
+            drew = false;
          }
          /* Same gather for the vertex stage, which needs its own table: the VS
           * overlays vertex meanings on the arg-block slots the compute path
@@ -5300,6 +5611,7 @@ vp_draw_vbo(struct pipe_context *pipe,
          memset(&vs_consts, 0, sizeof(vs_consts));
          vs_consts.descs     = vs->descs;
          vs_consts.num_descs = vs->num_descs;
+         vs_consts.uses_addr_table = vs->uses_addr_table;
          struct pipe_transfer *vscbxfer[GFX_FS_DESC_SLOTS] = { NULL };
          for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
             if (!vp->vs_cbuf[i] || !vp->vs_cbuf_sz[i])
@@ -5309,14 +5621,29 @@ vp_draw_vbo(struct pipe_context *pipe,
             if (!m) { vscbxfer[i] = NULL; continue; }
             vs_consts.data[i] = (const uint8_t *)m + vp->vs_cbuf_off[i];
             vs_consts.size[i] = vp->vs_cbuf_sz[i];
-            if (vs->vs_uses_tex && drew &&
+            if ((vs->vs_uses_tex || vs->typeless_indexed) && drew &&
                 !vp_build_tex_heap(pipe, vp, vs->descs, vs->num_descs, (int)i,
                                    vs_consts.data[i], vs_consts.size[i],
+                                   vs->vs_uses_tex, vs->typeless_indexed,
                                    &vs_consts.heap[i])) {
                mesa_loge("vortexpipe: vertex shader textures could not be made "
                          "resident");
                drew = false;
             }
+         }
+         if (drew && !vp_build_tex_pairs(pipe, vp, vs->tex_pairs, vs->num_tex_pairs,
+                                         vs_consts.data, vs_consts.size, &vs_consts.pairs)) {
+            mesa_loge("vortexpipe: vertex shader texture/sampler pairs could not be "
+                      "made resident");
+            drew = false;
+         }
+         vs_consts.num_pairs = vs->num_tex_pairs;
+         if (drew && !vp_build_tex_partners(pipe, vp, vs->tex_partners,
+                                            vs->num_tex_partners, vs_consts.data,
+                                            vs_consts.size, &vs_consts.partners)) {
+            mesa_loge("vortexpipe: vertex shader texture partners could not be "
+                      "made resident");
+            drew = false;
          }
          if (drew) {
             /* Claim the fixed FS device address for this variant, releasing
@@ -5389,13 +5716,19 @@ vp_draw_vbo(struct pipe_context *pipe,
          for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
             free((void *)fs_consts.heap[i].slot);
             free((void *)fs_consts.heap[i].entries);
+            free((void *)fs_consts.heap[i].formats);
          }
+         free((void *)fs_consts.pairs);
+         vp_tex_partners_free(&fs_consts.partners);
          for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++)
             if (vscbxfer[i]) pipe_buffer_unmap(pipe, vscbxfer[i]);
          for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
             free((void *)vs_consts.heap[i].slot);
             free((void *)vs_consts.heap[i].entries);
+            free((void *)vs_consts.heap[i].formats);
          }
+         free((void *)vs_consts.pairs);
+         vp_tex_partners_free(&vs_consts.partners);
          if (drew) {
             vp->rfb_dirty = true;   /* device colour ahead of the resource */
             vp->rfb_zdirty |= om.depth_test && om.depth_write;
@@ -5534,7 +5867,10 @@ vp_context_destroy(struct pipe_context *pipe)
 
    /* Residency: flush + release the resident framebuffer + texture. */
    vp_fb_invalidate(pipe, vp);
+   for (unsigned i = 0; i < vp->n_views; i++)
+      pipe_resource_reference(&vp->views[i].res, NULL);
    free(vp->views);
+   free(vp->image_functions);
    free(vp->samplers);
    free(vp->sampler_valid);
 
@@ -6492,6 +6828,14 @@ vp_blit_device(struct pipe_context *pipe, struct vp_context *vp,
    return ok;
 }
 
+/* lavapipe stored into mapped memory itself, inside a submission: the resident
+ * copy of exactly those pages is stale. */
+static void
+vp_host_memory_written(struct pipe_context *pipe, const void *ptr, size_t size)
+{
+   vp_screen_resident_dirty(pipe->screen, ptr, (uint32_t)size);
+}
+
 static void
 vp_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
@@ -6654,6 +6998,8 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    vp->lp_set_viewport_states  = pipe->set_viewport_states;
    vp->lp_set_scissor_states   = pipe->set_scissor_states;
    vp->lp_create_texture_handle = pipe->create_texture_handle;
+   vp->lp_create_image_handle  = pipe->create_image_handle;
+   vp->lp_delete_texture_handle = pipe->delete_texture_handle;
    vp->lp_create_vertex_elements_state = pipe->create_vertex_elements_state;
    vp->lp_bind_vertex_elements_state   = pipe->bind_vertex_elements_state;
    vp->lp_delete_vertex_elements_state = pipe->delete_vertex_elements_state;
@@ -6689,6 +7035,7 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    pipe->blit                  = vp_blit;
    pipe->copy_buffer_to_texture = vp_copy_buffer_to_texture;
    pipe->copy_texture_to_buffer = vp_copy_texture_to_buffer;
+   pipe->host_memory_written    = vp_host_memory_written;
    if (vp->lp_clear)
       pipe->clear              = vp_clear;
    if (vp->lp_draw_mesh_tasks)
@@ -6731,6 +7078,8 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    pipe->set_viewport_states   = vp_set_viewport_states;
    pipe->set_scissor_states    = vp_set_scissor_states;
    pipe->create_texture_handle = vp_create_texture_handle;
+   pipe->create_image_handle   = vp_create_image_handle;
+   pipe->delete_texture_handle = vp_delete_texture_handle;
    pipe->create_vertex_elements_state = vp_create_vertex_elements_state;
    pipe->bind_vertex_elements_state   = vp_bind_vertex_elements_state;
    pipe->delete_vertex_elements_state = vp_delete_vertex_elements_state;

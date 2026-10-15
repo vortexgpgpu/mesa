@@ -8,6 +8,7 @@
 
 #include "radix_sort/radix_sort_u64.h"
 #include "bvh/vk_bvh.h"
+#include "bvh/vk_build_interface.h"   /* PLOC_WORKGROUP_SIZE */
 
 struct radix_sort_vk_target_config lvp_radix_sort_config = {
    .keyval_dwords = 2,
@@ -35,6 +36,20 @@ struct radix_sort_vk_target_config lvp_radix_sort_config = {
    .nonsequential_dispatch = true,
 };
 
+/* The subgroup size the build shaders are specialized for, which must be the
+ * width their subgroup operations run at. A screen that can run every build
+ * workgroup -- PLOC's is the widest -- runs them at its own subgroup size: the
+ * warp of a driver that executes compute on its hardware. One that cannot
+ * hands them to llvmpipe, which runs them at its vector width. */
+static uint32_t
+lvp_build_subgroup_size(const struct lvp_device *device)
+{
+   const struct pipe_compute_caps *caps = &device->pscreen->compute_caps;
+   if (caps->subgroup_sizes && caps->max_threads_per_block >= PLOC_WORKGROUP_SIZE)
+      return 1u << util_logbase2(caps->subgroup_sizes);
+   return lp_native_vector_width / 32;
+}
+
 static void
 lvp_init_radix_sort(struct lvp_device *device)
 {
@@ -44,10 +59,16 @@ lvp_init_radix_sort(struct lvp_device *device)
       return;
    }
 
+   struct radix_sort_vk_target_config config = lvp_radix_sort_config;
+   const uint32_t sg_log2 = util_logbase2(lvp_build_subgroup_size(device));
+   config.histogram.subgroup_size_log2 = sg_log2;
+   config.prefix.subgroup_size_log2 = sg_log2;
+   config.scatter.subgroup_size_log2 = sg_log2;
+
    device->radix_sort =
       vk_create_radix_sort_u64(lvp_device_to_handle(device),
                                &device->vk.alloc, VK_NULL_HANDLE,
-                               lvp_radix_sort_config);
+                               config);
 
    device->accel_struct_args.radix_sort = device->radix_sort;
 
@@ -669,7 +690,7 @@ const struct vk_acceleration_structure_build_ops accel_struct_ops = {
 VkResult
 lvp_device_init_accel_struct_state(struct lvp_device *device)
 {
-   device->accel_struct_args.subgroup_size = lp_native_vector_width / 32;
+   device->accel_struct_args.subgroup_size = lvp_build_subgroup_size(device);
 
    device->vk.as_build_ops = &accel_struct_ops;
    device->vk.write_buffer_cp = lvp_write_buffer_cp;

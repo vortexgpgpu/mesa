@@ -4702,6 +4702,9 @@ handle_write_buffer_cp(struct vk_cmd_queue_entry *cmd, struct rendering_state *s
    finish_fence(state);
 
    memcpy((void *)(uintptr_t)write->addr, write->data, write->size);
+   if (state->pctx->host_memory_written)
+      state->pctx->host_memory_written(state->pctx, (const void *)(uintptr_t)write->addr,
+                                       write->size);
 }
 
 static void

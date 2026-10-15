@@ -714,6 +714,15 @@ struct pipe_context {
                                   struct pipe_resource *src, unsigned level,
                                   const struct pipe_box *box);
 
+   /**
+    * Optional. The frontend wrote `size` bytes of mapped resource memory at
+    * host address `ptr` itself, with no transfer call reaching the driver --
+    * for example a command that stores through a buffer device address.
+    * A driver keeping its own copy of that memory marks the range stale.
+    */
+   void (*host_memory_written)(struct pipe_context *pipe, const void *ptr,
+                               size_t size);
+
    /* Optimal hardware path for blitting pixels.
     * Scaling, format conversion, up- and downsampling (resolve) are allowed.
     */

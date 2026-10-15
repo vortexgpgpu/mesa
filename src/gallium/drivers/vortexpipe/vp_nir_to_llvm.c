@@ -41,6 +41,7 @@
 #include "util/log.h"
 #include "util/format/u_formats.h"
 #include "util/format/u_format.h"
+#include "util/u_math.h"
 
 #include <llvm-c/Core.h>
 #include <llvm-c/Analysis.h>
@@ -214,12 +215,14 @@ struct vp_tr {
                                    * gl_VertexIndex only -- see the vid comment */
    LLVMValueRef   view_index;     /* i32 gl_ViewIndex: VS arg slot / FS wrapper arg */
    LLVMValueRef   draw_id;        /* i32 gl_DrawID: VS arg slot */
-   /* i64[GFX_FS_DESC_SLOTS] constant-buffer base addresses (push constants at 0,
-    * descriptor set N at N+1): the FS descriptor-table parameter, or the table
-    * at arg[VP_ARG_DESC] for the vertex and compute stages. */
+   /* The descriptor table, i64[VP_DESC_TABLE_SLOTS]: constant-buffer base
+    * addresses first (push constants at 0, descriptor set N at N+1), then the
+    * per-launch tables. The FS descriptor-table parameter, or the table at
+    * arg[VP_ARG_DESC] for the vertex and compute stages. */
    LLVMValueRef   cbuf;
-   /* Compute: the buffer-device-address translation table (arg[VP_ARG_BDA]),
-    * and the module's vp_bda_xlate, built on first use. */
+   /* The buffer-device-address translation table (compute: arg[VP_ARG_BDA];
+    * vertex/fragment: descriptor-table slot VP_DESC_SLOT_BDA), and the module's
+    * vp_bda_xlate, built on first use. */
    LLVMValueRef   bda_table;
    LLVMValueRef   bda_fn;
    LLVMTypeRef    bda_fn_ty;
@@ -259,7 +262,15 @@ struct vp_tr {
    unsigned       num_tex_stages;
    unsigned       tex_stage_cbuf[VX_TEX_STAGE_COUNT];
    unsigned       tex_stage_off[VX_TEX_STAGE_COUNT];
+   unsigned       tex_stage_smp_cbuf[VX_TEX_STAGE_COUNT];
+   unsigned       tex_stage_smp_off[VX_TEX_STAGE_COUNT];
    unsigned       tex_stage;
+   /* Bindless ops through a separate sampler reach their state at
+    * pairs[k] of the descriptor table's VP_DESC_SLOT_TEXPAIR entry. */
+   struct vp_tex_pair tex_pairs[VP_MAX_TEX_PAIRS];
+   int            num_tex_pairs;
+   struct vp_tex_partner tex_partners[VP_MAX_TEX_PARTNERS];
+   int            num_tex_partners;
    LLVMValueRef   fs_texstate; /* ptr param (gfx_sw_texstate_t* table) */
    /* fs_main's 5th param: an i32 the body clears on discard/demote. A discarded
     * lane keeps running -- it is still a helper for its quad neighbours' derivatives
@@ -267,6 +278,9 @@ struct vp_tr {
     * must still be withheld, though: a discarded invocation may not commit stores,
     * so an FS store retargets to fs_sink, a dead per-thread scratch word. */
    LLVMValueRef   fs_live;
+   /* The live flag fs_main was entered with: clear for a helper invocation, a
+    * quad lane outside the primitive's coverage. */
+   LLVMValueRef   fs_live0;
    LLVMValueRef   fs_sink;   /* i64 addr of the scratch a discarded store lands in */
 
    /* OM aperture geometry, unpacked from the FS arg block (per-draw, so it cannot
@@ -567,50 +581,72 @@ emit_shfl(struct vp_tr *t, unsigned funct3, LLVMValueRef value, LLVMValueRef bc)
    return LLVMBuildCall2(t->b, fnty, ia, a, 2, "shfl");
 }
 
-/* shfl_up by a constant delta: bval=delta, cval=0x3f, mask=0 -> 0xFC0|delta. */
+/* A shuffle of a value of any lane type: the shfl instruction moves 32 bits, so
+ * a 64-bit value moves as two halves and a narrower one (a bool arrives as i1
+ * from the subgroup lowerings) is widened for transport and narrowed back. Type
+ * preserving, so every caller sees the value's original type. */
 static LLVMValueRef
-emit_shfl_up(struct vp_tr *t, LLVMValueRef value, unsigned delta)
+emit_shfl_typed(struct vp_tr *t, unsigned funct3, LLVMValueRef value, LLVMValueRef bc)
 {
-   return emit_shfl(t, 4, value, LLVMConstInt(t->i32, 0xFC0u | delta, false));
-}
-
-/* shfl_idx (gather): every lane reads `value` from source lane `src` (dynamic).
- * bval=src, cval=0x3f, mask=0 -> 0xFC0 | src. The shfl instruction is i32-typed,
- * so a sub-i32 value (a bool arrives as i1 from the subgroup broadcast / shuffle
- * / quad lowerings) is widened for transport and narrowed back — the inline-asm
- * call would otherwise fail IR verification. Type-preserving, so every caller
- * (shuffle, read_invocation, vote_ieq, ...) sees the value's original type. */
-static LLVMValueRef
-emit_shfl_idx(struct vp_tr *t, LLVMValueRef value, LLVMValueRef src)
-{
-   LLVMTypeRef  vt  = LLVMTypeOf(value);
-   /* the source lane is a 6-bit field; anything wider would spill into cval */
-   LLVMValueRef bc  = LLVMBuildOr(t->b, LLVMConstInt(t->i32, 0xFC0u, false),
-                                  LLVMBuildAnd(t->b, src,
-                                               LLVMConstInt(t->i32, 0x3fu, false), ""),
-                                  "shflidx_bc");
-   if (vt == t->i64) {          /* two 32-bit halves */
+   LLVMTypeRef vt = LLVMTypeOf(value);
+   if (vt == t->i64) {
       LLVMValueRef lo = LLVMBuildTrunc(t->b, value, t->i32, "");
       LLVMValueRef hi = LLVMBuildTrunc(t->b,
          LLVMBuildLShr(t->b, value, LLVMConstInt(t->i64, 32, false), ""), t->i32, "");
-      lo = LLVMBuildZExt(t->b, emit_shfl(t, 7, lo, bc), t->i64, "");
-      hi = LLVMBuildZExt(t->b, emit_shfl(t, 7, hi, bc), t->i64, "");
+      lo = LLVMBuildZExt(t->b, emit_shfl(t, funct3, lo, bc), t->i64, "");
+      hi = LLVMBuildZExt(t->b, emit_shfl(t, funct3, hi, bc), t->i64, "");
       return LLVMBuildOr(t->b, lo,
                          LLVMBuildShl(t->b, hi, LLVMConstInt(t->i64, 32, false), ""),
                          "shfl64");
    }
-   LLVMValueRef v32 = (vt == t->i32) ? value
-                    : LLVMBuildZExt(t->b, value, t->i32, "shfl_w");
-   LLVMValueRef r   = emit_shfl(t, 7, v32, bc);
+   LLVMValueRef v32 = (vt == t->i32) ? value : LLVMBuildZExt(t->b, value, t->i32, "shfl_w");
+   LLVMValueRef r   = emit_shfl(t, funct3, v32, bc);
    return (vt == t->i32) ? r : LLVMBuildTrunc(t->b, r, vt, "shfl_n");
 }
 
-/* Combine two lane values under a subgroup reduction op (32-bit). Operands and
- * result are i32 bit patterns; float ops bitcast around the arithmetic. Returns
- * NULL (and clears t->ok) for an op with no device mapping. */
+/* shfl_up by a constant delta: bval=delta, cval=0x3f, mask=0 -> 0xFC0|delta. */
 static LLVMValueRef
-emit_scan_combine(struct vp_tr *t, nir_op rop, LLVMValueRef a, LLVMValueRef b)
+emit_shfl_up(struct vp_tr *t, LLVMValueRef value, unsigned delta)
 {
+   return emit_shfl_typed(t, 4, value, LLVMConstInt(t->i32, 0xFC0u | delta, false));
+}
+
+/* shfl_idx (gather): every lane reads `value` from source lane `src` (dynamic).
+ * bval=src, cval=0x3f, mask=0 -> 0xFC0 | src. */
+static LLVMValueRef
+emit_shfl_idx(struct vp_tr *t, LLVMValueRef value, LLVMValueRef src)
+{
+   /* the source lane is a 6-bit field; anything wider would spill into cval */
+   LLVMValueRef bc = LLVMBuildOr(t->b, LLVMConstInt(t->i32, 0xFC0u, false),
+                                 LLVMBuildAnd(t->b, src, LLVMConstInt(t->i32, 0x3fu, false), ""),
+                                 "shflidx_bc");
+   return emit_shfl_typed(t, 7, value, bc);
+}
+
+static LLVMValueRef as_float(struct vp_tr *t, LLVMValueRef laneval, unsigned bits);
+static LLVMValueRef from_float(struct vp_tr *t, LLVMValueRef fval, unsigned bits);
+static LLVMValueRef norm_int_src(struct vp_tr *t, LLVMValueRef v, unsigned bits, bool sgn);
+
+/* Combine two lane values of `bits` bits under a subgroup reduction op. They
+ * are lane bit patterns (an 8/16-bit integer or a 16-bit float in the low bits
+ * of an i32, a 64-bit value in an i64, a bool in an i1): an order compare
+ * normalises a narrow integer by its signedness first, and a float op runs in
+ * its compute type. Returns NULL (and clears t->ok) for an unmapped op. */
+static LLVMValueRef
+emit_scan_combine(struct vp_tr *t, nir_op rop, LLVMValueRef a, LLVMValueRef b, unsigned bits)
+{
+   switch (rop) {
+   case nir_op_imin: case nir_op_imax:
+      a = norm_int_src(t, a, bits, true);
+      b = norm_int_src(t, b, bits, true);
+      break;
+   case nir_op_umin: case nir_op_umax:
+      a = norm_int_src(t, a, bits, false);
+      b = norm_int_src(t, b, bits, false);
+      break;
+   default:
+      break;
+   }
    switch (rop) {
    case nir_op_iadd: return LLVMBuildAdd(t->b, a, b, "");
    case nir_op_imul: return LLVMBuildMul(t->b, a, b, "");
@@ -626,13 +662,13 @@ emit_scan_combine(struct vp_tr *t, nir_op rop, LLVMValueRef a, LLVMValueRef b)
    case nir_op_umax: return LLVMBuildSelect(t->b,
       LLVMBuildICmp(t->b, LLVMIntUGT, a, b, ""), a, b, "");
    case nir_op_fadd: case nir_op_fmul: case nir_op_fmin: case nir_op_fmax: {
-      LLVMValueRef fa = LLVMBuildBitCast(t->b, a, t->f32, "");
-      LLVMValueRef fb = LLVMBuildBitCast(t->b, b, t->f32, "");
+      LLVMValueRef fa = as_float(t, a, bits);
+      LLVMValueRef fb = as_float(t, b, bits);
       LLVMValueRef fr =
          rop == nir_op_fadd ? LLVMBuildFAdd(t->b, fa, fb, "")
        : rop == nir_op_fmul ? LLVMBuildFMul(t->b, fa, fb, "")
-       :                      emit_fminmax(t, rop == nir_op_fmax, fa, fb, 32);
-      return LLVMBuildBitCast(t->b, fr, t->i32, "");
+       :                      emit_fminmax(t, rop == nir_op_fmax, fa, fb, bits);
+      return from_float(t, fr, bits);
    }
    default:
       mesa_logw("vortexpipe: subgroup scan op %d unsupported", rop);
@@ -641,35 +677,40 @@ emit_scan_combine(struct vp_tr *t, nir_op rop, LLVMValueRef a, LLVMValueRef b)
    }
 }
 
-/* The identity element of a subgroup reduction op, as the i32 lane bit pattern.
- * Used to seed the lane-0 slot of an exclusive scan. Returns NULL (clears ok)
- * for an op with no identity mapping. */
+/* The identity element of a subgroup reduction op for a `bits`-bit value, in
+ * the lane type `lt`. Seeds the first lane of an exclusive scan. Returns NULL
+ * (clears ok) for an op with no identity mapping. */
 static LLVMValueRef
-emit_scan_identity(struct vp_tr *t, nir_op rop)
+emit_scan_identity(struct vp_tr *t, nir_op rop, unsigned bits, LLVMTypeRef lt)
 {
+   const uint64_t ones = bits >= 64 ? ~0ull : (1ull << bits) - 1u;
+   const uint64_t smax = ones >> 1;               /* the largest signed value */
+   const uint64_t smin = ~smax;                   /* the smallest, sign-extended */
+   uint64_t one_f, inf_f;
+   switch (bits) {
+   case 16: one_f = 0x3C00u;               inf_f = 0x7C00u;               break;
+   case 64: one_f = 0x3FF0000000000000ull; inf_f = 0x7FF0000000000000ull; break;
+   default: one_f = 0x3F800000u;           inf_f = 0x7F800000u;           break;
+   }
+   const uint64_t sign_f = 1ull << (bits - 1);
    switch (rop) {
-   case nir_op_iadd: case nir_op_ior: case nir_op_ixor:
-      return LLVMConstInt(t->i32, 0, false);
-   case nir_op_imul:
-      return LLVMConstInt(t->i32, 1, false);
-   case nir_op_iand:
-      return LLVMConstInt(t->i32, 0xFFFFFFFFu, false);
-   case nir_op_umin:
-      return LLVMConstInt(t->i32, 0xFFFFFFFFu, false);
-   case nir_op_umax:
-      return LLVMConstInt(t->i32, 0, false);
-   case nir_op_imin:
-      return LLVMConstInt(t->i32, 0x7FFFFFFFu, false);
-   case nir_op_imax:
-      return LLVMConstInt(t->i32, 0x80000000u, false);
+   case nir_op_iadd: case nir_op_ior: case nir_op_ixor: case nir_op_umax:
    case nir_op_fadd:
-      return LLVMConstInt(t->i32, 0x00000000u, false);          /* +0.0f */
+      return LLVMConstInt(lt, 0, false);
+   case nir_op_imul:
+      return LLVMConstInt(lt, 1, false);
+   case nir_op_iand: case nir_op_umin:
+      return LLVMConstInt(lt, ones, false);
+   case nir_op_imin:
+      return LLVMConstInt(lt, smax, false);
+   case nir_op_imax:
+      return LLVMConstInt(lt, smin, false);
    case nir_op_fmul:
-      return LLVMConstInt(t->i32, 0x3F800000u, false);          /* 1.0f  */
+      return LLVMConstInt(lt, one_f, false);
    case nir_op_fmin:
-      return LLVMConstInt(t->i32, 0x7F800000u, false);          /* +inf  */
+      return LLVMConstInt(lt, inf_f, false);
    case nir_op_fmax:
-      return LLVMConstInt(t->i32, 0xFF800000u, false);          /* -inf  */
+      return LLVMConstInt(lt, inf_f | sign_f, false);
    default:
       mesa_logw("vortexpipe: subgroup scan op %d has no identity", rop);
       VP_FAIL(t);
@@ -713,7 +754,7 @@ emit_csr_read(struct vp_tr *t, unsigned csr, const char *name)
  * Returns the inclusive result (NULL + clears ok on an unmapped op). */
 static LLVMValueRef
 emit_subgroup_incl_scan(struct vp_tr *t, nir_op rop, LLVMValueRef val,
-                        unsigned cluster)
+                        unsigned bits, unsigned cluster)
 {
    LLVMValueRef acc    = val;
    LLVMValueRef lane   = emit_csr_read(t, VX_CSR_THREAD_ID, "lane");
@@ -727,7 +768,7 @@ emit_subgroup_incl_scan(struct vp_tr *t, nir_op rop, LLVMValueRef val,
    for (unsigned d = 1; d < span && d <= 16u; d <<= 1) {
       LLVMValueRef dc   = LLVMConstInt(t->i32, d, false);
       LLVMValueRef nbr  = emit_shfl_up(t, acc, d);
-      LLVMValueRef comb = emit_scan_combine(t, rop, acc, nbr);
+      LLVMValueRef comb = emit_scan_combine(t, rop, acc, nbr, bits);
       if (!t->ok)
          return NULL;
       LLVMValueRef inrange = LLVMBuildICmp(t->b, LLVMIntUGE, pos, dc, "");
@@ -1278,6 +1319,85 @@ emit_bda_fn(struct vp_tr *t)
    LLVMAddIncoming(lo, lo_in, from, 3);
    LLVMAddIncoming(hi, hi_in, from, 3);
    LLVMDisposeBuilder(b);
+}
+
+/* The data base of raw shader-buffer slot `slot`, from the compute arg block
+ * (VP_ARG_SSBO_BASE + slot). Only compute has those slots: the vertex and
+ * fragment stages give the arg block other meanings, and a slot past
+ * VP_MAX_SSBO has no home, so either is refused rather than read wrongly. */
+static LLVMValueRef
+emit_raw_ssbo_base(struct vp_tr *t, unsigned slot)
+{
+   if (t->is_vs || t->is_fs || !t->arg || slot >= VP_MAX_SSBO) {
+      mesa_logw("vortexpipe: raw shader-buffer slot %u has no device binding here", slot);
+      VP_FAIL(t);
+      return LLVMConstInt(t->i64, 0, false);
+   }
+   LLVMValueRef idx = LLVMConstInt(t->i64, VP_ARG_SSBO_BASE + slot, false);
+   LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->arg, &idx, 1, "");
+   return LLVMBuildLoad2(t->b, t->i64, gep, "ssbobase");
+}
+
+static int vp_desc_indexed(const nir_intrinsic_instr *in);
+static int vp_desc_addr_cbuf(nir_def *def, unsigned depth);
+static LLVMValueRef emit_bda_xlate(struct vp_tr *t, LLVMValueRef addr, bool is_write);
+
+/* The data pointer at the front of a buffer or image descriptor (`desc` is the
+ * descriptor's address, operand `src` of `in`). The relocation rewrote it to the
+ * device address when the descriptor sits at a constant place in its set; one
+ * indexed at run time still holds llvmpipe's host pointer, so it goes through
+ * the translation table, which also marks the range for write-back on a store. */
+static LLVMValueRef
+emit_desc_base(struct vp_tr *t, const nir_intrinsic_instr *in, LLVMValueRef desc,
+               bool is_write, const char *name)
+{
+   LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64,
+                                      LLVMBuildIntToPtr(t->b, desc, t->ptr, ""), name);
+   if (vp_desc_indexed(in) >= 0)
+      base = emit_bda_xlate(t, base, is_write);
+   return base;
+}
+
+/* The device address of the slot sideband entry (struct vp_desc_sideband) of the
+ * descriptor at `desc`, whose NIR value is `def`: its blob's table, at the
+ * descriptor's slot in the blob. NULL, failing the translation, when the address
+ * is not computed from one known blob. */
+static LLVMValueRef
+emit_desc_sideband(struct vp_tr *t, nir_def *def, LLVMValueRef desc)
+{
+   const int ci = vp_desc_addr_cbuf(def, 0);
+   if (ci < 0 || ci >= (int)(VP_DESC_TABLE_SLOTS - VP_DESC_SLOT_SIDEBAND) || !t->cbuf) {
+      mesa_logw("vortexpipe: vp_nir_to_llvm: descriptor address from no known "
+                "descriptor set");
+      VP_FAIL(t);
+      return NULL;
+   }
+   if (LLVMTypeOf(desc) != t->i64)
+      desc = LLVMBuildZExt(t->b, desc, t->i64, "");
+   LLVMValueRef bi = LLVMConstInt(t->i32, (unsigned)ci, false);
+   LLVMValueRef si = LLVMConstInt(t->i32, VP_DESC_SLOT_SIDEBAND + (unsigned)ci, false);
+   LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64,
+      LLVMBuildGEP2(t->b, t->i64, t->cbuf, &bi, 1, ""), "setbase");
+   LLVMValueRef side = LLVMBuildLoad2(t->b, t->i64,
+      LLVMBuildGEP2(t->b, t->i64, t->cbuf, &si, 1, ""), "sideband");
+   LLVMValueRef slot = LLVMBuildLShr(t->b, LLVMBuildSub(t->b, desc, base, ""),
+      LLVMConstInt(t->i64, util_logbase2(sizeof(struct lp_descriptor)), false), "slot");
+   return LLVMBuildAdd(t->b, side,
+      LLVMBuildMul(t->b, slot, LLVMConstInt(t->i64, sizeof(struct vp_desc_sideband), false),
+                   ""), "sideentry");
+}
+
+/* Vertex or fragment stage: the translation table from slot VP_DESC_SLOT_BDA
+ * of the stage's descriptor table, read only by a shader that needs it. */
+static void
+emit_stage_bda_table(struct vp_tr *t, struct nir_shader *nir)
+{
+   if (!vp_nir_uses_addr_table(nir))
+      return;
+   LLVMValueRef k = LLVMConstInt(t->i32, VP_DESC_SLOT_BDA, false);
+   t->bda_table = LLVMBuildIntToPtr(t->b,
+      LLVMBuildLoad2(t->b, t->i64, LLVMBuildGEP2(t->b, t->i64, t->cbuf, &k, 1, ""),
+                     "bdatab64"), t->ptr, "bdatab");
 }
 
 /* A global memory address as the device must use it: through the translation
@@ -2391,22 +2511,14 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
           * lavapipe binds the RT trace-ray command buffer this way and reads it
           * as load_ssbo(imm 0, off); vp_launch relocates it into that arg slot. */
          unsigned slot = (unsigned)nir_src_as_uint(in->src[0]);
-         if (t->arg && slot < VP_MAX_SSBO) {
-            LLVMValueRef idx = LLVMConstInt(t->i64, VP_ARG_SSBO_BASE + slot, false);
-            LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->arg, &idx, 1, "");
-            base = LLVMBuildLoad2(t->b, t->i64, gep, "ssbobase");
-         } else {
-            base = LLVMConstInt(t->i64, 0, false);
-         }
+         base = emit_raw_ssbo_base(t, slot);
       } else {
          /* Descriptor-address form: src[0] is a descriptor's device address —
           * load_ssbo, and a UBO (FS or compute) whose NIR is
           * load_ubo(load_const_buf_base_addr_lvp(set)+binding, off). The buffer's
           * data base is the descriptor's lp_jit_buffer.ptr (its first 8 bytes),
           * which vp_launch relocates host->device before upload. */
-         LLVMValueRef desc = intr_src(t, in, 0);              /* descriptor addr */
-         LLVMValueRef dp   = LLVMBuildIntToPtr(t->b, desc, t->ptr, "");
-         base = LLVMBuildLoad2(t->b, t->i64, dp, "ssbobase"); /* lp_jit_buffer.ptr */
+         base = emit_desc_base(t, in, intr_src(t, in, 0), false, "ssbobase");
       }
       LLVMValueRef off  = LLVMBuildZExt(t->b, intr_src(t, in, 1),
                                         t->i64, "");
@@ -2440,17 +2552,9 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       LLVMValueRef base;
       if (nir_src_is_const(in->src[1])) {
          unsigned slot = (unsigned)nir_src_as_uint(in->src[1]);
-         if (t->arg && slot < VP_MAX_SSBO) {
-            LLVMValueRef idx = LLVMConstInt(t->i64, VP_ARG_SSBO_BASE + slot, false);
-            LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->arg, &idx, 1, "");
-            base = LLVMBuildLoad2(t->b, t->i64, gep, "ssbobase");
-         } else {
-            base = LLVMConstInt(t->i64, 0, false);
-         }
+         base = emit_raw_ssbo_base(t, slot);
       } else {
-         LLVMValueRef desc = intr_src(t, in, 1);
-         LLVMValueRef dp   = LLVMBuildIntToPtr(t->b, desc, t->ptr, "");
-         base = LLVMBuildLoad2(t->b, t->i64, dp, "ssbobase");
+         base = emit_desc_base(t, in, intr_src(t, in, 1), true, "ssbobase");
       }
       LLVMValueRef off  = LLVMBuildZExt(t->b, intr_src(t, in, 2),
                                         t->i64, "");
@@ -2492,9 +2596,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          break;
       }
       nir_atomic_op aop = nir_intrinsic_atomic_op(in);
-      LLVMValueRef desc = intr_src(t, in, 0);
-      LLVMValueRef dp   = LLVMBuildIntToPtr(t->b, desc, t->ptr, "");
-      LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64, dp, "ssbobase");
+      LLVMValueRef base = emit_desc_base(t, in, intr_src(t, in, 0), true, "ssbobase");
       LLVMValueRef off  = LLVMBuildZExt(t->b, intr_src(t, in, 1), t->i64, "");
       /* A suppressed fragment may not touch memory, and an atomic is a write
        * like any other -- steer it to the sink exactly as store_ssbo is. */
@@ -2793,7 +2895,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
     *   inclusive[i] = combine(lanes 0..i)
     *   exclusive[i] = combine(lanes 0..i-1); lane 0 = identity  (= incl shifted up 1)
     *   reduce       = combine(all active lanes) = inclusive of the highest active lane
-    * 32-bit lane values only (the shfl transport width).
+    * Any lane width: the shuffles move a 64-bit value as two halves and a
+    * narrower one widened (emit_shfl_typed), and the combine runs at its width.
     *
     * A reduce may additionally carry a cluster size: it then folds over each
     * group of that many consecutive lanes independently rather than over the
@@ -2802,12 +2905,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    case nir_intrinsic_inclusive_scan:
    case nir_intrinsic_exclusive_scan:
    case nir_intrinsic_reduce: {
-      if (in->def.bit_size != 32) {
-         mesa_logw("vortexpipe: %u-bit subgroup scan/reduce unsupported (32-bit only)",
-                   in->def.bit_size);
-         VP_FAIL(t);
-         break;
-      }
+      const unsigned bits = in->def.bit_size;
       unsigned cluster = in->intrinsic == nir_intrinsic_reduce
          ? nir_intrinsic_cluster_size(in) : 0u;
       /* The cluster arithmetic below builds a power-of-two lane mask that must
@@ -2826,7 +2924,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          break;
       }
       nir_op rop  = nir_intrinsic_reduction_op(in);
-      LLVMValueRef incl = emit_subgroup_incl_scan(t, rop, intr_src(t, in, 0),
+      LLVMValueRef incl = emit_subgroup_incl_scan(t, rop, intr_src(t, in, 0), bits,
                                                   cluster);
       if (!t->ok)
          break;
@@ -2845,7 +2943,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          LLVMValueRef one    = LLVMConstInt(t->i32, 1, false);
          LLVMValueRef zero   = LLVMConstInt(t->i32, 0, false);
          LLVMTypeRef  i1t    = LLVMInt1TypeInContext(t->ctx);
-         r = emit_scan_identity(t, rop);
+         r = emit_scan_identity(t, rop, bits, LLVMTypeOf(incl));
          if (!t->ok)
             break;
          LLVMValueRef got = LLVMConstInt(i1t, 0, false);
@@ -3000,6 +3098,21 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
                  emit_quad_deriv(t, ssa_get(t, in->src[0].ssa->index, c), 2));
       break;
 
+   /* helperInvocation: a lane entered without coverage; after a demote,
+    * is_helper_invocation also counts the lanes it demoted. */
+   case nir_intrinsic_load_helper_invocation:
+   case nir_intrinsic_is_helper_invocation: {
+      LLVMValueRef live = !t->is_fs ? NULL
+         : (in->intrinsic == nir_intrinsic_load_helper_invocation) ? t->fs_live0
+         : t->fs_live ? LLVMBuildLoad2(t->b, t->i32, t->fs_live, "live.v") : NULL;
+      if (!live) {
+         ssa_set(t, in->def.index, 0, LLVMConstInt(LLVMInt1TypeInContext(t->ctx), 0, false));
+         break;
+      }
+      ssa_set(t, in->def.index, 0, LLVMBuildICmp(t->b, LLVMIntEQ, live,
+                                                 LLVMConstInt(t->i32, 0, false), "helper"));
+      break;
+   }
    /* discard / demote: clear this lane's live flag. The lane keeps executing --
     * a covered neighbour in its quad may still shuffle a value out of it for a
     * derivative -- and the wrapper ANDs the flag into coverage, so the export is
@@ -3158,8 +3271,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       const unsigned uf_off[3]  = { 0, 11, 22 };      /* R11G11B10 field offsets */
       const unsigned uf_mant[3] = { 6, 6, 5 };        /* R11G11B10 mantissa bits */
       LLVMValueRef desc = intr_src(t, in, 0);
-      LLVMValueRef dp   = LLVMBuildIntToPtr(t->b, desc, t->ptr, "");
-      LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64, dp, "imgbase");
+      LLVMValueRef base = emit_desc_base(t, in, desc, store, "imgbase");
       LLVMValueRef addr = LLVMBuildAdd(t->b, base, emit_image_texel_off(t, in, desc, bpp), "");
       LLVMTypeRef i16 = LLVMInt16TypeInContext(t->ctx);
       LLVMTypeRef half = LLVMHalfTypeInContext(t->ctx);
@@ -3330,8 +3442,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       bool is_swap = (in->intrinsic == nir_intrinsic_image_atomic_swap ||
                       in->intrinsic == nir_intrinsic_bindless_image_atomic_swap);
       LLVMValueRef desc = intr_src(t, in, 0);
-      LLVMValueRef dp   = LLVMBuildIntToPtr(t->b, desc, t->ptr, "");
-      LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64, dp, "imgbase");
+      LLVMValueRef base = emit_desc_base(t, in, desc, true, "imgbase");
       LLVMValueRef addr = emit_store_addr(t,
          LLVMBuildAdd(t->b, base, emit_image_texel_off(t, in, desc, 4), ""));
       LLVMValueRef p = LLVMBuildIntToPtr(t->b, addr, t->ptr, "");
@@ -3430,6 +3541,104 @@ emit_tex_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef lod)
 static LLVMValueRef emit_tex_filter_word(struct vp_tr *t);
 static LLVMValueRef emit_tex_swizzle_word(struct vp_tr *t);
 static int vp_desc_addr_offset(nir_def *def, unsigned *cbuf_index);
+
+/* A texture op's (texture, sampler) descriptor pair, when both sit at constant
+ * places in their sets; an op with no sampler handle (a fetch, a query) pairs
+ * its texture with itself. False when either is indexed at run time. */
+static bool
+vp_tex_instr_pair(const nir_tex_instr *tex, struct vp_tex_pair *p)
+{
+   const int ti = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   if (ti < 0)
+      return false;
+   unsigned cb = 0;
+   int off = vp_desc_addr_offset(tex->src[ti].src.ssa, &cb);
+   if (off < 0)
+      return false;
+   p->tex_cbuf = p->smp_cbuf = cb;
+   p->tex_off = p->smp_off = (unsigned)off;
+   const int si = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   if (si >= 0) {
+      off = vp_desc_addr_offset(tex->src[si].src.ssa, &cb);
+      if (off < 0)
+         return false;
+      p->smp_cbuf = cb;
+      p->smp_off = (unsigned)off;
+   }
+   return true;
+}
+
+/* Do two NIR values compute the same thing from the same inputs? Enough to see
+ * that a combined image-sampler's texture and sampler addresses, which lavapipe
+ * builds twice from one deref, agree when no pass has merged them. */
+static bool
+vp_defs_equal(const nir_def *a, const nir_def *b, unsigned depth)
+{
+   if (a == b)
+      return true;
+   if (depth > 16 || a->num_components != b->num_components || a->bit_size != b->bit_size)
+      return false;
+   const nir_instr *ia = a->parent_instr, *ib = b->parent_instr;
+   if (ia->type != ib->type)
+      return false;
+   if (ia->type == nir_instr_type_load_const) {
+      const nir_load_const_instr *ca = nir_instr_as_load_const(ia);
+      const nir_load_const_instr *cb = nir_instr_as_load_const(ib);
+      for (unsigned c = 0; c < a->num_components; c++)
+         if (nir_const_value_as_uint(ca->value[c], a->bit_size) !=
+             nir_const_value_as_uint(cb->value[c], b->bit_size))
+            return false;
+      return true;
+   }
+   if (ia->type == nir_instr_type_alu) {
+      const nir_alu_instr *xa = nir_instr_as_alu(ia), *xb = nir_instr_as_alu(ib);
+      if (xa->op != xb->op)
+         return false;
+      for (unsigned i = 0; i < nir_op_infos[xa->op].num_inputs; i++) {
+         if (memcmp(xa->src[i].swizzle, xb->src[i].swizzle, sizeof xa->src[i].swizzle) ||
+             !vp_defs_equal(xa->src[i].src.ssa, xb->src[i].src.ssa, depth + 1))
+            return false;
+      }
+      return true;
+   }
+   if (ia->type == nir_instr_type_intrinsic) {
+      const nir_intrinsic_instr *xa = nir_instr_as_intrinsic(ia);
+      const nir_intrinsic_instr *xb = nir_instr_as_intrinsic(ib);
+      const nir_intrinsic_info *info = &nir_intrinsic_infos[xa->intrinsic];
+      if (xa->intrinsic != xb->intrinsic || !(info->flags & NIR_INTRINSIC_CAN_REORDER) ||
+          memcmp(xa->const_index, xb->const_index, sizeof xa->const_index))
+         return false;
+      for (unsigned i = 0; i < info->num_srcs; i++)
+         if (!vp_defs_equal(xa->src[i].ssa, xb->src[i].ssa, depth + 1))
+            return false;
+      return true;
+   }
+   return false;
+}
+
+/* An op's partner (vp_nir_tex_partners): 1 with *out filled when one of its
+ * texture and separate sampler is indexed at run time and the other is not, 0
+ * when it has none -- both fixed, or one combined descriptor -- and -1 when a
+ * texture and a separate sampler are both indexed. */
+static int
+vp_tex_instr_partner(const nir_tex_instr *tex, struct vp_tex_partner *out)
+{
+   const int ti = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   const int si = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   if (ti < 0 || si < 0)
+      return 0;
+   nir_def *td = tex->src[ti].src.ssa, *sd = tex->src[si].src.ssa;
+   unsigned tcb = 0, scb = 0;
+   const int toff = vp_desc_addr_offset(td, &tcb);
+   const int soff = vp_desc_addr_offset(sd, &scb);
+   if ((toff >= 0) == (soff >= 0))
+      return (toff >= 0 || vp_defs_equal(td, sd, 0)) ? 0 : -1;
+   if (toff < 0)
+      *out = (struct vp_tex_partner){ VP_TEX_PARTNER_SAMPLER, scb, (unsigned)soff };
+   else
+      *out = (struct vp_tex_partner){ VP_TEX_PARTNER_TEXTURE, tcb, (unsigned)toff };
+   return 1;
+}
 
 /* The vx_tex lod operand for a resolved level and filter: the lane's tap and mip
  * mode override the stage's FILTER, and `layer` (NULL for none) selects the
@@ -3600,11 +3809,26 @@ emit_tex_fetch_i32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y,
    return out;
 }
 
+/* The VX texel format of a typeless access's view. A relocated descriptor carries
+ * it in its function-table slot (vp_desc_image_stamp_format); one indexed at run
+ * time is never relocated, and its slot's sideband entry carries it instead. */
+static LLVMValueRef
+emit_image_typeless_format(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc)
+{
+   if (vp_desc_indexed(in) < 0)
+      return img_desc_u32(t, desc, offsetof(struct lp_descriptor, functions));
+   LLVMValueRef ent = emit_desc_sideband(t, in->src[0].ssa, desc);
+   if (!ent)
+      return NULL;
+   ent = LLVMBuildAdd(t->b, ent,
+      LLVMConstInt(t->i64, offsetof(struct vp_desc_sideband, image_format), false), "");
+   return LLVMBuildLoad2(t->b, t->i32, LLVMBuildIntToPtr(t->b, ent, t->ptr, ""), "imgfmt");
+}
+
 /* A load from an image whose format the shader does not know -- an input
- * attachment, or a storage image read without a format. The device copy of its
- * descriptor carries the view's VX texel format in the function-table slot
- * (vp_desc_image_stamp_format), and gfx_image_load_sw sizes and decodes the
- * texel by it: four lanes, floats or the stored integers. */
+ * attachment, or a storage image read without a format. gfx_image_load_sw sizes
+ * and decodes the texel by the view's VX texel format: four lanes, floats or the
+ * stored integers. */
 static void
 emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
 {
@@ -3615,8 +3839,7 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    }
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
    LLVMValueRef desc = intr_src(t, in, 0);
-   LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64,
-      LLVMBuildIntToPtr(t->b, desc, t->ptr, ""), "imgbase");
+   LLVMValueRef base = emit_desc_base(t, in, desc, false, "imgbase");
    LLVMValueRef boff = LLVMBuildZExt(t->b,
       img_desc_u32(t, desc, offsetof(struct lp_jit_image, base_offset)), t->i64, "");
    if (dim == GLSL_SAMPLER_DIM_MS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
@@ -3631,7 +3854,9 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
       addr = LLVMBuildTrunc(t->b, addr, t->iptr, "");
    LLVMValueRef row = img_desc_u32(t, desc, offsetof(struct lp_jit_image, row_stride));
    LLVMValueRef istride = img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride));
-   LLVMValueRef fmt = img_desc_u32(t, desc, offsetof(struct lp_descriptor, functions));
+   LLVMValueRef fmt = emit_image_typeless_format(t, in, desc);
+   if (!fmt)
+      return;
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
    LLVMValueRef x, y, layer;
    img_texel_coords(t, in, &x, &y, &layer);
@@ -3696,8 +3921,7 @@ emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    }
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
    LLVMValueRef desc = intr_src(t, in, 0);
-   LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64,
-      LLVMBuildIntToPtr(t->b, desc, t->ptr, ""), "imgbase");
+   LLVMValueRef base = emit_desc_base(t, in, desc, true, "imgbase");
    LLVMValueRef boff = LLVMBuildZExt(t->b,
       img_desc_u32(t, desc, offsetof(struct lp_jit_image, base_offset)), t->i64, "");
    if (dim == GLSL_SAMPLER_DIM_MS) {
@@ -3712,7 +3936,9 @@ emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
       addr = LLVMBuildTrunc(t->b, addr, t->iptr, "");
    LLVMValueRef row = img_desc_u32(t, desc, offsetof(struct lp_jit_image, row_stride));
    LLVMValueRef istride = img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride));
-   LLVMValueRef fmt = img_desc_u32(t, desc, offsetof(struct lp_descriptor, functions));
+   LLVMValueRef fmt = emit_image_typeless_format(t, in, desc);
+   if (!fmt)
+      return;
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
    LLVMValueRef x, y, layer;
    img_texel_coords(t, in, &x, &y, &layer);
@@ -5538,9 +5764,10 @@ emit_tex_residency(struct vp_tr *t, nir_tex_instr *tex)
 /* A texture op. The fragment entry is handed its resident texture descriptor as a
  * kernel argument. Every other stage (compute, and the ray-tracing megashader built
  * on it) samples bindlessly: the texture handle is the device address of the
- * sampled image's lp_descriptor, whose first word the launch rewrote to the device
- * address of that texture's resident gfx_sw_texstate_t -- the descriptor-in-memory
- * model of a modern GPU's T#. The handle may differ per lane, so the sample runs
+ * sampled image's lp_descriptor, and its slot in the blob indexes that blob's
+ * sideband (VP_DESC_SLOT_SIDEBAND) for the device address of the texture's
+ * resident gfx_sw_texstate_t -- a modern GPU's texture header pool, indexed by
+ * handle. The handle may differ per lane, so the sample runs
  * on the per-thread SW sampler; the FF TEX unit's DCR-banked stages cannot be
  * indexed by a descriptor. Without derivatives only explicit-LOD, fetch and
  * query ops are well defined outside a fragment shader. */
@@ -5551,12 +5778,11 @@ emit_tex(struct vp_tr *t, nir_tex_instr *tex)
       /* The op's stage: the one its descriptor was given. An op with no
        * handle samples the stage-0 texture the draw captured. */
       t->tex_stage = 0;
-      const int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
-      if (idx >= 0) {
-         unsigned cbuf = 0;
-         const int off = vp_desc_addr_offset(tex->src[idx].src.ssa, &cbuf);
+      struct vp_tex_pair p;
+      if (vp_tex_instr_pair(tex, &p)) {
          for (unsigned k = 0; k < t->num_tex_stages; k++) {
-            if (t->tex_stage_off[k] == (unsigned)off && t->tex_stage_cbuf[k] == cbuf)
+            if (t->tex_stage_off[k] == p.tex_off && t->tex_stage_cbuf[k] == p.tex_cbuf &&
+                t->tex_stage_smp_off[k] == p.smp_off && t->tex_stage_smp_cbuf[k] == p.smp_cbuf)
                t->tex_stage = k;
          }
       }
@@ -5588,8 +5814,72 @@ emit_tex(struct vp_tr *t, nir_tex_instr *tex)
    }
    if (LLVMTypeOf(handle) != t->i64)
       handle = LLVMBuildZExt(t->b, handle, t->i64, "");
-   LLVMValueRef ts_addr = LLVMBuildLoad2(t->b, t->i64,
-      LLVMBuildIntToPtr(t->b, handle, t->ptr, ""), "texstate_addr");
+   LLVMValueRef ts_addr = NULL;
+   struct vp_tex_pair p;
+   if (vp_tex_instr_pair(tex, &p) &&
+       (p.smp_cbuf != p.tex_cbuf || p.smp_off != p.tex_off)) {
+      /* A separate sampler: the pair's own entry, built from both descriptors. */
+      for (int k = 0; k < t->num_tex_pairs; k++) {
+         const struct vp_tex_pair *q = &t->tex_pairs[k];
+         if (q->tex_cbuf == p.tex_cbuf && q->tex_off == p.tex_off &&
+             q->smp_cbuf == p.smp_cbuf && q->smp_off == p.smp_off) {
+            LLVMValueRef si = LLVMConstInt(t->i32, VP_DESC_SLOT_TEXPAIR, false);
+            LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64,
+               LLVMBuildGEP2(t->b, t->i64, t->cbuf, &si, 1, ""), "texpairs");
+            ts_addr = LLVMBuildAdd(t->b, base,
+               LLVMConstInt(t->i64, (uint64_t)k * sizeof(gfx_sw_texstate_t), false), "texpair");
+            break;
+         }
+      }
+   }
+   struct vp_tex_partner pt;
+   if (!ts_addr && vp_tex_instr_partner(tex, &pt) > 0) {
+      /* One half indexed, the other fixed: the indexed descriptor's slot in
+       * the fixed one's partner table. */
+      int j = 0;
+      while (j < t->num_tex_partners && memcmp(&t->tex_partners[j], &pt, sizeof pt))
+         j++;
+      const nir_tex_src_type idx_src = pt.kind == VP_TEX_PARTNER_SAMPLER
+         ? nir_tex_src_texture_handle : nir_tex_src_sampler_handle;
+      const int ii = nir_tex_instr_src_index(tex, idx_src);
+      nir_def *idef = tex->src[ii].src.ssa;
+      const int ci = vp_desc_addr_cbuf(idef, 0);
+      if (j == t->num_tex_partners || ci < 0 || ci >= (int)GFX_FS_DESC_SLOTS || !t->cbuf) {
+         mesa_logw("vortexpipe: vp_nir_to_llvm: texture partner not found");
+         VP_FAIL(t);
+         return;
+      }
+      LLVMValueRef iv = ssa_get(t, idef->index, 0);
+      if (LLVMTypeOf(iv) != t->i64)
+         iv = LLVMBuildZExt(t->b, iv, t->i64, "");
+      LLVMValueRef pi = LLVMConstInt(t->i32, VP_DESC_SLOT_PARTNER, false);
+      LLVMValueRef bi = LLVMConstInt(t->i32, (unsigned)ci, false);
+      LLVMValueRef dir = LLVMBuildLoad2(t->b, t->i64,
+         LLVMBuildGEP2(t->b, t->i64, t->cbuf, &pi, 1, ""), "partners");
+      LLVMValueRef tab = LLVMBuildLoad2(t->b, t->i64, LLVMBuildIntToPtr(t->b,
+         LLVMBuildAdd(t->b, dir, LLVMConstInt(t->i64,
+            ((uint64_t)j * GFX_FS_DESC_SLOTS + (unsigned)ci) * sizeof(uint64_t), false), ""),
+         t->ptr, ""), "partnertab");
+      LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64,
+         LLVMBuildGEP2(t->b, t->i64, t->cbuf, &bi, 1, ""), "setbase");
+      LLVMValueRef slot = LLVMBuildLShr(t->b, LLVMBuildSub(t->b, iv, base, ""),
+         LLVMConstInt(t->i64, util_logbase2(sizeof(struct lp_descriptor)), false), "slot");
+      ts_addr = LLVMBuildLoad2(t->b, t->i64, LLVMBuildIntToPtr(t->b,
+         LLVMBuildAdd(t->b, tab, LLVMBuildShl(t->b, slot, LLVMConstInt(t->i64, 3, false), ""), ""),
+         t->ptr, ""), "texstate_addr");
+   }
+   if (!ts_addr) {
+      /* The texture header of the handle's slot, from its blob's sideband. */
+      nir_def *hdef = NULL;
+      for (unsigned i = 0; i < tex->num_srcs; i++)
+         if (tex->src[i].src_type == nir_tex_src_texture_handle)
+            hdef = tex->src[i].src.ssa;
+      LLVMValueRef ent = emit_desc_sideband(t, hdef, handle);
+      if (!ent)
+         return;
+      ts_addr = LLVMBuildLoad2(t->b, t->i64,
+         LLVMBuildIntToPtr(t->b, ent, t->ptr, ""), "texstate_addr");
+   }
    LLVMValueRef saved_ts = t->fs_texstate;
    bool saved_sw = t->sw_tex;
    t->fs_texstate = LLVMBuildIntToPtr(t->b, ts_addr, t->ptr, "texstate");
@@ -7808,9 +8098,21 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    t.sw_om     = (t.is_fs && routing && routing->sw_om);
    t.sw_raster = (t.is_fs && routing && routing->sw_raster);
    if (t.is_fs) {
-      const int stages = vp_nir_fs_tex_stages(nir, t.tex_stage_cbuf, t.tex_stage_off);
+      const int stages = vp_nir_fs_tex_stages(nir, t.tex_stage_cbuf, t.tex_stage_off,
+                                              t.tex_stage_smp_cbuf, t.tex_stage_smp_off);
       t.fs_bindless_tex = stages < 0;
       t.num_tex_stages = stages > 0 ? (unsigned)stages : 0u;
+   }
+   t.num_tex_pairs = vp_nir_tex_pairs(nir, t.tex_pairs, VP_MAX_TEX_PAIRS);
+   if (t.num_tex_pairs < 0) {
+      mesa_logw("vortexpipe: more than %u (texture, sampler) pairs", VP_MAX_TEX_PAIRS);
+      VP_FAIL(&t);
+   }
+   t.num_tex_partners = vp_nir_tex_partners(nir, t.tex_partners, VP_MAX_TEX_PARTNERS);
+   if (t.num_tex_partners < 0) {
+      mesa_logw("vortexpipe: a texture and a separate sampler both indexed at run "
+                "time, or more than %u fixed partners", VP_MAX_TEX_PARTNERS);
+      VP_FAIL(&t);
    }
    /* Samples per pixel this kernel is built for. Above 1 the merge is per-sample
     * and the coverage the rasterizer hands over is a sample mask rather than a
@@ -7874,6 +8176,8 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(t.ctx, fn, "entry");
    LLVMPositionBuilderAtEnd(t.b, entry);
    t.entry = entry;
+   if (t.is_fs)
+      t.fs_live0 = LLVMBuildLoad2(t.b, t.i32, t.fs_live, "live0");
    t.scratch_size = nir->scratch_size;
 
    /* Where a discarded fragment's stores go to die. Sized for the widest store the
@@ -8037,6 +8341,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       LLVMValueRef dsc64 = LLVMBuildLoad2(t.b, t.i64, dscp, "vsdesc64");
       t.arg = LLVMBuildIntToPtr(t.b, dsc64, t.ptr, "vsdesc");
       t.cbuf = t.arg;
+      emit_stage_bda_table(&t, nir);
    }
 
    /* Fragment-shader prologue: assign varying/output slots. fs_main's
@@ -8057,6 +8362,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       t.arg = LLVMGetParam(fn, 3);
       LLVMSetValueName2(t.arg, "desc", 4);
       t.cbuf = t.arg;
+      emit_stage_bda_table(&t, nir);
    }
 
    /* Compute-shader prologue: the workgroup's shared-memory base, read
@@ -8225,13 +8531,85 @@ vp_desc_addr_offset(nir_def *def, unsigned *cbuf_index)
    return -1;
 }
 
-/* The distinct texture descriptors a fragment shader samples, in first-use
- * order: descriptor k is TEX stage k. Every texture op names its texture by a
- * bindless handle; when one cannot be resolved to a fixed descriptor, or there
- * are more than the unit's stages, the shader samples bindlessly instead and
- * the result is -1. */
+/* The constant buffer a descriptor address is computed from: the index of the
+ * one load_const_buf_base_addr_lvp among the terms of its sum, however the
+ * array index and binding offset were folded around it; -1 if there is no such
+ * base, or more than one. */
+static int
+vp_desc_addr_cbuf(nir_def *def, unsigned depth)
+{
+   if (!def || depth > 16)
+      return -1;
+   nir_instr *p = def->parent_instr;
+   if (p->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *i = nir_instr_as_intrinsic(p);
+      if (i->intrinsic == nir_intrinsic_load_const_buf_base_addr_lvp &&
+          nir_src_is_const(i->src[0]))
+         return (int)nir_src_as_uint(i->src[0]);
+      return -1;
+   }
+   if (p->type != nir_instr_type_alu)
+      return -1;
+   nir_alu_instr *a = nir_instr_as_alu(p);
+   if (a->op != nir_op_iadd)
+      return -1;
+   const int c0 = vp_desc_addr_cbuf(a->src[0].src.ssa, depth + 1);
+   const int c1 = vp_desc_addr_cbuf(a->src[1].src.ssa, depth + 1);
+   if ((c0 < 0) == (c1 < 0))
+      return -1;
+   return c0 >= 0 ? c0 : c1;
+}
+
+/* For a buffer or image access whose descriptor address is computed at run
+ * time -- an element of a descriptor array indexed by a non-constant -- the
+ * source holding that address; -1 for every other instruction. Such a
+ * descriptor is never relocated, so it still holds the host pointer llvmpipe
+ * wrote and the device translates it (emit_desc_base). */
+static int
+vp_desc_indexed(const nir_intrinsic_instr *in)
+{
+   int src;
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      src = 0;
+      break;
+   case nir_intrinsic_store_ssbo:
+      src = 1;
+      break;
+   case nir_intrinsic_load_ubo:
+      /* A constant index is a push-constant or bound-buffer read, and an
+       * unbounded range an acceleration structure: neither is a descriptor's
+       * data pointer. */
+      if (nir_src_is_const(in->src[0]) || nir_intrinsic_range(in) == -1)
+         return -1;
+      src = 0;
+      break;
+   default:
+      return -1;
+   }
+   if (nir_src_is_const(in->src[src]))
+      return -1;   /* a raw shader-buffer slot */
+   return vp_desc_addr_offset(in->src[src].ssa, NULL) < 0 ? src : -1;
+}
+
+/* The distinct (texture, sampler) pairs a fragment shader samples, in first-use
+ * order: pair k is TEX stage k, programmed with its texture's image and its
+ * sampler's state. When an op's descriptors cannot be resolved to fixed ones,
+ * or there are more pairs than the unit's stages, the shader samples
+ * bindlessly instead and the result is -1. */
 int
-vp_nir_fs_tex_stages(struct nir_shader *nir, unsigned *cbufs, unsigned *offs)
+vp_nir_fs_tex_stages(struct nir_shader *nir, unsigned *cbufs, unsigned *offs,
+                     unsigned *smp_cbufs, unsigned *smp_offs)
 {
    int n = 0;
    nir_foreach_function_impl(impl, nir) {
@@ -8240,27 +8618,84 @@ vp_nir_fs_tex_stages(struct nir_shader *nir, unsigned *cbufs, unsigned *offs)
             if (instr->type != nir_instr_type_tex)
                continue;
             nir_tex_instr *tex = nir_instr_as_tex(instr);
-            const int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
-            if (idx < 0)
+            if (nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) < 0)
                continue;
-            unsigned cbuf = 0;
-            const int off = vp_desc_addr_offset(tex->src[idx].src.ssa, &cbuf);
-            if (off < 0)
+            struct vp_tex_pair p;
+            if (!vp_tex_instr_pair(tex, &p))
                return -1;
             int k = 0;
-            while (k < n && (offs[k] != (unsigned)off || cbufs[k] != cbuf))
+            while (k < n && (offs[k] != p.tex_off || cbufs[k] != p.tex_cbuf ||
+                             smp_offs[k] != p.smp_off || smp_cbufs[k] != p.smp_cbuf))
                k++;
             if (k == n) {
                if (n == VX_TEX_STAGE_COUNT)
                   return -1;
-               cbufs[n] = cbuf;
-               offs[n]  = (unsigned)off;
+               cbufs[n] = p.tex_cbuf;
+               offs[n] = p.tex_off;
+               smp_cbufs[n] = p.smp_cbuf;
+               smp_offs[n] = p.smp_off;
                n++;
             }
          }
       }
    }
    return n;
+}
+
+int
+vp_nir_tex_pairs(struct nir_shader *nir, struct vp_tex_pair *out, unsigned cap)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            struct vp_tex_pair p;
+            if (!vp_tex_instr_pair(nir_instr_as_tex(instr), &p) ||
+                (p.smp_cbuf == p.tex_cbuf && p.smp_off == p.tex_off))
+               continue;
+            unsigned k = 0;
+            while (k < n && memcmp(&out[k], &p, sizeof p))
+               k++;
+            if (k == n) {
+               if (n == cap)
+                  return -1;
+               out[n++] = p;
+            }
+         }
+      }
+   }
+   return (int)n;
+}
+
+int
+vp_nir_tex_partners(struct nir_shader *nir, struct vp_tex_partner *out, unsigned cap)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            struct vp_tex_partner p;
+            const int r = vp_tex_instr_partner(nir_instr_as_tex(instr), &p);
+            if (r < 0)
+               return -1;
+            if (!r)
+               continue;
+            unsigned k = 0;
+            while (k < n && memcmp(&out[k], &p, sizeof p))
+               k++;
+            if (k == n) {
+               if (n == cap)
+                  return -1;
+               out[n++] = p;
+            }
+         }
+      }
+   }
+   return (int)n;
 }
 
 /* Record the distinct descriptors a shader touches, up to `cap`, and return how
@@ -8431,22 +8866,50 @@ vp_nir_uses_tex(struct nir_shader *nir)
    return false;
 }
 
-/* Does the shader access global memory (a buffer device address)? */
 bool
-vp_nir_uses_global(struct nir_shader *nir)
+vp_nir_uses_addr_table(struct nir_shader *nir)
 {
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(blk, impl) {
          nir_foreach_instr(instr, blk) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
-            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            switch (in->intrinsic) {
             case nir_intrinsic_load_global:
             case nir_intrinsic_load_global_constant:
             case nir_intrinsic_store_global:
             case nir_intrinsic_global_atomic:
             case nir_intrinsic_global_atomic_swap:
                return true;
+            default:
+               if (vp_desc_indexed(in) >= 0)
+                  return true;
+               break;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+bool
+vp_nir_typeless_indexed(struct nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            switch (in->intrinsic) {
+            case nir_intrinsic_image_load:
+            case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_bindless_image_store:
+               if (nir_intrinsic_format(in) == PIPE_FORMAT_NONE && vp_desc_indexed(in) >= 0)
+                  return true;
+               break;
             default:
                break;
             }

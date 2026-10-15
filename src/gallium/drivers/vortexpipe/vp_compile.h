@@ -43,6 +43,12 @@ void vp_free_blob(void *blob);
  * env var so it doesn't collide with the linked Vortex runtime. */
 bool vp_xlen_is_64(void);
 
+/* The device implements Zacas (amocas): kernels then compile with it, so a
+ * compare-and-swap is one atomic rather than an LR/SC retry loop -- a loop the
+ * toolchain expands after its divergence passes, which breaks it whenever more
+ * than one lane runs it. Set once, when the screen opens the device. */
+void vp_compile_set_zacas(bool zacas);
+
 #ifdef __cplusplus
 }
 #endif

@@ -16,6 +16,7 @@
 #include "vortex2.h"
 
 struct pipe_screen;
+struct vp_mem_range;
 #include "vp_nir_to_llvm.h"      /* struct vp_desc */
 #include "gfx_sw_abi.h"          /* gfx_sw_texstate_t */
 #include "gfx_fs_desc_abi.h"      /* GFX_FS_DESC_SLOTS */
@@ -48,17 +49,36 @@ struct vp_ssbo {
                            * host pointers and must be relocated on upload. */
 };
 
-/* One dispatch's bindless texture heap: entry k is the resident SW-sampler
+/* One descriptor blob's sideband sources: entry k is the resident SW-sampler
  * descriptor of the sampled image whose lp_descriptor sits at byte slot[k] of the
- * descriptor blob. vp_launch uploads the entries as one buffer and rewrites each
- * such descriptor's first word (lp_jit_texture.base, a host pointer the device has
- * no use for) to its entry's device address, which is where a bindless texture op
- * looks. */
+ * blob, and formats[n], when present, the VX texel format of the image view in
+ * descriptor slot n (0 for any other slot). vp_desc_sideband_upload places the
+ * entries and the blob's slot sideband; the blob itself is left as it was
+ * written. */
 struct vp_tex_heap {
    uint32_t                 count;
    const uint32_t          *slot;
    const gfx_sw_texstate_t *entries;
+   const uint32_t          *formats;
 };
+
+/* One dispatch's partner tables (VP_DESC_SLOT_PARTNER): for partner j and blob
+ * n, index[j * GFX_FS_DESC_SLOTS + n] holds slots[n] entry numbers into
+ * entries[], one per lp_descriptor slot of the blob, -1 where none applies. */
+struct vp_tex_partners {
+   uint32_t           num;
+   uint32_t           slots[GFX_FS_DESC_SLOTS];
+   int32_t           *index[VP_MAX_TEX_PARTNERS * GFX_FS_DESC_SLOTS];
+   gfx_sw_texstate_t *entries;
+   uint32_t           count;
+};
+
+/* Upload `p`'s entries, tables and directory. *dir_dev is the directory's device
+ * address, 0 without partners. *buf and the host staging *stage outlive the
+ * queue's finish; the caller releases and frees them. */
+bool vp_tex_partners_upload(vx_device_h dev, vx_queue_h q, const struct vp_tex_partners *p,
+                            vx_buffer_h *buf, void **stage, uint64_t *dir_dev);
+void vp_tex_partners_free(struct vp_tex_partners *p);
 
 /* A dispatch's constant buffers by lavapipe index: push constants at 0,
  * descriptor set N's blob (an array of struct lp_descriptor) at N+1; NULL/0
@@ -68,7 +88,51 @@ struct vp_cbufs {
    const void        *data[GFX_FS_DESC_SLOTS];
    uint32_t           size[GFX_FS_DESC_SLOTS];
    struct vp_tex_heap heap[GFX_FS_DESC_SLOTS];
+   /* The kernel's (texture, separate sampler) pairs' SW-sampler descriptors,
+    * in vp_nir_tex_pairs order; the kernel reaches them at descriptor-table
+    * slot VP_DESC_SLOT_TEXPAIR. */
+   const gfx_sw_texstate_t *pairs;
+   uint32_t           num_pairs;
+   struct vp_tex_partners partners;
 };
+
+/* A submission's buffer-device-address translation table (struct vp_bda_table
+ * on the device) and the resident ranges behind it. Range k of the table is
+ * mem[k], resident in res[k] (borrowed from the screen) at off[k]. */
+struct vp_bda {
+   vx_buffer_h          buf;
+   uint64_t             dev_addr;
+   uint8_t             *tab;     /* host copy; the stores' dirty marks come back here */
+   uint32_t             bytes;
+   uint32_t             count;
+   struct vp_mem_range *mem;
+   vx_buffer_h         *res;
+   uint32_t            *off;
+};
+
+/* Make every mapped device-memory allocation resident, enqueue its upload and
+ * the table's on `q`. With `any` false nothing is built and dev_addr stays 0. */
+bool vp_bda_begin(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
+                  bool any, struct vp_bda *b);
+
+/* Enqueue the table's read-back, after the work that uses it and before the
+ * finish that drains it. */
+bool vp_bda_enqueue_readback(vx_queue_h q, struct vp_bda *b);
+
+/* After that finish: carry every range a shader stored to back to its host
+ * mapping, which is what the buffer device address names. */
+bool vp_bda_writeback(vx_queue_h q, struct vp_bda *b);
+
+void vp_bda_release(struct vp_bda *b);
+
+/* Upload `heap`'s entries for a blob of `blob_bytes`, followed by the blob's
+ * slot sideband (struct vp_desc_sideband per lp_descriptor slot). *table_dev is
+ * the sideband's device address, 0 when there is nothing to carry. *buf and the
+ * host staging *stage outlive the queue's finish; the caller releases and frees
+ * them. */
+bool vp_desc_sideband_upload(vx_device_h dev, vx_queue_h q, const struct vp_tex_heap *heap,
+                             uint32_t blob_bytes, vx_buffer_h *buf, void **stage,
+                             uint64_t *table_dev);
 
 /* Run a compiled Vortex compute kernel (.vxbin) on `dev`.
  *
@@ -82,7 +146,9 @@ struct vp_cbufs {
  * the arg block. The kernel runs over grid x block; writable descriptor
  * buffers are copied back. `lmem_size` is the per-workgroup shared memory.
  *
- * `uses_global`: the kernel dereferences buffer device addresses, so every
+ * `uses_addr_table`: the kernel reaches memory through host addresses the
+ * descriptor relocation never sees (buffer device addresses, descriptors indexed
+ * at run time -- see vp_nir_uses_addr_table), so every
  * mapped device-memory allocation is made resident and uploaded, the kernel
  * translates through a table of them (arg[VP_ARG_BDA]), and the ranges it
  * stored to are written back.
@@ -100,7 +166,7 @@ bool vp_launch(struct pipe_screen *screen, vx_device_h dev,
                const void *vxbin, size_t vxbin_size,
                vx_module_h *module_io, vx_kernel_h *kernel_io,
                const struct vp_cbufs *cb,
-               const struct vp_desc *descs, uint32_t num_descs, bool uses_global,
+               const struct vp_desc *descs, uint32_t num_descs, bool uses_addr_table,
                const struct vp_ssbo *ssbos, uint32_t num_ssbos,
                const uint32_t grid[3], const uint32_t block[3],
                const uint32_t grid_base[3],

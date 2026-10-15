@@ -110,10 +110,10 @@ void vp_free_ir(char *ir);
  * A vertex shader therefore cannot reach its constant buffers through slot 0/1
  * the way compute does; it gets its own descriptor table here, at a slot no
  * other stage assigns a meaning to. Its contents are the same
- * i64[GFX_FS_DESC_SLOTS] of constant-buffer device base addresses the fragment
- * stage receives, and the VS prologue routes it through t->arg so the shared
- * load_ubo / load_ssbo / load_push_constant lowering indexes the table rather
- * than the arg block. 0 for a VS that binds no constant buffers. */
+ * i64[VP_DESC_TABLE_SLOTS] table the fragment stage receives, and the VS
+ * prologue routes it through t->arg so the shared load_ubo / load_ssbo /
+ * load_push_constant lowering indexes the table rather than the arg block. 0 for
+ * a VS that binds no constant buffers. */
 #define VP_ARG_DESC   (VP_ARG_SSBO_BASE + VP_MAX_SSBO)
 /* Vertex stage: gl_DrawID -- the index of this draw within a multi-draw or
  * indirect command, 0 for a single draw. */
@@ -128,6 +128,41 @@ void vp_free_ir(char *ir);
  * onto that memory's resident device copy through this table. */
 #define VP_ARG_BDA       (VP_ARG_VS_FIRSTVTX + 1)
 #define VP_ARG_SLOTS     (VP_ARG_BDA + 1)
+
+/* Vertex and fragment stages: the same translation table, in the slot after the
+ * constant-buffer bases of the stage's descriptor table (GFX_FS_DESC_SLOTS of
+ * them), so a draw's table is i64[VP_DESC_TABLE_SLOTS]. 0 for a stage that
+ * neither dereferences a buffer device address nor indexes a descriptor at run
+ * time. */
+#define VP_DESC_SLOT_BDA     9u
+/* Every stage: the device address of the draw's (texture, sampler) pair
+ * entries, gfx_sw_texstate_t[num_pairs] in vp_nir_tex_pairs order -- the
+ * sampled state of each texture a shader samples through a separate sampler
+ * descriptor (VK_DESCRIPTOR_TYPE_SAMPLER), which the texture's own descriptor
+ * cannot carry. 0 for a shader with none. */
+#define VP_DESC_SLOT_TEXPAIR 10u
+/* Every stage: the device address of the partner directory, u64
+ * [num_partners][GFX_FS_DESC_SLOTS] -- for partner j (vp_nir_tex_partners) and
+ * blob n, the device address of u64[blob bytes / VP_DESC_STRIDE] whose entry k
+ * is the gfx_sw_texstate_t of slot k sampled with partner j: a texture indexed
+ * at run time with a fixed sampler, or a fixed texture with a sampler indexed at
+ * run time. 0 for a shader with no partner. */
+#define VP_DESC_SLOT_PARTNER 11u
+/* Every stage, one per constant buffer: the device address of that blob's slot
+ * sideband, struct vp_desc_sideband[blob bytes / VP_DESC_STRIDE] -- what the
+ * device needs about descriptor slot k that the descriptor holds only as host
+ * pointers. A bindless texture op, and a typeless image access through a
+ * run-time index, read their slot's entry, so no descriptor is rewritten in
+ * place and every one keeps the pointer it was written with. 0 for a blob that
+ * needs none. */
+#define VP_DESC_SLOT_SIDEBAND 12u
+#define VP_DESC_TABLE_SLOTS  (VP_DESC_SLOT_SIDEBAND + 9u)   /* + GFX_FS_DESC_SLOTS */
+
+struct vp_desc_sideband {
+   uint64_t texstate;       /* the slot's gfx_sw_texstate_t; 0 unless a sampled image */
+   uint32_t image_format;   /* the VX texel format of the slot's view; 0 unless an image */
+   uint32_t reserved;
+};
 
 /* Device layout of the translation table: a count, then ranges sorted by host
  * address. A store through a range sets its `dirty` word, and the host writes
@@ -274,9 +309,49 @@ bool vp_nir_uses_sw_abi(struct nir_shader *nir);
 /* The fragment shader's texture descriptors as TEX stages (cbufs/offs hold
  * VX_TEX_STAGE_COUNT entries), or -1 when it samples bindlessly through its own
  * SW-sampler descriptors (the draw builds a heap). */
-int vp_nir_fs_tex_stages(struct nir_shader *nir, unsigned *cbufs, unsigned *offs);
-/* True when the shader accesses global memory through a buffer device address. */
-bool vp_nir_uses_global(struct nir_shader *nir);
+int vp_nir_fs_tex_stages(struct nir_shader *nir, unsigned *cbufs, unsigned *offs,
+                         unsigned *smp_cbufs, unsigned *smp_offs);
+
+/* A texture op's texture and sampler descriptors, each as (constant-buffer
+ * index, byte offset) in its set's blob. A combined image sampler names the same
+ * descriptor twice; a separate sampler (VK_DESCRIPTOR_TYPE_SAMPLER) another. */
+struct vp_tex_pair {
+   unsigned tex_cbuf, tex_off;
+   unsigned smp_cbuf, smp_off;
+};
+#define VP_MAX_TEX_PAIRS 16
+
+/* The distinct pairs the shader samples through a separate sampler, in
+ * first-use order, up to `cap`; returns how many, or -1 past `cap`. An op with a
+ * descriptor indexed at run time has no pair: it samples through a partner
+ * (vp_nir_tex_partners) or, for a combined descriptor, through that descriptor's
+ * own sampler state. */
+int vp_nir_tex_pairs(struct nir_shader *nir, struct vp_tex_pair *out, unsigned cap);
+
+/* The fixed half of an op that samples one descriptor indexed at run time with
+ * one at a fixed place: the sampler, for an indexed texture, or the texture,
+ * for an indexed sampler. */
+enum vp_tex_partner_kind { VP_TEX_PARTNER_SAMPLER, VP_TEX_PARTNER_TEXTURE };
+struct vp_tex_partner {
+   unsigned kind;          /* enum vp_tex_partner_kind */
+   unsigned cbuf, off;     /* the fixed descriptor */
+};
+#define VP_MAX_TEX_PARTNERS 8
+
+/* The distinct partners the shader's texture ops take, in first-use order, up
+ * to `cap`; returns how many, or -1 past `cap` or for an op whose texture and
+ * separate sampler are both indexed at run time. */
+int vp_nir_tex_partners(struct nir_shader *nir, struct vp_tex_partner *out, unsigned cap);
+/* True when the shader reaches memory through a host address it must translate
+ * on the device: a buffer device address, or a buffer or image descriptor whose
+ * place in its set is computed at run time (an indexed descriptor array), which
+ * the relocation, working from constant offsets, never rewrites. */
+bool vp_nir_uses_addr_table(struct nir_shader *nir);
+
+/* Does the shader load or store an image whose format it does not know through
+ * a descriptor indexed at run time? That access reads the view's format from
+ * the slot sideband (VP_DESC_SLOT_SIDEBAND). */
+bool vp_nir_typeless_indexed(struct nir_shader *nir);
 
 /* Locate the FS's TEX-stage-0 sampled-image descriptor (cbuf_index, byte offset)
  * from its nir_tex_src_texture_handle, so a draw can read lp_jit_texture.base and

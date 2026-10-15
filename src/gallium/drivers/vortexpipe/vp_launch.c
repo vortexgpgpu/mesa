@@ -1088,12 +1088,238 @@ vp_as_end(struct vp_as_ctx *c)
    free(c);
 }
 
+/* Every mapped device-memory allocation is made resident, uploaded, and entered
+ * in the table. */
+bool
+vp_bda_begin(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
+             bool any, struct vp_bda *b)
+{
+   memset(b, 0, sizeof(*b));
+   if (!any)
+      return true;   /* no stage reads a table: dev_addr stays 0 */
+   int n = vp_screen_mem_ranges(screen, NULL, 0);
+   if (n > 0) {
+      b->mem = calloc((size_t)n, sizeof *b->mem);
+      b->res = calloc((size_t)n, sizeof *b->res);
+      b->off = calloc((size_t)n, sizeof *b->off);
+      if (!b->mem || !b->res || !b->off ||
+          vp_screen_mem_ranges(screen, b->mem, (unsigned)n) != n) {
+         mesa_loge("vortexpipe: launch: device-address table OOM");
+         return false;
+      }
+   } else {
+      n = 0;
+   }
+   b->count = (uint32_t)n;
+   b->bytes = (uint32_t)(sizeof(struct vp_bda_table) +
+                         (size_t)n * sizeof(struct vp_bda_range));
+   b->tab = calloc(1, b->bytes);
+   if (!b->tab) {
+      mesa_loge("vortexpipe: launch: device-address table OOM");
+      return false;
+   }
+   ((struct vp_bda_table *)b->tab)->count = b->count;
+   struct vp_bda_range *r = (struct vp_bda_range *)(b->tab + sizeof(struct vp_bda_table));
+   for (int k = 0; k < n; k++) {
+      uint64_t dev_addr = vp_screen_resident_addr(screen, b->mem[k].host,
+                                                  b->mem[k].size, &b->res[k],
+                                                  &b->off[k]);
+      if (!dev_addr) {
+         mesa_loge("vortexpipe: launch: no device memory for a device-address range");
+         return false;
+      }
+      if (!vp_screen_resident_upload(screen, q, b->mem[k].host, b->mem[k].size))
+         goto done;
+      r[k].host_lo = (uint64_t)(uintptr_t)b->mem[k].host;
+      r[k].host_hi = r[k].host_lo + b->mem[k].size;
+      r[k].dev_lo  = dev_addr;
+   }
+   if (n)
+      vp_dbg("vortexpipe: address table: %d range(s)", n);
+   VP_CHECK(vx_buffer_create(dev, b->bytes, 0, &b->buf), "vx_buffer_create(bda)");
+   VP_CHECK(vx_buffer_address(b->buf, &b->dev_addr), "vx_buffer_address(bda)");
+   VP_CHECK(vx_enqueue_write(q, b->buf, 0, b->tab, b->bytes, 0, NULL, NULL),
+            "vx_enqueue_write(bda)");
+   return true;
+done:
+   return false;
+}
+
+bool
+vp_bda_enqueue_readback(vx_queue_h q, struct vp_bda *b)
+{
+   if (!b->count)
+      return true;
+   VP_CHECK(vx_enqueue_read(q, b->tab, b->buf, 0, b->bytes, 0, NULL, NULL),
+            "vx_enqueue_read(bda)");
+   return true;
+done:
+   return false;
+}
+
+bool
+vp_bda_writeback(vx_queue_h q, struct vp_bda *b)
+{
+   const struct vp_bda_range *r =
+      (const struct vp_bda_range *)(b->tab + sizeof(struct vp_bda_table));
+   bool any = false;
+   for (uint32_t k = 0; k < b->count; k++) {
+      if (!r[k].dirty)
+         continue;
+      VP_CHECK(vx_enqueue_read(q, (void *)(uintptr_t)b->mem[k].host, b->res[k],
+                               b->off[k], b->mem[k].size, 0, NULL, NULL),
+               "vx_enqueue_read(device-address range)");
+      any = true;
+   }
+   if (any)
+      VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(bda)");
+   return true;
+done:
+   return false;
+}
+
+/* The view a null descriptor stands for: one A8R8G8B8 texel of zeros, so every
+ * sample of it reads (0, 0, 0, 0) as robustness2 requires. `zero_dev` is the
+ * device address of VP_NULL_TEXEL_BYTES zeroed bytes. */
+#define VP_NULL_TEXEL_BYTES 16u
+
+static void
+vp_null_texstate(gfx_sw_texstate_t *e, uint64_t zero_dev)
+{
+   memset(e, 0, sizeof(*e));
+   e->base   = zero_dev;
+   e->format = VX_TEX_FORMAT_A8R8G8B8;
+   e->width  = 1;
+   e->height = 1;
+   e->levels = 1;
+}
+
+bool
+vp_desc_sideband_upload(vx_device_h dev, vx_queue_h q, const struct vp_tex_heap *heap,
+                        uint32_t blob_bytes, vx_buffer_h *buf, void **stage,
+                        uint64_t *table_dev)
+{
+   *buf = NULL;
+   *stage = NULL;
+   *table_dev = 0;
+   if (!heap->count && !heap->formats)
+      return true;
+   /* One entry past the heap's is the null view a slot without one (a null or
+    * unwritten descriptor) samples. */
+   const uint32_t ent_bytes = (heap->count + 1) * (uint32_t)sizeof(gfx_sw_texstate_t);
+   const uint32_t tab_off = align(ent_bytes + VP_NULL_TEXEL_BYTES, 8u);
+   const uint32_t slots = DIV_ROUND_UP(blob_bytes, VP_DESC_STRIDE);
+   const uint32_t bytes = tab_off + slots * (uint32_t)sizeof(struct vp_desc_sideband);
+   uint8_t *s = calloc(1, bytes);
+   if (!s) {
+      mesa_loge("vortexpipe: launch: descriptor sideband OOM");
+      return false;
+   }
+   *stage = s;
+   uint64_t dev_addr = 0;
+   VP_CHECK(vx_buffer_create(dev, bytes, 0, buf), "vx_buffer_create(sideband)");
+   VP_CHECK(vx_buffer_address(*buf, &dev_addr), "vx_buffer_address(sideband)");
+   if (heap->count)
+      memcpy(s, heap->entries, heap->count * sizeof(gfx_sw_texstate_t));
+   vp_null_texstate((gfx_sw_texstate_t *)s + heap->count, dev_addr + ent_bytes);
+   struct vp_desc_sideband *tab = (struct vp_desc_sideband *)(s + tab_off);
+   for (uint32_t n = 0; n < slots; n++)
+      tab[n].texstate = dev_addr + (uint64_t)heap->count * sizeof(gfx_sw_texstate_t);
+   for (uint32_t k = 0; k < heap->count; k++)
+      tab[heap->slot[k] / VP_DESC_STRIDE].texstate =
+         dev_addr + (uint64_t)k * sizeof(gfx_sw_texstate_t);
+   for (uint32_t n = 0; heap->formats && n < slots; n++)
+      tab[n].image_format = heap->formats[n];
+   VP_CHECK(vx_enqueue_write(q, *buf, 0, s, bytes, 0, NULL, NULL),
+            "vx_enqueue_write(sideband)");
+   *table_dev = dev_addr + tab_off;
+   return true;
+done:
+   return false;
+}
+
+bool
+vp_tex_partners_upload(vx_device_h dev, vx_queue_h q, const struct vp_tex_partners *p,
+                       vx_buffer_h *buf, void **stage, uint64_t *dir_dev)
+{
+   *buf = NULL;
+   *stage = NULL;
+   *dir_dev = 0;
+   if (!p->num)
+      return true;
+   /* One entry past the partners' is the null view a slot with no partner
+    * samples. */
+   const uint32_t ent_bytes = align((p->count + 1) * (uint32_t)sizeof(gfx_sw_texstate_t) +
+                                    VP_NULL_TEXEL_BYTES, 8u);
+   const uint32_t dir_words = p->num * GFX_FS_DESC_SLOTS;
+   uint32_t tab_words = 0;
+   for (uint32_t n = 0; n < GFX_FS_DESC_SLOTS; n++)
+      tab_words += p->slots[n];
+   tab_words *= p->num;
+   const uint32_t bytes = ent_bytes + (dir_words + tab_words) * (uint32_t)sizeof(uint64_t);
+   uint8_t *s = calloc(1, bytes);
+   if (!s) {
+      mesa_loge("vortexpipe: launch: texture partner tables OOM");
+      return false;
+   }
+   *stage = s;
+   uint64_t dev_addr = 0;
+   VP_CHECK(vx_buffer_create(dev, bytes, 0, buf), "vx_buffer_create(partners)");
+   VP_CHECK(vx_buffer_address(*buf, &dev_addr), "vx_buffer_address(partners)");
+   if (p->count)
+      memcpy(s, p->entries, p->count * sizeof(gfx_sw_texstate_t));
+   vp_null_texstate((gfx_sw_texstate_t *)s + p->count,
+                    dev_addr + (p->count + 1) * sizeof(gfx_sw_texstate_t));
+   uint64_t *dir = (uint64_t *)(s + ent_bytes);
+   uint32_t at = ent_bytes + dir_words * (uint32_t)sizeof(uint64_t);
+   for (uint32_t j = 0; j < p->num; j++) {
+      for (uint32_t n = 0; n < GFX_FS_DESC_SLOTS; n++) {
+         const int32_t *idx = p->index[j * GFX_FS_DESC_SLOTS + n];
+         if (!idx || !p->slots[n])
+            continue;
+         dir[j * GFX_FS_DESC_SLOTS + n] = dev_addr + at;
+         uint64_t *tab = (uint64_t *)(s + at);
+         for (uint32_t k = 0; k < p->slots[n]; k++)
+            tab[k] = dev_addr + (uint64_t)(idx[k] >= 0 ? (uint32_t)idx[k] : p->count) *
+                                sizeof(gfx_sw_texstate_t);
+         at += p->slots[n] * (uint32_t)sizeof(uint64_t);
+      }
+   }
+   VP_CHECK(vx_enqueue_write(q, *buf, 0, s, bytes, 0, NULL, NULL),
+            "vx_enqueue_write(partners)");
+   *dir_dev = dev_addr + ent_bytes;
+   return true;
+done:
+   return false;
+}
+
+void
+vp_tex_partners_free(struct vp_tex_partners *p)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(p->index); i++)
+      free(p->index[i]);
+   free(p->entries);
+   memset(p, 0, sizeof *p);
+}
+
+void
+vp_bda_release(struct vp_bda *b)
+{
+   if (b->buf)
+      vx_buffer_release(b->buf);
+   free(b->tab);
+   free(b->mem);
+   free(b->res);
+   free(b->off);
+   memset(b, 0, sizeof(*b));
+}
+
 bool
 vp_launch(struct pipe_screen *screen, vx_device_h dev,
           const void *vxbin, size_t vxbin_size,
           vx_module_h *module_io, vx_kernel_h *kernel_io,
           const struct vp_cbufs *cb,
-          const struct vp_desc *descs, uint32_t num_descs, bool uses_global,
+          const struct vp_desc *descs, uint32_t num_descs, bool uses_addr_table,
           const struct vp_ssbo *ssbos, uint32_t num_ssbos,
           const uint32_t grid[3], const uint32_t block[3],
           const uint32_t grid_base[3],
@@ -1105,13 +1331,12 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
    vx_kernel_h kbuf = NULL;
    vx_buffer_h cbufs[GFX_FS_DESC_SLOTS] = { NULL };  /* per-blob device copy */
    vx_buffer_h hbufs[GFX_FS_DESC_SLOTS] = { NULL };  /* per-blob bindless texture heap */
+   void *hstages[GFX_FS_DESC_SLOTS] = { NULL };      /* and its host staging */
    vx_buffer_h tbuf = NULL;                          /* constant-buffer table */
-   vx_buffer_h bda_buf = NULL;                       /* BDA translation table */
-   uint8_t    *bda = NULL;                           /* its host copy */
-   uint32_t    bda_bytes = 0;
-   struct vp_mem_range *bda_mem = NULL;              /* range i of the table */
-   vx_buffer_h *bda_res = NULL;                      /* its resident buffer */
-   uint32_t    *bda_off = NULL;                      /* offset within it */
+   vx_buffer_h pbuf = NULL;                          /* separate texture/sampler pairs */
+   vx_buffer_h xbuf = NULL;                          /* texture partner tables */
+   void *xstage = NULL;
+   struct vp_bda bda = { 0 };                        /* BDA translation table */
    /* Resident device buffers are owned by the screen and outlive the dispatch,
     * so these are borrowed handles -- released here they would be freed out
     * from under the next dispatch that resolves to the same host range. */
@@ -1162,56 +1387,9 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
    }
    kbuf = *kernel_io;
 
-   /* Buffer device addresses: every mapped device-memory allocation, made
-    * resident and uploaded before any descriptor is -- a descriptor's range lies
-    * inside one of these, and resolving the whole allocation first keeps the
-    * residency layer from merging (and releasing) a buffer the descriptor
-    * relocation below already handed out. Host-coherent memory may have been
-    * written at any time before this submit, so every range uploads. */
-   {
-      int n = uses_global ? vp_screen_mem_ranges(screen, NULL, 0) : 0;
-      if (n > 0) {
-         bda_mem = calloc((size_t)n, sizeof *bda_mem);
-         bda_res = calloc((size_t)n, sizeof *bda_res);
-         bda_off = calloc((size_t)n, sizeof *bda_off);
-         if (!bda_mem || !bda_res || !bda_off ||
-             vp_screen_mem_ranges(screen, bda_mem, (unsigned)n) != n) {
-            mesa_loge("vortexpipe: launch: device-address table OOM");
-            goto done;
-         }
-      } else {
-         n = 0;
-      }
-      bda_bytes = (uint32_t)(sizeof(struct vp_bda_table) +
-                             (size_t)n * sizeof(struct vp_bda_range));
-      bda = calloc(1, bda_bytes);
-      if (!bda) {
-         mesa_loge("vortexpipe: launch: device-address table OOM");
-         goto done;
-      }
-      ((struct vp_bda_table *)bda)->count = (uint32_t)n;
-      struct vp_bda_range *r = (struct vp_bda_range *)(bda + sizeof(struct vp_bda_table));
-      for (int k = 0; k < n; k++) {
-         bool dirty = true;
-         uint64_t dev_addr = vp_screen_resident_addr(screen, bda_mem[k].host,
-                                                     bda_mem[k].size, &bda_res[k],
-                                                     &bda_off[k], &dirty);
-         if (!dev_addr) {
-            mesa_loge("vortexpipe: launch: no device memory for a device-address range");
-            goto done;
-         }
-         VP_CHECK(vx_enqueue_write(q, bda_res[k], bda_off[k], bda_mem[k].host,
-                                   bda_mem[k].size, 0, NULL, NULL),
-                  "vx_enqueue_write(device-address range)");
-         vp_screen_resident_clean(screen, bda_mem[k].host, bda_mem[k].size);
-         r[k].host_lo = (uint64_t)(uintptr_t)bda_mem[k].host;
-         r[k].host_hi = r[k].host_lo + bda_mem[k].size;
-         r[k].dev_lo  = dev_addr;
-      }
-      VP_CHECK(vx_buffer_create(dev, bda_bytes, 0, &bda_buf), "vx_buffer_create(bda)");
-      VP_CHECK(vx_enqueue_write(q, bda_buf, 0, bda, bda_bytes, 0, NULL, NULL),
-               "vx_enqueue_write(bda)");
-   }
+   /* Buffer device addresses, resolved before any descriptor (vp_bda_begin). */
+   if (!vp_bda_begin(screen, dev, q, uses_addr_table, &bda))
+      goto done;
 
    /* Relocate each descriptor into the staged descriptor blob:
     *  - VP_DESC_BUFFER: copy the resource into device memory, rewrite
@@ -1259,19 +1437,14 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
             continue;
          vp_desc_image_stamp_format(slot);
          void *img_upload = (void *)(uintptr_t)host_base;
-         bool dirty = true;
          uint64_t dev_addr = vp_screen_resident_addr(screen, img_upload, isize,
-                                                     &res[i], &res_off[i], &dirty);
+                                                     &res[i], &res_off[i]);
          if (!dev_addr) {
             mesa_loge("vortexpipe: launch: no device memory for image");
             goto done;
          }
-         if (dirty) {
-            VP_CHECK(vx_enqueue_write(q, res[i], res_off[i], img_upload,
-                                      isize, 0, NULL, NULL),
-                     "vx_enqueue_write(image)");
-            vp_screen_resident_clean(screen, img_upload, isize);
-         }
+         if (!vp_screen_resident_upload(screen, q, img_upload, isize))
+            goto done;
          memcpy(slot + VP_JIT_IMG_BASE, &dev_addr, sizeof dev_addr);
          if (descs[i].writable) {
             res_host[i]  = (void *)(uintptr_t)host_base;
@@ -1290,26 +1463,15 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       /* lp_jit_buffer.num_elements is a COUNT: bytes for an SSBO (elem_bytes 1),
        * dwords for a UBO (elem_bytes 4, DIV_ROUND_UP(size, sizeof(float))). */
       uint32_t size = nelem * (descs[i].elem_bytes ? descs[i].elem_bytes : 1);
-      bool dirty = true;
       uint64_t dev_addr = vp_screen_resident_addr(screen,
                                                   (const void *)(uintptr_t)host_ptr,
-                                                  size, &res[i], &res_off[i], &dirty);
+                                                  size, &res[i], &res_off[i]);
       if (!dev_addr) {
          mesa_loge("vortexpipe: launch: no device memory for resource");
          goto done;
       }
-      if (dirty) {
-         VP_CHECK(vx_enqueue_write(q, res[i], res_off[i], (void *)(uintptr_t)host_ptr,
-                                   size, 0, NULL, NULL),
-                  "vx_enqueue_write(resource)");
-         vp_screen_resident_clean(screen, (const void *)(uintptr_t)host_ptr, size);
-      } else {
-         /* Reported, not silent: an upload skip that cannot be observed cannot
-          * be shown to work, and two residency changes in this driver have
-          * already measured zero because nothing said whether they fired. */
-         vp_dbg("vortexpipe: launch: resource upload skipped, %u bytes already "
-                "resident and clean", size);
-      }
+      if (!vp_screen_resident_upload(screen, q, (const void *)(uintptr_t)host_ptr, size))
+         goto done;
       memcpy(slot + VP_JIT_BUF_PTR, &dev_addr, sizeof dev_addr);
       /* Only a descriptor the shader stores to needs its device copy brought
        * back. A UBO cannot be written at all, and an SSBO this shader only
@@ -1320,25 +1482,15 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       }
    }
 
-   /* Upload each constant buffer, with its sampled images' descriptors pointing
-    * at their bindless SW-sampler entries, and the table of their addresses. */
-   uint64_t cbuf_table[GFX_FS_DESC_SLOTS] = { 0 };
+   /* Upload each constant buffer and its slot sideband, and the table of their
+    * addresses. */
+   uint64_t cbuf_table[VP_DESC_TABLE_SLOTS] = { 0 };
    for (uint32_t i = 0; i < GFX_FS_DESC_SLOTS; i++) {
       if (!stages[i])
          continue;
-      const struct vp_tex_heap *heap = &cb->heap[i];
-      if (heap->count) {
-         const uint32_t bytes = heap->count * (uint32_t)sizeof(gfx_sw_texstate_t);
-         uint64_t heap_dev = 0;
-         VP_CHECK(vx_buffer_create(dev, bytes, 0, &hbufs[i]), "vx_buffer_create(tex heap)");
-         VP_CHECK(vx_buffer_address(hbufs[i], &heap_dev), "vx_buffer_address(tex heap)");
-         VP_CHECK(vx_enqueue_write(q, hbufs[i], 0, heap->entries, bytes, 0, NULL, NULL),
-                  "vx_enqueue_write(tex heap)");
-         for (uint32_t k = 0; k < heap->count; k++) {
-            uint64_t a = heap_dev + (uint64_t)k * sizeof(gfx_sw_texstate_t);
-            memcpy(stages[i] + heap->slot[k], &a, sizeof a);
-         }
-      }
+      if (!vp_desc_sideband_upload(dev, q, &cb->heap[i], cb->size[i], &hbufs[i], &hstages[i],
+                                   &cbuf_table[VP_DESC_SLOT_SIDEBAND + i]))
+         goto done;
       VP_CHECK(vx_buffer_create(dev, cb->size[i], 0, &cbufs[i]),
                "vx_buffer_create(constant buffer)");
       VP_CHECK(vx_buffer_address(cbufs[i], &cbuf_table[i]),
@@ -1346,6 +1498,17 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       VP_CHECK(vx_enqueue_write(q, cbufs[i], 0, stages[i], cb->size[i], 0, NULL, NULL),
                "vx_enqueue_write(constant buffer)");
    }
+   if (cb->num_pairs) {
+      const uint32_t bytes = cb->num_pairs * (uint32_t)sizeof(gfx_sw_texstate_t);
+      VP_CHECK(vx_buffer_create(dev, bytes, 0, &pbuf), "vx_buffer_create(tex pairs)");
+      VP_CHECK(vx_buffer_address(pbuf, &cbuf_table[VP_DESC_SLOT_TEXPAIR]),
+               "vx_buffer_address(tex pairs)");
+      VP_CHECK(vx_enqueue_write(q, pbuf, 0, cb->pairs, bytes, 0, NULL, NULL),
+               "vx_enqueue_write(tex pairs)");
+   }
+   if (!vp_tex_partners_upload(dev, q, &cb->partners, &xbuf, &xstage,
+                               &cbuf_table[VP_DESC_SLOT_PARTNER]))
+      goto done;
    uint64_t table_dev = 0;
    VP_CHECK(vx_buffer_create(dev, sizeof(cbuf_table), 0, &tbuf),
             "vx_buffer_create(constant-buffer table)");
@@ -1358,7 +1521,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
     * inline via args_host instead of allocating an args buffer. */
    uint64_t argblk[VP_ARG_SLOTS] = { 0 };
    argblk[VP_ARG_DESC] = table_dev;
-   VP_CHECK(vx_buffer_address(bda_buf, &argblk[VP_ARG_BDA]), "vx_buffer_address(bda)");
+   argblk[VP_ARG_BDA] = bda.dev_addr;
    /* vkCmdDispatchBase base offset -> gl_WorkGroupID (added in-shader). */
    if (grid_base) {
       argblk[VP_ARG_GRID_BASE_XY] = (uint64_t)grid_base[0]
@@ -1443,37 +1606,18 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       VP_CHECK(vx_enqueue_read(q, res_host[i], res[i], res_off[i], res_bytes[i],
                                0, NULL, NULL), "vx_enqueue_read(resource)");
    }
-   if (bda && ((struct vp_bda_table *)bda)->count)
-      VP_CHECK(vx_enqueue_read(q, bda, bda_buf, 0, bda_bytes, 0, NULL, NULL),
-               "vx_enqueue_read(bda)");
+   if (!vp_bda_enqueue_readback(q, &bda))
+      goto done;
    VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish");
 
-   /* Carry back every device-address range the kernel stored to, so the host
-    * mapping -- which is what the buffer device address names -- holds it. */
-   if (bda && ((struct vp_bda_table *)bda)->count) {
-      const struct vp_bda_range *r =
-         (const struct vp_bda_range *)(bda + sizeof(struct vp_bda_table));
-      bool any = false;
-      for (uint32_t k = 0; k < ((struct vp_bda_table *)bda)->count; k++) {
-         if (!r[k].dirty)
-            continue;
-         VP_CHECK(vx_enqueue_read(q, (void *)(uintptr_t)bda_mem[k].host, bda_res[k],
-                                  bda_off[k], bda_mem[k].size, 0, NULL, NULL),
-                  "vx_enqueue_read(device-address range)");
-         any = true;
-      }
-      if (any)
-         VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(bda)");
-   }
+   /* Carry back every device-address range the kernel stored to. */
+   if (!vp_bda_writeback(q, &bda))
+      goto done;
 
    ok = true;
 
 done:
-   if (bda_buf) vx_buffer_release(bda_buf);
-   free(bda);
-   free(bda_mem);
-   free(bda_res);
-   free(bda_off);
+   vp_bda_release(&bda);
    for (uint32_t i = 0; i < VP_MAX_SSBO; i++)
       if (sres[i]) vx_buffer_release(sres[i]);
    for (uint32_t i = 0; i < n_sbt; i++)
@@ -1487,9 +1631,13 @@ done:
    for (uint32_t i = 0; i < GFX_FS_DESC_SLOTS; i++) {
       if (cbufs[i]) vx_buffer_release(cbufs[i]);
       if (hbufs[i]) vx_buffer_release(hbufs[i]);
+      free(hstages[i]);
       free(stages[i]);
    }
    if (tbuf) vx_buffer_release(tbuf);
+   if (pbuf) vx_buffer_release(pbuf);
+   if (xbuf) vx_buffer_release(xbuf);
+   free(xstage);
    /* kbuf aliases *kernel_io and stays resident; the caller releases it. */
    if (q)    vx_queue_release(q);
    return ok;
@@ -1626,7 +1774,7 @@ vp_launch_vs(struct pipe_screen *screen, vx_device_h dev,
     * Upload a zero-filled one: a VS that reads a UBO here still gets wrong
     * data -- this path never supported descriptors -- but it does not fault.
     * Wiring real constant buffers through here is tracked separately. */
-   uint64_t vs_desc_table[GFX_FS_DESC_SLOTS] = { 0 };
+   uint64_t vs_desc_table[VP_DESC_TABLE_SLOTS] = { 0 };
    VP_CHECK(vx_buffer_create(dev, sizeof(vs_desc_table), 0, &dtbuf),
             "vx_buffer_create(vs_desc)");
    uint64_t vs_desc_dev = 0;
@@ -1649,20 +1797,15 @@ vp_launch_vs(struct pipe_screen *screen, vx_device_h dev,
       uint64_t buf_dev[VP_MAX_VERTEX_ATTRIBS] = { 0 };
       uint32_t buf_off[VP_MAX_VERTEX_ATTRIBS] = { 0 };
       for (uint32_t j = 0; j < vin->num_bufs; j++) {
-         bool vdirty = true;
          buf_dev[j] = vp_screen_resident_addr(screen, vin->buf_data[j],
                                               vin->buf_size[j],
-                                              &vbufs_dev[j], &buf_off[j], &vdirty);
+                                              &vbufs_dev[j], &buf_off[j]);
          if (!buf_dev[j]) {
             mesa_loge("vortexpipe: launch_vs: no device memory for vertex buffer");
             goto done;
          }
-         if (vdirty) {
-            VP_CHECK(vx_enqueue_write(q, vbufs_dev[j], buf_off[j], vin->buf_data[j],
-                                      vin->buf_size[j], 0, NULL, NULL),
-                     "vx_enqueue_write(vbuf)");
-            vp_screen_resident_clean(screen, vin->buf_data[j], vin->buf_size[j]);
-         }
+         if (!vp_screen_resident_upload(screen, q, vin->buf_data[j], vin->buf_size[j]))
+            goto done;
       }
 
       vp_attr_table_fill(table, vin, buf_dev);

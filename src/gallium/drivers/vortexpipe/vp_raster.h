@@ -36,7 +36,7 @@ extern "C" {
  * constant-buffer index i (0 = push constants, 1 = descriptor set-0 blob,
  * …) the host pointer + byte size of its contents, or {NULL,0} if unbound.
  * vp_raster_draw uploads each to device memory and builds the resident FS
- * descriptor table (i64[GFX_FS_DESC_SLOTS] of device base addresses) the
+ * descriptor table (i64[VP_DESC_TABLE_SLOTS], the device base addresses first) the
  * fragment kernel reads via load_ubo / load_push_constant / load_ssbo. A
  * NULL vp_fs_consts* is the descriptor-free draw (an all-zero table). */
 struct vp_fs_consts {
@@ -51,6 +51,15 @@ struct vp_fs_consts {
    /* Per blob: the bindless SW-sampler descriptors of its sampled images, for a
     * fragment shader that samples more than one texture (count 0 otherwise). */
    struct vp_tex_heap    heap[GFX_FS_DESC_SLOTS];
+   /* The stage's (texture, separate sampler) pairs' SW-sampler descriptors, in
+    * vp_nir_tex_pairs order, for descriptor-table slot VP_DESC_SLOT_TEXPAIR. */
+   const gfx_sw_texstate_t *pairs;
+   uint32_t              num_pairs;
+   /* Its partner tables, for descriptor-table slot VP_DESC_SLOT_PARTNER. */
+   struct vp_tex_partners partners;
+   /* The stage translates host addresses at run time (vp_nir_uses_addr_table),
+    * so the draw hands it the translation table (VP_DESC_SLOT_BDA). */
+   bool                  uses_addr_table;
 };
 
 /* The vertex-buffer geometry feeding the VS stage (defined in vp_launch.h). */

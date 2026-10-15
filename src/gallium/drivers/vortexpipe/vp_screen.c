@@ -20,6 +20,7 @@
 #include "vp_public.h"
 #include "vp_private.h"
 #include "vp_raster.h"            /* vp_raster_frontend_release */
+#include "vp_compile.h"          /* vp_compile_set_zacas */
 #include "llvmpipe/lp_public.h"
 #include "llvmpipe/lp_texture.h"   /* struct llvmpipe_resource: a resource's host base */
 #include "nir.h"
@@ -71,6 +72,7 @@ vp_resident_evict_range(struct vp_screen *vps, const uint8_t *base, uint32_t siz
       struct vp_resident *e = &vps->resident[i];
       if (e->host_base < base + size && base < e->host_base + e->size) {
          vx_buffer_release(e->buf);
+         free(e->dirty);
          vps->resident[i] = vps->resident[--vps->n_resident];
       } else {
          i++;
@@ -88,20 +90,39 @@ vp_resident_evict_range(struct vp_screen *vps, const uint8_t *base, uint32_t siz
    simple_mtx_unlock(&vps->resident_lock);
 }
 
-/* Every entry overlapping [base, base+size) is marked as the caller asks. A
- * range shared by two entries after a merge is reported for both, which is why
- * this walks the whole table rather than stopping at the first hit. */
+/* Mark the pages of `e` that [base, base+size) touches. */
+static void
+vp_resident_mark(struct vp_resident *e, const uint8_t *base, uint32_t size, bool dirty)
+{
+   const uint8_t *lo = MAX2(base, e->host_base);
+   const uint8_t *hi = MIN2(base + size, e->host_base + e->size);
+   if (lo >= hi)
+      return;
+   const uint32_t first = (uint32_t)(lo - e->host_base) / VP_RESIDENT_PAGE;
+   const uint32_t last = (uint32_t)(hi - e->host_base - 1) / VP_RESIDENT_PAGE;
+   for (uint32_t pg = first; pg <= last; pg++) {
+      if (dirty)
+         e->dirty[pg / 32] |= 1u << (pg % 32);
+      else
+         e->dirty[pg / 32] &= ~(1u << (pg % 32));
+   }
+}
+
+static void
+vp_resident_mark_all(struct vp_resident *e)
+{
+   vp_resident_mark(e, e->host_base, e->size, true);
+}
+
+/* Every entry overlapping [base, base+size) is marked as the caller asks; the
+ * walk covers the whole table, since a range can span entries. */
 static void
 vp_resident_set_dirty(struct vp_screen *vps, const uint8_t *base, uint32_t size,
                       bool dirty)
 {
    simple_mtx_lock(&vps->resident_lock);
-   for (unsigned i = 0; i < vps->n_resident; i++) {
-      struct vp_resident *e = &vps->resident[i];
-      if (e->host_base < base + size && base < e->host_base + e->size) {
-         e->dirty = dirty;
-      }
-   }
+   for (unsigned i = 0; i < vps->n_resident; i++)
+      vp_resident_mark(&vps->resident[i], base, size, dirty);
    /* A mirror is only ever cleaned by vp_screen_tex_mirror_put, never by a
     * buffer upload that happens to overlap it. */
    if (dirty) {
@@ -112,16 +133,6 @@ vp_resident_set_dirty(struct vp_screen *vps, const uint8_t *base, uint32_t size,
       }
    }
    simple_mtx_unlock(&vps->resident_lock);
-}
-
-void
-vp_screen_resident_clean(struct pipe_screen *screen, const void *host,
-                         uint32_t bytes)
-{
-   struct vp_screen *vps = vp_reg_get(screen);
-   if (vps) {
-      vp_resident_set_dirty(vps, host, bytes, false);
-   }
 }
 
 void
@@ -150,7 +161,7 @@ vp_screen_resident_dirty_all(struct pipe_screen *screen)
    }
    simple_mtx_lock(&vps->resident_lock);
    for (unsigned i = 0; i < vps->n_resident; i++) {
-      vps->resident[i].dirty = true;
+      vp_resident_mark_all(&vps->resident[i]);
    }
    for (unsigned i = 0; i < vps->n_tex_mirror; i++) {
       vps->tex_mirror[i].dirty = true;
@@ -170,7 +181,7 @@ vp_screen_resident_dirty_mapped(struct pipe_screen *screen)
    }
    simple_mtx_lock(&vps->resident_lock);
    for (unsigned i = 0; i < vps->n_resident; i++) {
-      vps->resident[i].dirty = true;
+      vp_resident_mark_all(&vps->resident[i]);
    }
    for (unsigned i = 0; i < vps->n_tex_mirror; i++) {
       /* A sparse image's residency changes with its page bindings, which
@@ -184,8 +195,7 @@ vp_screen_resident_dirty_mapped(struct pipe_screen *screen)
 
 uint64_t
 vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
-                        uint32_t bytes, vx_buffer_h *out_buf, uint32_t *out_off,
-                        bool *out_dirty)
+                        uint32_t bytes, vx_buffer_h *out_buf, uint32_t *out_off)
 {
    struct vp_screen *vps = vp_reg_get(screen);
    const uint8_t *p = host;
@@ -197,23 +207,32 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
          uint32_t off = (uint32_t)(p - e->host_base);
          *out_buf = e->buf;
          *out_off = off;
-         *out_dirty = e->dirty;
          uint64_t addr = e->dev_addr + off;
          simple_mtx_unlock(&vps->resident_lock);
          return addr;
       }
    }
 
-   /* No entry contains the range. Any entry that merely *overlaps* it must be
-    * absorbed rather than left alongside a second buffer for the same host
-    * bytes: each dispatch uploads and reads back through whichever entry its
-    * descriptor resolved to, so two device copies of one host byte would make
-    * the last readback win and silently drop the other's write. Widen to the
-    * union of the request and every overlapping entry, and keep exactly one
-    * buffer for it. Uploads happen per dispatch regardless, so nothing is lost
-    * by dropping the old buffers' contents here. */
+   /* No entry contains the range. A range of a mapped allocation takes the
+    * whole allocation, which no other entry can overlap. */
    const uint8_t *lo = p;
    const uint8_t *hi = p + bytes;
+   simple_mtx_lock(&vps->mem_lock);
+   for (unsigned i = 0; i < vps->n_mem; i++) {
+      const struct vp_mem_alloc *m = &vps->mem[i];
+      if (m->host && m->size <= UINT32_MAX && lo >= m->host && hi <= m->host + m->size) {
+         lo = m->host;
+         hi = m->host + m->size;
+         break;
+      }
+   }
+   simple_mtx_unlock(&vps->mem_lock);
+
+   /* Anything else that merely overlaps is absorbed rather than left beside a
+    * second device copy of the same host bytes, whose write-backs would race.
+    * Its buffer is released, so this can only be met outside a submission:
+    * every range a submission resolves either lies in an allocation or is
+    * resolved before the work that uses it is enqueued. */
    for (unsigned i = 0; i < vps->n_resident; ) {
       struct vp_resident *e = &vps->resident[i];
       if (e->host_base < hi && lo < e->host_base + e->size) {
@@ -224,6 +243,7 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
             hi = e->host_base + e->size;
          }
          vx_buffer_release(e->buf);
+         free(e->dirty);
          vps->resident[i] = vps->resident[--vps->n_resident];
       } else {
          i++;
@@ -242,27 +262,80 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
    }
 
    uint32_t span = (uint32_t)(hi - lo);
+   const uint32_t words = DIV_ROUND_UP(DIV_ROUND_UP(span, VP_RESIDENT_PAGE), 32u);
+   uint32_t *dirty = malloc(words * sizeof *dirty);
    vx_buffer_h buf = NULL;
    uint64_t addr = 0;
-   if (vx_buffer_create(vps->dev, span, 0, &buf) != VX_SUCCESS ||
+   if (!dirty || vx_buffer_create(vps->dev, span, 0, &buf) != VX_SUCCESS ||
        vx_buffer_address(buf, &addr) != VX_SUCCESS) {
       if (buf) {
          vx_buffer_release(buf);
       }
+      free(dirty);
       simple_mtx_unlock(&vps->resident_lock);
       return 0;
    }
+   memset(dirty, 0xff, words * sizeof *dirty);   /* never written: holds nothing */
 
    vps->resident[vps->n_resident++] = (struct vp_resident){
-      .host_base = lo, .size = span, .buf = buf, .dev_addr = addr,
-      .dirty = true,   /* a buffer that has never been written holds nothing */
+      .host_base = lo, .size = span, .buf = buf, .dev_addr = addr, .dirty = dirty,
    };
    vp_dbg("vortexpipe: resident alloc %u bytes (%u live)", span, vps->n_resident);
    simple_mtx_unlock(&vps->resident_lock);
    *out_buf = buf;
    *out_off = (uint32_t)(p - lo);
-   *out_dirty = true;
    return addr + (uint32_t)(p - lo);
+}
+
+static inline bool
+vp_resident_page_dirty(const struct vp_resident *e, uint32_t page)
+{
+   return e->dirty[page / 32] & (1u << (page % 32));
+}
+
+bool
+vp_screen_resident_upload(struct pipe_screen *screen, vx_queue_h q,
+                          const void *host, uint32_t bytes)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   const uint8_t *p = host;
+   bool ok = true;
+   uint32_t sent = 0;
+   simple_mtx_lock(&vps->resident_lock);
+   for (unsigned i = 0; ok && i < vps->n_resident; i++) {
+      struct vp_resident *e = &vps->resident[i];
+      const uint8_t *lo = MAX2(p, e->host_base);
+      const uint8_t *hi = MIN2(p + bytes, e->host_base + e->size);
+      if (lo >= hi)
+         continue;
+      const uint32_t first = (uint32_t)(lo - e->host_base) / VP_RESIDENT_PAGE;
+      const uint32_t last = (uint32_t)(hi - e->host_base - 1) / VP_RESIDENT_PAGE;
+      /* Each run of dirty pages is one write, clipped to the entry. */
+      for (uint32_t pg = first; ok && pg <= last; ) {
+         if (!vp_resident_page_dirty(e, pg)) {
+            pg++;
+            continue;
+         }
+         uint32_t end = pg;
+         while (end + 1 <= last && vp_resident_page_dirty(e, end + 1))
+            end++;
+         const uint32_t off = pg * VP_RESIDENT_PAGE;
+         const uint32_t size = MIN2((end + 1) * VP_RESIDENT_PAGE, e->size) - off;
+         ok = vx_enqueue_write(q, e->buf, off, e->host_base + off, size,
+                               0, NULL, NULL) == VX_SUCCESS;
+         if (ok) {
+            vp_resident_mark(e, e->host_base + off, size, false);
+            sent += size;
+         }
+         pg = end + 1;
+      }
+   }
+   simple_mtx_unlock(&vps->resident_lock);
+   if (!ok)
+      mesa_loge("vortexpipe: resident upload failed");
+   else if (!sent)
+      vp_dbg("vortexpipe: resident upload skipped, %u bytes clean", bytes);
+   return ok;
 }
 
 bool
@@ -318,9 +391,11 @@ vp_screen_tex_mirror_put(struct pipe_screen *screen, const struct vp_tex_mirror 
    return true;
 }
 
-/* A destroyed resource's device mirror must go with it: the allocator is free
- * to hand the same host address to the next resource, and a surviving entry
- * would then serve that resource the previous one's device buffer. */
+/* A destroyed resource's device copies must not serve the next resource the
+ * allocator places at the same host address: its texture mirrors go, and so
+ * does a resident entry of its own range. An entry of the whole allocation it
+ * was bound into stays -- its other resources may be in flight -- with the
+ * range marked changed. */
 static void
 vp_resource_destroy(struct pipe_screen *screen, struct pipe_resource *pres)
 {
@@ -328,7 +403,28 @@ vp_resource_destroy(struct pipe_screen *screen, struct pipe_resource *pres)
    const uint8_t *base = NULL;
    uint32_t size = 0;
    if (vps->dev && vp_resource_host_range(pres, &base, &size)) {
-      vp_resident_evict_range(vps, base, size);
+      simple_mtx_lock(&vps->resident_lock);
+      for (unsigned i = 0; i < vps->n_resident; ) {
+         struct vp_resident *e = &vps->resident[i];
+         if (e->host_base >= base && e->host_base + e->size <= base + size) {
+            vx_buffer_release(e->buf);
+            free(e->dirty);
+            vps->resident[i] = vps->resident[--vps->n_resident];
+         } else {
+            vp_resident_mark(e, base, size, true);
+            i++;
+         }
+      }
+      for (unsigned i = 0; i < vps->n_tex_mirror; ) {
+         struct vp_tex_mirror *m = &vps->tex_mirror[i];
+         if (m->host_base < base + size && base < m->host_base + m->size) {
+            vx_buffer_release(m->buf);
+            vps->tex_mirror[i] = vps->tex_mirror[--vps->n_tex_mirror];
+         } else {
+            i++;
+         }
+      }
+      simple_mtx_unlock(&vps->resident_lock);
    }
    vps->lp_resource_destroy(screen, pres);
 }
@@ -455,6 +551,19 @@ vp_mem_range_cmp(const void *a, const void *b)
    return (x->host > y->host) - (x->host < y->host);
 }
 
+bool
+vp_screen_host_mapped(struct pipe_screen *screen, const void *host)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   const uint8_t *p = host;
+   bool hit = false;
+   simple_mtx_lock(&vps->mem_lock);
+   for (unsigned i = 0; i < vps->n_mem && !hit; i++)
+      hit = vps->mem[i].host && p >= vps->mem[i].host && p < vps->mem[i].host + vps->mem[i].size;
+   simple_mtx_unlock(&vps->mem_lock);
+   return hit;
+}
+
 int
 vp_screen_mem_ranges(struct pipe_screen *screen, struct vp_mem_range *out, unsigned cap)
 {
@@ -501,6 +610,7 @@ vp_screen_destroy(struct pipe_screen *screen)
    free(vps->mem);
    for (unsigned i = 0; i < vps->n_resident; i++) {
       vx_buffer_release(vps->resident[i].buf);
+      free(vps->resident[i].dirty);
    }
    free(vps->resident);
    for (unsigned i = 0; i < vps->n_tex_mirror; i++) {
@@ -557,8 +667,6 @@ static char *
 vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
 {
    struct vp_screen *vps = vp_reg_get(screen);
-   if (vps && vps->has_rtu)
-      vp_nir_lower_ray_tracing_to_rtu(nir);
 
    /* Vortex emits one flat kernel. The ray-tracing megashader (RTU or software
     * traversal) keeps each pipeline stage (raygen, closest-hit, miss, ...) as a
@@ -579,6 +687,10 @@ vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
       NIR_PASS(_, nir, nir_opt_copy_prop_vars);
       nir_remove_non_entrypoints(nir);
    }
+   /* After inlining, so a ray query inside a ray-tracing stage function is in
+    * the entrypoint the lowering walks. */
+   if (vps && vps->has_rtu)
+      vp_nir_lower_ray_tracing_to_rtu(nir);
    /* The megashader keeps its shader-call stack, hit attributes and payload in
     * scratch; promote indexable scratch to SSA/vars where possible (after
     * inlining, so callee scratch is covered) to keep the shader on device. */
@@ -604,6 +716,19 @@ vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
         nir->info.stage == MESA_SHADER_FRAGMENT)) {
       dev = nir_shader_clone(NULL, nir);
       lp_build_opt_nir(dev, vps->hw_num_threads);
+      /* llvmpipe builds quad ops and rotates in its own LLVM; the device path
+       * takes them as the shuffles it already emits. */
+      const nir_lower_subgroups_options sg = {
+         .subgroup_size = vps->hw_num_threads,
+         .ballot_bit_size = 32,
+         .ballot_components = 1,
+         .lower_to_scalar = true,
+         .lower_quad = true,
+         .lower_quad_vote = true,
+         .lower_rotate_to_shuffle = true,
+         .lower_rotate_clustered_to_shuffle = true,
+      };
+      NIR_PASS(_, dev, nir_lower_subgroups, &sg);
    }
 
    char *err = vps->lp_finalize_nir(screen, nir);
@@ -1006,10 +1131,15 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vps->has_raster = (isa & VX_ISA_EXT_RASTER) != 0;
          vps->has_om     = (isa & VX_ISA_EXT_OM)     != 0;
          vps->has_rtu    = (isa & VX_ISA_EXT_RTU)    != 0;
+         const bool zacas = (isa & VX_ISA_EXT_ZACAS) != 0;
+         vp_compile_set_zacas(zacas);
+         if (!zacas)
+            mesa_logw("vortexpipe: the device has no Zacas; a compare-and-swap run by "
+                      "more than one lane is unreliable");
          vp_dbg("vortexpipe: caps: threads=%u, warps=%u, max_block=%u, "
-                "tex=%d, raster=%d, om=%d, rtu=%d",
+                "tex=%d, raster=%d, om=%d, rtu=%d, zacas=%d",
                 vps->hw_num_threads, vps->hw_num_warps, vps->hw_max_block_size,
-                vps->has_tex, vps->has_raster, vps->has_om, vps->has_rtu);
+                vps->has_tex, vps->has_raster, vps->has_om, vps->has_rtu, zacas);
       } else {
          mesa_logw("vortexpipe: failed to query device caps; treating as bare");
          /* Leave caps fields zero — every cap-gated path then refuses. */
@@ -1077,6 +1207,13 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
        * "the only subgroup size is NT". */
       caps->subgroup_sizes = vps->hw_num_threads;
       caps->max_subgroups  = vps->hw_num_warps;
+
+      /* A workgroup's shared memory is the core's local memory, so
+       * maxComputeSharedMemorySize cannot promise more than the core has. */
+      uint64_t lmem = 0;
+      if (vx_device_query(vps->dev, VX_CAPS_LOCAL_MEM_SIZE, &lmem) == VX_SUCCESS && lmem &&
+          caps->max_local_size > lmem)
+         caps->max_local_size = (unsigned)lmem;
    }
 
    /* Tell the lavapipe frontend to leave Vulkan ray queries intact for

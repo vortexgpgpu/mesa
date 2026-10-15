@@ -128,6 +128,10 @@ struct vp_screen {
    void (*lp_unmap_memory)(struct pipe_screen *, struct pipe_memory_allocation *);
 };
 
+/* Dirt is tracked in pages of this many bytes, so a request uploads only the
+ * part of an entry it reaches that the host has changed. */
+#define VP_RESIDENT_PAGE 4096u
+
 /* One host allocation's device-resident mirror. `host_base`/`size` describe the
  * host range it stands for, so a descriptor pointing anywhere inside that range
  * resolves to this entry at the matching offset. */
@@ -136,11 +140,11 @@ struct vp_resident {
    uint32_t       size;
    vx_buffer_h    buf;
    uint64_t       dev_addr;
-   /* Whether the host bytes have changed since the device copy was last
-    * written. Starts true and is cleared only by a completed upload, so every
-    * path that has not been taught to invalidate errs towards re-uploading
-    * rather than towards serving stale data. */
-   bool           dirty;
+   /* One bit per VP_RESIDENT_PAGE: the host bytes have changed since that
+    * page of the device copy was last written. Starts all set and is cleared
+    * only by an upload, so every path that has not been taught to invalidate
+    * errs towards re-uploading rather than towards serving stale data. */
+   uint32_t      *dirty;
 };
 
 /* One sampled texture's device copy: the whole mip chain (and every layer),
@@ -216,15 +220,24 @@ struct vp_mem_range {
 int vp_screen_mem_ranges(struct pipe_screen *screen, struct vp_mem_range *out,
                          unsigned cap);
 
+/* Does `host` lie in a mapped device-memory allocation? */
+bool vp_screen_host_mapped(struct pipe_screen *screen, const void *host);
+
+/* The device copy of the host range [host, host+bytes): its resident buffer
+ * (borrowed from the screen) and the range's offset in it. A range inside a
+ * mapped device-memory allocation resolves to that whole allocation's entry, so
+ * two ranges of one allocation share one device copy and resolving one never
+ * releases a buffer another was handed. */
 uint64_t vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
                                  uint32_t bytes, vx_buffer_h *out_buf,
-                                 uint32_t *out_off, bool *out_dirty);
+                                 uint32_t *out_off);
 
-/* Record that the device copy of `bytes` at `host` now matches the host bytes.
- * Called after an upload completes, never before -- a range marked clean that
- * was not actually written is served stale on the next dispatch. */
-void vp_screen_resident_clean(struct pipe_screen *screen, const void *host,
-                              uint32_t bytes);
+/* Enqueue on `q` the upload of every page of [host, host+bytes) the host has
+ * changed since its device copy was written, and record those pages clean. The
+ * host bytes are read when the queue runs them. */
+bool vp_screen_resident_upload(struct pipe_screen *screen, vx_queue_h q,
+                               const void *host, uint32_t bytes);
+
 
 /* Mark every resident range overlapping [host, host+bytes) as needing a fresh
  * upload. */
@@ -340,8 +353,11 @@ struct vp_cso {
     * dispatch builds a texture heap from each bound set's blob and the kernel
     * links the SW sampler. */
    bool            bindless_tex;
-   /* The kernel dereferences buffer device addresses (global memory). */
-   bool            uses_global;
+   /* The shader translates host addresses at run time (vp_nir_uses_addr_table). */
+   bool            uses_addr_table;
+   /* It reaches a format-less image through a run-time index, whose format the
+    * launch carries in the slot sideband (vp_nir_typeless_indexed). */
+   bool            typeless_indexed;
    /* Fragment texture descriptor locations, per TEX stage (tex_desc_cbuf/
     * tex_desc_offset): the (cbuf_index, byte offset) of each sampled image's
     * lp_descriptor within its descriptor-set blob, from the tex instruction's
@@ -364,6 +380,17 @@ struct vp_cso {
    bool     vs_uses_tex;
    unsigned tex_desc_cbuf[VX_TEX_STAGE_COUNT];
    unsigned tex_desc_offset[VX_TEX_STAGE_COUNT];
+   /* Each TEX stage's sampler descriptor: its texture's own unless the op
+    * samples through a separate sampler. */
+   unsigned tex_smp_cbuf[VX_TEX_STAGE_COUNT];
+   unsigned tex_smp_offset[VX_TEX_STAGE_COUNT];
+   /* Every stage: the (texture, separate sampler) pairs its bindless ops
+    * sample (vp_nir_tex_pairs, in the translator's order); the draw or
+    * dispatch builds one sampler descriptor per pair. */
+   struct vp_tex_pair tex_pairs[VP_MAX_TEX_PAIRS];
+   unsigned num_tex_pairs;
+   struct vp_tex_partner tex_partners[VP_MAX_TEX_PARTNERS];
+   unsigned num_tex_partners;
    /* Residency: the vxbin loaded onto the device once and reused across
     * draws (compile-once + upload-resident-once — no per-draw module reload,
     * no /tmp round-trip). Lazily loaded by vp_raster_draw, released on delete.
@@ -510,6 +537,11 @@ struct vp_tex_view {
     * texture record (base, size, levels, first-layer offset). */
    void                 *functions;
    struct lp_jit_texture jit;
+   uint64_t              handle;    /* the texture handle it was captured from */
+   /* Its storage lay in a mapped device-memory allocation when captured; once
+    * that allocation is freed the view may only sit in a descriptor no shader
+    * uses, and is never read. */
+   bool                  backed;
 };
 
 /* Captured vertex-input layout. The VS kernel fetches one thread's
@@ -881,6 +913,14 @@ struct vp_context {
    uint64_t (*lp_create_texture_handle)(struct pipe_context *,
                                         struct pipe_sampler_view *,
                                         const struct pipe_sampler_state *);
+   void     (*lp_delete_texture_handle)(struct pipe_context *, uint64_t);
+   uint64_t (*lp_create_image_handle)(struct pipe_context *,
+                                      const struct pipe_image_view *);
+   /* The function tables of every image handle llvmpipe made: a descriptor
+    * holding one of these, or a captured view's, is an image's, so its
+    * function-table pointer may be followed for the view's format. */
+   const void **image_functions;
+   unsigned     n_image_functions, image_functions_cap;
    /* Vertex input: the bound vertex-elements layout + vertex buffers,
     * so the VS kernel can fetch per-vertex attributes from device
     * memory (see vp_launch_vs / the VS load_input path). */
