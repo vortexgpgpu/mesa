@@ -3538,6 +3538,85 @@ emit_tex_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef lod)
    return LLVMBuildCall2(t->b, fnty, ia, a, 3, "texel");
 }
 
+/* vx_tex_cmp: a depth-compare sample on the op's TEX stage (custom-1 funct3=1,
+ * R4-type, the stage in funct2). rs1/rs2 carry the S.23 coordinates with the
+ * layer, level and lane filter above them, rs3 the f32 reference; rd returns the
+ * filtered 0/1 result as an f32. */
+static LLVMValueRef
+emit_tex_cmp_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef ref)
+{
+   static_assert(VX_TEX_STAGE_COUNT == 2, "one encoding per TEX stage");
+   static const char *const insn[VX_TEX_STAGE_COUNT] = {
+      ".insn r4 43, 1, 0, $0, $1, $2, $3",
+      ".insn r4 43, 1, 1, $0, $1, $2, $3",
+   };
+   const char *s = insn[t->tex_stage];
+   LLVMTypeRef args[3] = { t->i32, t->i32, t->i32 };
+   LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 3, false);
+   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), "=r,r,r,r", 8,
+                                      /*HasSideEffects*/ true,
+                                      /*IsAlignStack*/ false,
+                                      LLVMInlineAsmDialectATT,
+                                      /*CanThrow*/ false);
+   LLVMValueRef a[3] = { u, v, ref };
+   return LLVMBuildCall2(t->b, fnty, ia, a, 3, "cmp");
+}
+
+/* A shadow sample on the TEX unit, as tex_shadow_sw computes it: one compare at
+ * the resolved level, or under a mip-linear filter the two bracketing levels
+ * blended by the LOD fraction. `lod` is the integer level, or the Q(LOD_FRAC)
+ * LOD under mip-linear, exactly as the software entry takes it. */
+static LLVMValueRef
+emit_tex_shadow_hw(struct vp_tr *t, LLVMValueRef ux, LLVMValueRef vx, LLVMValueRef layer,
+                   LLVMValueRef ref, LLVMValueRef lod, LLVMValueRef filter)
+{
+   LLVMValueRef lo = LLVMConstInt(t->i32, (1u << VX_TEX_CMP_COORD_BITS) - 1u, false);
+   LLVMValueRef one = LLVMConstInt(t->i32, 1, false);
+   LLVMValueRef u = LLVMBuildOr(t->b, LLVMBuildAnd(t->b, ux, lo, ""),
+      LLVMBuildShl(t->b, layer, LLVMConstInt(t->i32, VX_TEX_CMP_U_LAYER_SHIFT, false), ""),
+      "cmp_u");
+   LLVMValueRef vb = LLVMBuildOr(t->b, LLVMBuildAnd(t->b, vx, lo, ""),
+      LLVMConstInt(t->i32, 1u << VX_TEX_CMP_V_LANE_FILTER, false), "");
+   vb = LLVMBuildOr(t->b, vb, LLVMBuildShl(t->b, LLVMBuildAnd(t->b, filter, one, ""),
+      LLVMConstInt(t->i32, VX_TEX_CMP_V_BILINEAR, false), ""), "cmp_v");
+   LLVMValueRef lshift = LLVMConstInt(t->i32, VX_TEX_CMP_V_LEVEL_SHIFT, false);
+   LLVMValueRef mip_linear = LLVMBuildICmp(t->b, LLVMIntNE,
+      LLVMBuildAnd(t->b, filter, LLVMConstInt(t->i32, VX_TEX_FILTER_MIP_LINEAR, false), ""),
+      LLVMConstInt(t->i32, 0, false), "mip_linear");
+   LLVMValueRef li = LLVMBuildSelect(t->b, mip_linear,
+      LLVMBuildLShr(t->b, lod, LLVMConstInt(t->i32, VX_TEX_LOD_FRAC_BITS, false), ""),
+      lod, "level");
+   LLVMValueRef r0 = LLVMBuildBitCast(t->b,
+      emit_tex_cmp_hw(t, u, LLVMBuildOr(t->b, vb, LLVMBuildShl(t->b, li, lshift, ""), ""), ref),
+      t->f32, "r0");
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_lin = LLVMAppendBasicBlockInContext(t->ctx, fn, "cmp_lin");
+   LLVMBasicBlockRef bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "cmp_merge");
+   LLVMBasicBlockRef bb_one = LLVMGetInsertBlock(t->b);
+   LLVMBuildCondBr(t->b, mip_linear, bb_lin, bb_mg);
+   LLVMPositionBuilderAtEnd(t->b, bb_lin);
+   LLVMValueRef lmax = LLVMConstInt(t->i32, VX_TEX_LOD_MAX, false);
+   LLVMValueRef lj = LLVMBuildAdd(t->b, li, one, "");
+   lj = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntULT, lj, lmax, ""), lj, lmax, "level1");
+   LLVMValueRef r1 = LLVMBuildBitCast(t->b,
+      emit_tex_cmp_hw(t, u, LLVMBuildOr(t->b, vb, LLVMBuildShl(t->b, lj, lshift, ""), ""), ref),
+      t->f32, "r1");
+   LLVMValueRef frac = LLVMBuildFMul(t->b, LLVMBuildUIToFP(t->b,
+      LLVMBuildAnd(t->b, lod, LLVMConstInt(t->i32, (1u << VX_TEX_LOD_FRAC_BITS) - 1u, false), ""),
+      t->f32, ""), LLVMConstReal(t->f32, 1.0 / (double)(1u << VX_TEX_LOD_FRAC_BITS)), "frac");
+   LLVMValueRef blend = LLVMBuildFAdd(t->b,
+      LLVMBuildFMul(t->b, r0, LLVMBuildFSub(t->b, LLVMConstReal(t->f32, 1.0), frac, ""), ""),
+      LLVMBuildFMul(t->b, r1, frac, ""), "blend");
+   LLVMBasicBlockRef bb_lin_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_mg);
+   LLVMPositionBuilderAtEnd(t->b, bb_mg);
+   LLVMValueRef res = LLVMBuildPhi(t->b, t->f32, "shadow_hw");
+   LLVMValueRef iv[2] = { r0, blend };
+   LLVMBasicBlockRef ib[2] = { bb_one, bb_lin_end };
+   LLVMAddIncoming(res, iv, ib, 2);
+   return LLVMBuildBitCast(t->b, res, t->i32, "");
+}
+
 static LLVMValueRef emit_tex_filter_word(struct vp_tr *t);
 static LLVMValueRef emit_tex_swizzle_word(struct vp_tr *t);
 static int vp_desc_addr_offset(nir_def *def, unsigned *cbuf_index);
@@ -4835,13 +4914,99 @@ emit_tex_sw_arm(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa, LLVMVal
    return emit_tex_sw_f32(t, ux, vx, lod, filter);
 }
 
+/* An array layer clamped to the view's last, as the API defines it; the
+ * descriptor's depth field carries the layer (or cube) count. */
+static LLVMValueRef
+emit_tex_clamp_layer(struct vp_tr *t, LLVMValueRef layer)
+{
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef od = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, depth), false);
+   LLVMValueRef nl = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &od, 1, ""), "layers");
+   LLVMValueRef last = LLVMBuildSub(t->b, nl, LLVMConstInt(t->i32, 1, false), "");
+   return LLVMBuildSelect(t->b,
+      LLVMBuildAnd(t->b, LLVMBuildICmp(t->b, LLVMIntNE, nl, zero, ""),
+                   LLVMBuildICmp(t->b, LLVMIntUGT, layer, last, ""), ""),
+      last, layer, "clamped_layer");
+}
+
+/* A shadow op's result to every component of its def. */
+static void
+emit_tex_shadow_store(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef res)
+{
+   for (unsigned c = 0; c < tex->def.num_components && c < 4; c++)
+      ssa_set(t, tex->def.index, c, res);
+}
+
+/* Whether a shadow op samples in software rather than on the TEX unit's compare
+ * stage: the unit compares D16, D24 and D32F texels, and its layer field holds
+ * VX_TEX_CMP_LAYER_BITS. */
+static LLVMValueRef
+emit_tex_shadow_use_sw(struct vp_tr *t, LLVMValueRef layer)
+{
+   LLVMValueRef of = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, format), false);
+   LLVMValueRef fmt = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &of, 1, ""), "tfmt");
+   LLVMValueRef depth = LLVMBuildOr(t->b,
+      LLVMBuildICmp(t->b, LLVMIntEQ, fmt, LLVMConstInt(t->i32, VX_TEX_FORMAT_D16, false), ""),
+      LLVMBuildOr(t->b,
+         LLVMBuildICmp(t->b, LLVMIntEQ, fmt, LLVMConstInt(t->i32, VX_TEX_FORMAT_D24, false), ""),
+         LLVMBuildICmp(t->b, LLVMIntEQ, fmt, LLVMConstInt(t->i32, VX_TEX_FORMAT_D32F, false), ""),
+         ""), "depth_fmt");
+   LLVMValueRef fits = LLVMBuildICmp(t->b, LLVMIntULT, layer,
+      LLVMConstInt(t->i32, 1u << VX_TEX_CMP_LAYER_BITS, false), "layer_fits");
+   return LLVMBuildNot(t->b, LLVMBuildAnd(t->b, depth, fits, ""), "shadow_sw");
+}
+
+/* Open a shadow op's choice of arm: branch on emit_tex_shadow_use_sw and leave
+ * the builder in the software arm; emit_tex_shadow_arms_end closes it. */
+struct vp_shadow_arms {
+   LLVMBasicBlockRef hw, mg;
+};
+
+static struct vp_shadow_arms
+emit_tex_shadow_arms_begin(struct vp_tr *t, LLVMValueRef layer)
+{
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_sw = LLVMAppendBasicBlockInContext(t->ctx, fn, "shadow_sw");
+   struct vp_shadow_arms a = {
+      LLVMAppendBasicBlockInContext(t->ctx, fn, "shadow_hw"),
+      LLVMAppendBasicBlockInContext(t->ctx, fn, "shadow_merge"),
+   };
+   LLVMBuildCondBr(t->b, emit_tex_shadow_use_sw(t, layer), bb_sw, a.hw);
+   LLVMPositionBuilderAtEnd(t->b, bb_sw);
+   return a;
+}
+
+/* Close the choice: `sw` is the software arm's result, built since the begin;
+ * the unit's compare runs in the other arm. */
+static void
+emit_tex_shadow_arms_end(struct vp_tr *t, nir_tex_instr *tex, struct vp_shadow_arms a,
+                         LLVMValueRef sw, LLVMValueRef ux, LLVMValueRef vx,
+                         LLVMValueRef layer, LLVMValueRef ref, LLVMValueRef lod,
+                         LLVMValueRef filter)
+{
+   LLVMBasicBlockRef sw_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, a.mg);
+   LLVMPositionBuilderAtEnd(t->b, a.hw);
+   LLVMValueRef hw = emit_tex_shadow_hw(t, ux, vx, layer, ref, lod, filter);
+   LLVMBasicBlockRef hw_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, a.mg);
+   LLVMPositionBuilderAtEnd(t->b, a.mg);
+   LLVMValueRef res = LLVMBuildPhi(t->b, t->i32, "shadow");
+   LLVMValueRef iv[2] = { sw, hw };
+   LLVMBasicBlockRef ib[2] = { sw_end, hw_end };
+   LLVMAddIncoming(res, iv, ib, 2);
+   emit_tex_shadow_store(t, tex, res);
+}
+
 /* sampler2DShadow: gfx_tex_shadow_sw(&texstate[0], x, y, ref_bits, filter) --
  * sample the depth texture at (x,y), compare each tap against ref with the
  * descriptor's compare_func, and return the 0..1 result as a float bit-pattern
  * (0/1 point, PCF fraction for a bilinear sampler). The result is a scalar float,
- * so write it directly to every def component (bypassing the ARGB unpack). */
-static void
-emit_tex_shadow(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x, LLVMValueRef y,
+ * which emit_tex_shadow_store writes to every def component. */
+static LLVMValueRef
+emit_tex_shadow(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y,
                 LLVMValueRef ref_bits, LLVMValueRef lod, LLVMValueRef filter)
 {
    LLVMTypeRef params[6] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32 };
@@ -4850,15 +5015,13 @@ emit_tex_shadow(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x, LLVMValueRe
    if (!fn)
       fn = LLVMAddFunction(t->mod, "gfx_tex_shadow_sw", fty);
    LLVMValueRef a[6] = { t->fs_texstate, x, y, ref_bits, filter, lod };
-   LLVMValueRef res = LLVMBuildCall2(t->b, fty, fn, a, 6, "shadow");
-   for (unsigned c = 0; c < tex->def.num_components && c < 4; c++)
-      ssa_set(t, tex->def.index, c, res);
+   return LLVMBuildCall2(t->b, fty, fn, a, 6, "shadow");
 }
 
 /* sampler2DArrayShadow: like emit_tex_shadow, but the integer `layer` selects the
  * array slice before the depth compare (gfx_tex_shadow_array_sw). */
-static void
-emit_tex_shadow_array(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x,
+static LLVMValueRef
+emit_tex_shadow_array(struct vp_tr *t, LLVMValueRef x,
                       LLVMValueRef y, LLVMValueRef layer, LLVMValueRef ref_bits,
                       LLVMValueRef lod, LLVMValueRef filter)
 {
@@ -4869,15 +5032,13 @@ emit_tex_shadow_array(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x,
       fn = LLVMAddFunction(t->mod, "gfx_tex_shadow_array_sw", fty);
    LLVMValueRef a[7] = { t->fs_texstate, x, y, layer, ref_bits,
                          filter, lod };
-   LLVMValueRef res = LLVMBuildCall2(t->b, fty, fn, a, 7, "shadowarray");
-   for (unsigned c = 0; c < tex->def.num_components && c < 4; c++)
-      ssa_set(t, tex->def.index, c, res);
+   return LLVMBuildCall2(t->b, fty, fn, a, 7, "shadowarray");
 }
 
 /* samplerCubeShadow: the (sc,tc,rc) direction picks the face + projects; compare
  * against ref at that face's slice (gfx_tex_shadow_cube_sw). */
-static void
-emit_tex_shadow_cube(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc,
+static LLVMValueRef
+emit_tex_shadow_cube(struct vp_tr *t, LLVMValueRef sc,
                      LLVMValueRef tc, LLVMValueRef rc, LLVMValueRef ref_bits,
                      LLVMValueRef lod, LLVMValueRef filter)
 {
@@ -4888,15 +5049,13 @@ emit_tex_shadow_cube(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc,
       fn = LLVMAddFunction(t->mod, "gfx_tex_shadow_cube_sw", fty);
    LLVMValueRef a[7] = { t->fs_texstate, sc, tc, rc, ref_bits,
                          filter, lod };
-   LLVMValueRef res = LLVMBuildCall2(t->b, fty, fn, a, 7, "shadowcube");
-   for (unsigned c = 0; c < tex->def.num_components && c < 4; c++)
-      ssa_set(t, tex->def.index, c, res);
+   return LLVMBuildCall2(t->b, fty, fn, a, 7, "shadowcube");
 }
 
 /* samplerCubeArrayShadow: array_index selects the cube, (sc,tc,rc) the face;
  * compare against ref at slice array_index*6 + face. */
-static void
-emit_tex_shadow_cube_array(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc,
+static LLVMValueRef
+emit_tex_shadow_cube_array(struct vp_tr *t, LLVMValueRef sc,
                            LLVMValueRef tc, LLVMValueRef rc, LLVMValueRef array_index,
                            LLVMValueRef ref_bits, LLVMValueRef lod, LLVMValueRef filter)
 {
@@ -4908,9 +5067,7 @@ emit_tex_shadow_cube_array(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc,
       fn = LLVMAddFunction(t->mod, "gfx_tex_shadow_cube_array_sw", fty);
    LLVMValueRef a[8] = { t->fs_texstate, sc, tc, rc, array_index, ref_bits,
                          filter, lod };
-   LLVMValueRef res = LLVMBuildCall2(t->b, fty, fn, a, 8, "shadowcubearray");
-   for (unsigned c = 0; c < tex->def.num_components && c < 4; c++)
-      ssa_set(t, tex->def.index, c, res);
+   return LLVMBuildCall2(t->b, fty, fn, a, 8, "shadowcubearray");
 }
 
 /* sampler2DArray: gfx_tex_sample_array_sw(&texstate[0], x, y, layer, lod) -- sample
@@ -5330,7 +5487,16 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
       LLVMValueRef ux = emit_tex_coord_fx(t, uf, 0);
       LLVMValueRef vx = emit_tex_coord_fx(t, vf, 1);
       emit_tex_resolve_lod_for(t, tex, coord_ssa, lod_int, bias_q8, &r_lod, &r_filter);
-      emit_tex_shadow_array(t, tex, ux, vx, layer, ref, r_lod, r_filter);
+      layer = emit_tex_clamp_layer(t, layer);
+      if (t->sw_tex || off_x || off_y) {
+         emit_tex_shadow_store(t, tex,
+            emit_tex_shadow_array(t, ux, vx, layer, ref, r_lod, r_filter));
+         return;
+      }
+      struct vp_shadow_arms arms = emit_tex_shadow_arms_begin(t, layer);
+      emit_tex_shadow_arms_end(t, tex, arms,
+         emit_tex_shadow_array(t, ux, vx, layer, ref, r_lod, r_filter),
+         ux, vx, layer, ref, r_lod, r_filter);
       return;
    }
 
@@ -5349,7 +5515,21 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
       idx = LLVMBuildSelect(t->b,
          LLVMBuildICmp(t->b, LLVMIntSLT, idx, zero, ""), zero, idx, "");
       emit_tex_resolve_lod_for(t, tex, coord_ssa, lod_int, bias_q8, &r_lod, &r_filter);
-      emit_tex_shadow_cube_array(t, tex, sc, tc, rc, idx, cmp, r_lod, r_filter);
+      if (t->sw_tex) {
+         emit_tex_shadow_store(t, tex,
+            emit_tex_shadow_cube_array(t, sc, tc, rc, idx, cmp, r_lod, r_filter));
+         return;
+      }
+      /* The unit reads the face the shader selects, as the colour cube arm. */
+      LLVMValueRef fu, fv, face;
+      emit_cube_face_fx(t, sc, tc, rc, &fu, &fv, &face);
+      LLVMValueRef layer = LLVMBuildAdd(t->b,
+         LLVMBuildMul(t->b, emit_tex_clamp_layer(t, idx), LLVMConstInt(t->i32, 6, false), ""),
+         face, "cube_layer");
+      struct vp_shadow_arms arms = emit_tex_shadow_arms_begin(t, layer);
+      emit_tex_shadow_arms_end(t, tex, arms,
+         emit_tex_shadow_cube_array(t, sc, tc, rc, idx, cmp, r_lod, r_filter),
+         fu, fv, layer, cmp, r_lod, r_filter);
       return;
    }
 
@@ -5363,7 +5543,17 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
       LLVMValueRef tc = LLVMBuildBitCast(t->b, v, t->f32, "tc");
       LLVMValueRef rc = LLVMBuildBitCast(t->b, ssa_get(t, coord_ssa, 2), t->f32, "rc");
       emit_tex_resolve_lod_for(t, tex, coord_ssa, lod_int, bias_q8, &r_lod, &r_filter);
-      emit_tex_shadow_cube(t, tex, sc, tc, rc, ref, r_lod, r_filter);
+      if (t->sw_tex) {
+         emit_tex_shadow_store(t, tex,
+            emit_tex_shadow_cube(t, sc, tc, rc, ref, r_lod, r_filter));
+         return;
+      }
+      LLVMValueRef fu, fv, face;
+      emit_cube_face_fx(t, sc, tc, rc, &fu, &fv, &face);
+      struct vp_shadow_arms arms = emit_tex_shadow_arms_begin(t, face);
+      emit_tex_shadow_arms_end(t, tex, arms,
+         emit_tex_shadow_cube(t, sc, tc, rc, ref, r_lod, r_filter),
+         fu, fv, face, ref, r_lod, r_filter);
       return;
    }
 
@@ -5379,7 +5569,15 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
       LLVMValueRef ux = emit_tex_coord_fx(t, uf, 0);
       LLVMValueRef vx = emit_tex_coord_fx(t, vf, 1);
       emit_tex_resolve_lod_for(t, tex, coord_ssa, lod_int, bias_q8, &r_lod, &r_filter);
-      emit_tex_shadow(t, tex, ux, vx, ref, r_lod, r_filter);
+      if (t->sw_tex || off_x || off_y) {
+         emit_tex_shadow_store(t, tex, emit_tex_shadow(t, ux, vx, ref, r_lod, r_filter));
+         return;
+      }
+      LLVMValueRef layer0 = LLVMConstInt(t->i32, 0, false);
+      struct vp_shadow_arms arms = emit_tex_shadow_arms_begin(t, layer0);
+      emit_tex_shadow_arms_end(t, tex, arms,
+         emit_tex_shadow(t, ux, vx, ref, r_lod, r_filter),
+         ux, vx, layer0, ref, r_lod, r_filter);
       return;
    }
 

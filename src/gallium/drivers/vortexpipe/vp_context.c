@@ -947,7 +947,7 @@ vp_fs_color_written(struct nir_shader *nir)
 }
 
 /* True if the fragment shader uses a texture op that always samples in software
- * (texelFetch, sampler2DShadow, cube gathers). Such an FS is flagged sw_tex, so
+ * (texelFetch, gathers that compare or cross cube faces). Such an FS is flagged sw_tex, so
  * the draw path skips programming the TEX unit for it. */
 static bool
 vp_fs_uses_sw_texop(struct nir_shader *nir)
@@ -968,7 +968,10 @@ vp_fs_uses_sw_texop(struct nir_shader *nir)
              * a cube gather crosses faces and stays in software. */
             const bool sw_gather = tex->op == nir_texop_tg4 &&
                                    tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
-            if (tex->is_shadow || (tex->is_array && !unit_array) || sw_gather ||
+            /* A depth compare picks the unit's compare stage or software per
+             * descriptor; a compare gather has no unit form. */
+            const bool sw_shadow = tex->is_shadow && tex->op == nir_texop_tg4;
+            if (sw_shadow || (tex->is_array && !unit_array) || sw_gather ||
                 tex->sampler_dim == GLSL_SAMPLER_DIM_3D ||
                 tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms)
                return true;

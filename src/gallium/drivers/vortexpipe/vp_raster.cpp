@@ -1843,22 +1843,29 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       }
 
       /* TEX unit, one DCR bank per stage the FS samples: the texels are
-       * residency-cached at tex_dev[s] (A8R8G8B8 for the FF formats this path
-       * serves). SW-textured draws (sw_tex) skip the FF TEX config -- the FS
+       * residency-cached at tex_dev[s] -- A8R8G8B8 for the FF colour formats this
+       * path serves, raw depth for the D16/D24/D32F views its compare stage
+       * reads. SW-textured draws (sw_tex) skip the FF TEX config -- the FS
        * samples in software from the resident descriptors (argblk[1]). */
       for (uint32_t s = 0; s < num_tex && !sw_tex; ++s) {
          const struct vp_tex_params *ts = &tex[s];
+         const bool depth = ts->format == VX_TEX_FORMAT_D16 ||
+                            ts->format == VX_TEX_FORMAT_D24 ||
+                            ts->format == VX_TEX_FORMAT_D32F;
          DCRW(VX_DCR_TEX_STAGE,        s);
          DCRW(VX_DCR_TEX_DIM,          (ts->height << 16) | ts->width);
-         DCRW(VX_DCR_TEX_FORMAT,       VX_TEX_FORMAT_A8R8G8B8);
-         DCRW(VX_DCR_TEX_FILTER,       ts->filter | (ts->reduction << VX_TEX_FILTER_REDUCTION_SHIFT));
+         DCRW(VX_DCR_TEX_FORMAT,       depth ? ts->format : (uint32_t)VX_TEX_FORMAT_A8R8G8B8);
+         DCRW(VX_DCR_TEX_FILTER,       ts->filter | (ts->reduction << VX_TEX_FILTER_REDUCTION_SHIFT) |
+                                       ((ts->compare_func & ((1u << VX_TEX_FILTER_COMPARE_BITS) - 1u))
+                                        << VX_TEX_FILTER_COMPARE_SHIFT));
          DCRW(VX_DCR_TEX_WRAP,         (ts->wrap_v << 16) | ts->wrap_u);
          /* The colour a tap outside [0,1) resolves to under WRAP_BORDER. The
           * unit substitutes it after the format decode, so it is already in the
           * decoded ARGB8888 the blend works in. Written unconditionally: it is
           * read only for a border wrap, and a stale value under any other wrap
           * would be a state leak between draws. */
-         DCRW(VX_DCR_TEX_BORDER,       ts->border);
+         /* A depth stage's border is the depth a compare reads, as an f32. */
+         DCRW(VX_DCR_TEX_BORDER,       depth ? ts->border_t[0] : ts->border);
          /* The unit's base is 64-byte granular, while a view's first level or
           * layer can start anywhere in the resident chain: the remainder rides
           * in every level's offset, which the unit adds after the layer. */
