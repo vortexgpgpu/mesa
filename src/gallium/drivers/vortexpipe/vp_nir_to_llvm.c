@@ -4091,6 +4091,75 @@ static void
 emit_tex_resolve_lod_for(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
                          LLVMValueRef lod_bits, LLVMValueRef bias_q8,
                          LLVMValueRef *out_lod, LLVMValueRef *out_filter);
+static void
+emit_tex_resolve_lambda(struct vp_tr *t, LLVMValueRef lam_q, LLVMValueRef *out_lod,
+                        LLVMValueRef *out_filter);
+
+/* The anisotropic footprint of a 2D implicit-LOD sample, for a sampler whose
+ * maxAnisotropy is above 1: the two screen directions' gradients in texels, Pmax
+ * and Pmin their lengths, N = min(ceil(Pmax / Pmin), maxAnisotropy) probes along
+ * the longer one, and the level of Pmax / N. Returns whether the descriptor asks
+ * for it; the probes' axis comes back in S.23 normalized units. Computed before
+ * any branch, as the gradients need the whole quad. */
+static LLVMValueRef
+emit_tex_aniso(struct vp_tr *t, LLVMValueRef uf, LLVMValueRef vf, LLVMValueRef bias_q8,
+               LLVMValueRef *n_out, LLVMValueRef *du_out, LLVMValueRef *dv_out,
+               LLVMValueRef *lod_out, LLVMValueRef *filter_out)
+{
+   LLVMValueRef oa = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, aniso), false);
+   LLVMValueRef amax = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &oa, 1, ""), "aniso_max");
+   LLVMValueRef on = LLVMBuildICmp(t->b, LLVMIntUGT, amax, LLVMConstInt(t->i32, 1, false),
+                                   "aniso_on");
+   LLVMValueRef w0, h0;
+   emit_tex_mip0_dims(t, &w0, &h0);
+   LLVMValueRef wf = LLVMBuildUIToFP(t->b, w0, t->f32, ""), hf = LLVMBuildUIToFP(t->b, h0, t->f32, "");
+   LLVMValueRef bc[2] = {
+      LLVMConstInt(t->i32, (0x3c << 12) | (3 << 6) | 1, false),
+      LLVMConstInt(t->i32, (0x3c << 12) | (3 << 6) | 2, false),
+   };
+   LLVMValueRef du[2], dv[2], len2[2];
+   for (unsigned dir = 0; dir < 2; dir++) {
+      LLVMValueRef nu = LLVMBuildBitCast(t->b,
+         emit_shfl(t, 6, LLVMBuildBitCast(t->b, uf, t->i32, ""), bc[dir]), t->f32, "");
+      LLVMValueRef nv = LLVMBuildBitCast(t->b,
+         emit_shfl(t, 6, LLVMBuildBitCast(t->b, vf, t->i32, ""), bc[dir]), t->f32, "");
+      du[dir] = LLVMBuildFSub(t->b, nu, uf, "");
+      dv[dir] = LLVMBuildFSub(t->b, nv, vf, "");
+      LLVMValueRef tu = LLVMBuildFMul(t->b, du[dir], wf, "");
+      LLVMValueRef tv = LLVMBuildFMul(t->b, dv[dir], hf, "");
+      len2[dir] = LLVMBuildFAdd(t->b, LLVMBuildFMul(t->b, tu, tu, ""),
+                                LLVMBuildFMul(t->b, tv, tv, ""), "");
+   }
+   LLVMValueRef xmaj = LLVMBuildFCmp(t->b, LLVMRealOGT, len2[0], len2[1], "x_major");
+   LLVMValueRef pmax2 = emit_fsel(t, xmaj, len2[0], len2[1], "pmax2");
+   LLVMValueRef pmin2 = emit_fsel(t, xmaj, len2[1], len2[0], "pmin2");
+   /* N = 1 + #{k in [1, max) : k^2 < Pmax^2 / Pmin^2}, i.e. ceil of the ratio,
+    * capped at maxAnisotropy; a zero minor axis takes the cap. */
+   LLVMValueRef n = LLVMConstInt(t->i32, 1, false);
+   for (unsigned k = 1; k < 16; k++) {
+      LLVMValueRef kk = LLVMConstReal(t->f32, (double)(k * k));
+      LLVMValueRef more = LLVMBuildAnd(t->b,
+         LLVMBuildFCmp(t->b, LLVMRealOLT, LLVMBuildFMul(t->b, kk, pmin2, ""), pmax2, ""),
+         LLVMBuildICmp(t->b, LLVMIntUGT, amax, LLVMConstInt(t->i32, k, false), ""), "");
+      n = LLVMBuildAdd(t->b, n, LLVMBuildZExt(t->b, more, t->i32, ""), "");
+   }
+   *n_out = n;
+   LLVMValueRef lam = LLVMBuildFSub(t->b,
+      LLVMBuildFMul(t->b, emit_log2_f(t, pmax2), LLVMConstReal(t->f32, 0.5), ""),
+      emit_log2_f(t, LLVMBuildUIToFP(t->b, n, t->f32, "")), "lambda_aniso");
+   LLVMValueRef lam_q = LLVMBuildFPToSI(t->b, LLVMBuildFMul(t->b, lam,
+      LLVMConstReal(t->f32, (double)(1u << VX_TEX_LOD_FRAC_BITS)), ""), t->i32, "");
+   if (bias_q8)
+      lam_q = LLVMBuildAdd(t->b, lam_q, bias_q8, "");
+   emit_tex_resolve_lambda(t, lam_q, lod_out, filter_out);
+   LLVMValueRef scale = LLVMConstReal(t->f32, (double)(1u << VP_TEX_FXD_FRAC));
+   *du_out = LLVMBuildFPToSI(t->b,
+      LLVMBuildFMul(t->b, emit_fsel(t, xmaj, du[0], du[1], ""), scale, ""), t->i32, "aniso_du");
+   *dv_out = LLVMBuildFPToSI(t->b,
+      LLVMBuildFMul(t->b, emit_fsel(t, xmaj, dv[0], dv[1], ""), scale, ""), t->i32, "aniso_dv");
+   return on;
+}
 
 /* The level and tap for a Q(VX_TEX_LOD_FRAC_BITS) λ, implicit or explicit. The
  * Vulkan LOD pipeline adds the sampler's mipLodBias and clamps to [minLod, maxLod];
@@ -4648,7 +4717,9 @@ emit_tex_query_lod(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa)
 
 /* A cube or cube-array colour sample through the TEX unit or the software sampler,
  * per descriptor: the unit reads the face the shader selects as a layer
- * (6 * cube + face, the cube index clamped to the array). */
+ * (6 * cube + face, the cube index clamped to the array). A seamless cube with a
+ * linear tap samples in software, whose bilinear footprint crosses face edges;
+ * a nearest tap never leaves its face. */
 static void
 emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMValueRef tc,
                    LLVMValueRef rc, LLVMValueRef idx, LLVMValueRef lod, LLVMValueRef filter)
@@ -4668,7 +4739,17 @@ emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMVal
    LLVMBasicBlockRef bb_sw = LLVMAppendBasicBlockInContext(t->ctx, fn, "texc_sw");
    LLVMBasicBlockRef bb_hw = LLVMAppendBasicBlockInContext(t->ctx, fn, "texc_hw");
    LLVMBasicBlockRef bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "texc_merge");
-   LLVMBuildCondBr(t->b, emit_tex_use_sw(t), bb_sw, bb_hw);
+   LLVMValueRef fw = emit_tex_filter_word(t);
+   LLVMValueRef seamless_linear = LLVMBuildAnd(t->b,
+      LLVMBuildICmp(t->b, LLVMIntNE,
+         LLVMBuildAnd(t->b, fw, LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_SEAMLESS, false), ""),
+         zero, ""),
+      LLVMBuildICmp(t->b, LLVMIntNE,
+         LLVMBuildAnd(t->b, fw, LLVMConstInt(t->i32,
+            VX_TEX_FILTER_BILINEAR | GFX_SW_TEX_FILTER_MIN_BILINEAR, false), ""),
+         zero, ""), "seamless_linear");
+   LLVMBuildCondBr(t->b, LLVMBuildOr(t->b, emit_tex_use_sw(t), seamless_linear, ""),
+                   bb_sw, bb_hw);
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
    if (idx)
       emit_tex_cube_array(t, NULL, sc, tc, rc, idx, lod, filter);
@@ -4742,6 +4823,30 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
             off_z = ssa_get(t, tex->src[i].src.ssa->index, 2);
       } else if (tex->src[i].src_type == nir_tex_src_comparator) {
          cmp = ssa_get(t, tex->src[i].src.ssa->index, 0);
+      }
+   }
+   /* An unnormalized-coordinate sampler (1D/2D, not arrayed) takes texel
+    * coordinates: they are normalized by the level-0 dims here, so every arm
+    * below sees the usual form. It is a descriptor bit, uniform per draw. */
+   if (u && t->fs_texstate && !tex->is_array && tex->op != nir_texop_txf &&
+       tex->op != nir_texop_txs && tex->op != nir_texop_query_levels &&
+       tex->op != nir_texop_texture_samples &&
+       (tex->sampler_dim == GLSL_SAMPLER_DIM_2D || tex->sampler_dim == GLSL_SAMPLER_DIM_1D)) {
+      LLVMValueRef unnorm = LLVMBuildICmp(t->b, LLVMIntNE,
+         LLVMBuildAnd(t->b, emit_tex_filter_word(t),
+                      LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_UNNORM, false), ""),
+         LLVMConstInt(t->i32, 0, false), "unnorm");
+      LLVMValueRef w0, h0;
+      emit_tex_mip0_dims(t, &w0, &h0);
+      LLVMValueRef uf = LLVMBuildBitCast(t->b, u, t->f32, "");
+      u = LLVMBuildBitCast(t->b, emit_fsel(t, unnorm,
+         LLVMBuildFDiv(t->b, uf, LLVMBuildUIToFP(t->b, w0, t->f32, ""), ""), uf, "u_norm"),
+         t->i32, "");
+      if (v && tex->sampler_dim == GLSL_SAMPLER_DIM_2D) {
+         LLVMValueRef vf = LLVMBuildBitCast(t->b, v, t->f32, "");
+         v = LLVMBuildBitCast(t->b, emit_fsel(t, unnorm,
+            LLVMBuildFDiv(t->b, vf, LLVMBuildUIToFP(t->b, h0, t->f32, ""), ""), vf, "v_norm"),
+            t->i32, "");
       }
    }
    if (tex->op == nir_texop_query_levels) {
@@ -5131,6 +5236,14 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
    LLVMValueRef h_lod, h_filter;
    emit_tex_resolve_lod_for(t, tex, coord_ssa, lod_bits, bias_q8, &h_lod, &h_filter);
    LLVMValueRef use_sw = emit_tex_use_sw(t);
+   /* An anisotropic sampler walks its footprint in software; it is a descriptor
+    * property, so the branch below stays uniform. */
+   LLVMValueRef an_on = NULL, an_n = NULL, an_du = NULL, an_dv = NULL, an_lod = NULL, an_filter = NULL;
+   if (t->is_fs && (tex->op == nir_texop_tex || tex->op == nir_texop_txb)) {
+      an_on = emit_tex_aniso(t, uf, vf, tex->op == nir_texop_txb ? bias_q8 : NULL,
+                             &an_n, &an_du, &an_dv, &an_lod, &an_filter);
+      use_sw = LLVMBuildOr(t->b, use_sw, an_on, "");
+   }
    LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
    LLVMBasicBlockRef bb_sw = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_sw");
    LLVMBasicBlockRef bb_hw = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_hw");
@@ -5138,7 +5251,25 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
    LLVMBuildCondBr(t->b, use_sw, bb_sw, bb_hw);
 
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
-   LLVMValueRef texel_sw = emit_tex_sw_f32(t, ux, vx, h_lod, h_filter);
+   LLVMValueRef texel_sw = tex_f32_scratch(t);
+   if (an_on) {
+      LLVMBasicBlockRef bb_an = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_aniso");
+      LLVMBasicBlockRef bb_iso = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_iso");
+      LLVMBuildCondBr(t->b, an_on, bb_an, bb_iso);
+      LLVMPositionBuilderAtEnd(t->b, bb_an);
+      LLVMTypeRef params[10] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->i32,
+                                 t->i32, t->i32, t->ptr };
+      LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 10, false);
+      LLVMValueRef afn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_aniso_f32");
+      if (!afn)
+         afn = LLVMAddFunction(t->mod, "gfx_tex_sample_aniso_f32", fty);
+      LLVMValueRef a[10] = { t->fs_texstate, ux, vx, an_du, an_dv, an_n,
+                             LLVMConstInt(t->i32, 0, false), an_lod, an_filter, texel_sw };
+      LLVMBuildCall2(t->b, fty, afn, a, 10, "");
+      LLVMBuildBr(t->b, bb_mg);
+      LLVMPositionBuilderAtEnd(t->b, bb_iso);
+   }
+   emit_tex_sw_f32(t, ux, vx, h_lod, h_filter);
    LLVMBuildBr(t->b, bb_mg);
 
    LLVMPositionBuilderAtEnd(t->b, bb_hw);

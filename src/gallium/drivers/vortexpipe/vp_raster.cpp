@@ -139,9 +139,14 @@ vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev, const struct vp_tex_pa
       | (tex->min_filter == VX_TEX_FILTER_BILINEAR ? GFX_SW_TEX_FILTER_MIN_BILINEAR : 0u)
       | (tex->mip_linear ? VX_TEX_FILTER_MIP_LINEAR : 0u)
       | (tex->mip_enable ? GFX_SW_TEX_FILTER_MIP_ENABLE : 0u)
-      | (ts->format > (uint32_t)VX_TEX_FORMAT_FF_MAX ? GFX_SW_TEX_FILTER_EXT_FORMAT : 0u);
+      | (ts->format > (uint32_t)VX_TEX_FORMAT_FF_MAX ? GFX_SW_TEX_FILTER_EXT_FORMAT : 0u)
+      | (tex->reduction << VX_TEX_FILTER_REDUCTION_SHIFT)
+      | (tex->unnormalized ? GFX_SW_TEX_FILTER_UNNORM : 0u)
+      | (tex->seamless ? GFX_SW_TEX_FILTER_SEAMLESS : 0u);
    ts->wrap   = (tex->wrap_v << 16) | tex->wrap_u;
    ts->border = tex->border;
+   memcpy(ts->border_t, tex->border_t, sizeof ts->border_t);
+   ts->aniso = tex->aniso;
    ts->width  = tex->width;
    ts->height = tex->height;
 }
@@ -1843,7 +1848,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          DCRW(VX_DCR_TEX_STAGE,        s);
          DCRW(VX_DCR_TEX_DIM,          (ts->height << 16) | ts->width);
          DCRW(VX_DCR_TEX_FORMAT,       VX_TEX_FORMAT_A8R8G8B8);
-         DCRW(VX_DCR_TEX_FILTER,       ts->filter);
+         DCRW(VX_DCR_TEX_FILTER,       ts->filter | (ts->reduction << VX_TEX_FILTER_REDUCTION_SHIFT));
          DCRW(VX_DCR_TEX_WRAP,         (ts->wrap_v << 16) | ts->wrap_u);
          /* The colour a tap outside [0,1) resolves to under WRAP_BORDER. The
           * unit substitutes it after the format decode, so it is already in the

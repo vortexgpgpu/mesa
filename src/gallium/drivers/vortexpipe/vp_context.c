@@ -1222,6 +1222,7 @@ vp_vx_wrap(unsigned w)
    case PIPE_TEX_WRAP_REPEAT:          return VX_TEX_WRAP_REPEAT;
    case PIPE_TEX_WRAP_MIRROR_REPEAT:   return VX_TEX_WRAP_MIRROR;
    case PIPE_TEX_WRAP_CLAMP_TO_BORDER: return VX_TEX_WRAP_BORDER;
+   case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE: return VX_TEX_WRAP_MIRROR_CLAMP;
    default:                            return VX_TEX_WRAP_CLAMP;
    }
 }
@@ -1239,12 +1240,12 @@ vp_vx_border_rgba(const float rgba[4])
       float f = rgba[i];
       c[i] = f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
    }
-   /* Channel order matches what the fragment shader packs: red in the low
-    * byte, alpha in the high one. */
+   /* The order of a decoded texel, which the border tap replaces: alpha in the
+    * high byte, then red, green and blue. */
    return ((uint32_t)(c[3] * 255.0f + 0.5f) << 24)
-        | ((uint32_t)(c[2] * 255.0f + 0.5f) << 16)
+        | ((uint32_t)(c[0] * 255.0f + 0.5f) << 16)
         | ((uint32_t)(c[1] * 255.0f + 0.5f) << 8)
-        |  (uint32_t)(c[0] * 255.0f + 0.5f);
+        |  (uint32_t)(c[2] * 255.0f + 0.5f);
 }
 
 static uint32_t
@@ -1299,6 +1300,13 @@ vp_sampler_from_pipe(const struct pipe_sampler_state *state, struct vp_sampler_c
     * compare enum at draw time, where vp_vx_depth_func is in scope). */
    s->compare_enable = (state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE);
    s->compare_func = state->compare_func;
+   s->unnormalized = state->unnormalized_coords;
+   s->seamless = state->seamless_cube_map;
+   s->aniso = state->max_anisotropy > 16 ? 16u : state->max_anisotropy;
+   memcpy(s->border_t, state->border_color.ui, sizeof s->border_t);
+   s->reduction = (state->reduction_mode == PIPE_TEX_REDUCTION_MIN) ? VX_TEX_REDUCTION_MIN
+                : (state->reduction_mode == PIPE_TEX_REDUCTION_MAX) ? VX_TEX_REDUCTION_MAX
+                : VX_TEX_REDUCTION_AVG;
    vp_sampler_set_lod(s, state->min_lod, state->max_lod, state->lod_bias);
 }
 
@@ -1528,6 +1536,8 @@ vp_resolve_tex_from_desc(struct pipe_context *pipe, struct vp_context *vp,
                          d.sampler.max_lod, d.sampler.lod_bias);
       vp->cur_sampler_desc.mip_enable = (d.sampler.max_lod > 0.5f);
       vp->cur_sampler_desc.border = vp_vx_border_rgba(d.sampler.border_color);
+      memcpy(vp->cur_sampler_desc.border_t, d.sampler.border_color,
+             sizeof vp->cur_sampler_desc.border_t);
       vp->cur_sampler = &vp->cur_sampler_desc;
    } else if (vp->cur_sampler == &vp->cur_sampler_desc) {
       /* The descriptor's own sampler is unknown; the one left from another
@@ -2699,6 +2709,11 @@ vp_vx_tex_format(enum pipe_format pf, uint32_t *bpp)
       { PIPE_FORMAT_R16_SNORM,          VX_TEX_FORMAT_R16SN,      2 },
       { PIPE_FORMAT_R16G16_SNORM,       VX_TEX_FORMAT_RG16SN,     4 },
       { PIPE_FORMAT_R16G16B16A16_SNORM, VX_TEX_FORMAT_RGBA16SN,   8 },
+      /* The stencil aspect of a packed depth/stencil texture, read in place
+       * from the packed texel. */
+      { PIPE_FORMAT_X24S8_UINT,         VX_TEX_FORMAT_X24S8,      4 },
+      { PIPE_FORMAT_S8X24_UINT,         VX_TEX_FORMAT_S8X24,      4 },
+      { PIPE_FORMAT_X32_S8X24_UINT,     VX_TEX_FORMAT_X32S8,      8 },
    };
    for (unsigned i = 0; i < ARRAY_SIZE(field); i++) {
       if (field[i].pf == pf) {
@@ -2859,6 +2874,42 @@ vp_tex_params_init(struct vp_tex_params *tex, struct pipe_resource *res,
    }
    tex->wrap_w = smp ? smp->wrap_w : VX_TEX_WRAP_CLAMP;
    tex->border = smp ? smp->border : 0u;
+   tex->reduction = smp ? smp->reduction : VX_TEX_REDUCTION_AVG;
+   tex->unnormalized = smp && smp->unnormalized;
+   tex->seamless = smp && smp->seamless;
+   tex->aniso = smp ? smp->aniso : 0u;
+   if (smp) {
+      /* The border replaces a texel of the view's format, so it has that
+       * format's components: one the format lacks reads as 0, or 1 for alpha,
+       * exactly as a decoded texel's does, before the view's swizzle. */
+      const struct util_format_description *fd = util_format_description(format);
+      const bool int_fmt = util_format_is_pure_integer(format);
+      /* A depth or stencil view samples its one aspect as red, whichever slot
+       * the description gives it. */
+      const bool zs = fd && fd->colorspace == UTIL_FORMAT_COLORSPACE_ZS;
+      memcpy(tex->border_t, smp->border_t, sizeof tex->border_t);
+      for (unsigned c = 0; fd && c < 4; c++) {
+         const unsigned sw = zs ? (c == 0 ? PIPE_SWIZZLE_X : PIPE_SWIZZLE_NONE) : fd->swizzle[c];
+         if (sw <= PIPE_SWIZZLE_W)
+            continue;
+         const bool one = sw == PIPE_SWIZZLE_1 || (sw != PIPE_SWIZZLE_0 && c == 3);
+         const float f = one ? 1.0f : 0.0f;
+         if (int_fmt)
+            tex->border_t[c] = one ? 1u : 0u;
+         else
+            memcpy(&tex->border_t[c], &f, sizeof f);
+      }
+      /* The ARGB8888 word serves the 8-bit sampling path, where an integer
+       * texel is its value in a byte. */
+      float bf[4];
+      if (int_fmt) {
+         for (unsigned c = 0; c < 4; c++)
+            bf[c] = (float)MIN2(tex->border_t[c], 255u) * (1.0f / 255.0f);
+      } else {
+         memcpy(bf, tex->border_t, sizeof bf);
+      }
+      tex->border = vp_vx_border_rgba(bf);
+   }
    /* sampler3D: depth-slice count drives the third-coordinate slice selection.
     * samplerCubeArray: the cube count bounds the array-layer clamp. A 1D/2D array
     * carries its layer count, which bounds the layer clamp and answers
@@ -3303,6 +3354,7 @@ vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
                             d.sampler.lod_bias);
          smp.mip_enable = (d.sampler.max_lod > 0.5f);
          smp.border = vp_vx_border_rgba(d.sampler.border_color);
+         memcpy(smp.border_t, d.sampler.border_color, sizeof smp.border_t);
       }
       struct vp_tex_params tp;
       vp_tex_params_init(&tp, res, vfmt, v->target, v->layers, v->swizzle,

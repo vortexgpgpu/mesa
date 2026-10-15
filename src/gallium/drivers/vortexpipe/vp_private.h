@@ -475,6 +475,11 @@ struct vp_sampler_cso {
    uint32_t max_lod;           /* sampler LOD clamp upper bound, Q(VX_TEX_LOD_FRAC_BITS) */
    int32_t  lod_bias;          /* sampler LOD bias, signed Q(VX_TEX_LOD_FRAC_BITS) */
    uint32_t border;            /* CLAMP_TO_BORDER colour, ARGB8888 */
+   uint32_t reduction;         /* VX_TEX_REDUCTION_* */
+   bool     unnormalized;      /* coordinates are in texels */
+   bool     seamless;          /* cube filtering crosses face edges */
+   uint32_t aniso;             /* maxAnisotropy; 0 or 1 => isotropic */
+   uint32_t border_t[4];       /* border colour as the sampler holds it: floats or integers */
 };
 
 /* A sampled view, as create_texture_handle saw it. */

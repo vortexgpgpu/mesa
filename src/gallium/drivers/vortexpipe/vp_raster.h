@@ -197,6 +197,11 @@ struct vp_tex_params {
    bool        is_3d;       /* depth counts 3D slices (minified per level), not layers */
    uint32_t    wrap_w;      /* VX_TEX_WRAP_* for the 3D depth (r) axis */
    uint32_t    border;      /* CLAMP_TO_BORDER colour, ARGB8888 */
+   uint32_t    reduction;   /* VX_TEX_REDUCTION_* */
+   bool        unnormalized; /* coordinates are in texels */
+   bool        seamless;     /* cube filtering crosses face edges */
+   uint32_t    aniso;        /* maxAnisotropy; 0 or 1 => isotropic */
+   uint32_t    border_t[4]; /* border colour R,G,B,A: float bits, or integers */
    uint32_t    levels;      /* mip levels the view exposes */
    /* Sparse page residency (see gfx_sw_texstate_t); residency 0 = fully resident. */
    uint64_t    residency;
