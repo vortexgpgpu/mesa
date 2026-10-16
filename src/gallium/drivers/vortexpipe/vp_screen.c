@@ -1129,6 +1129,9 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vps->hw_num_warps      = (uint32_t)nw;
          vps->hw_max_block_size = (uint32_t)(nt * nw);
          vps->hw_isa_flags      = isa;
+         uint64_t nc = 1;
+         vps->hw_num_clusters = (vx_device_query(vps->dev, VX_CAPS_NUM_CLUSTERS, &nc) == VX_SUCCESS)
+                              ? (uint32_t)nc : 1u;
          vps->has_tex    = (isa & VX_ISA_EXT_TEX)    != 0;
          vps->has_raster = (isa & VX_ISA_EXT_RASTER) != 0;
          vps->has_om     = (isa & VX_ISA_EXT_OM)     != 0;

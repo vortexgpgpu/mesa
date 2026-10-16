@@ -241,6 +241,7 @@ struct vp_tr {
     * (vp_fs_interp_at_record); -1 when the shader calls none. */
    int            fs_interp_off;
    LLVMValueRef   fs_smask;     /* the pipeline's sample mask (GFX_FS_ARG_SMASK) */
+   LLVMValueRef   fs_query;     /* the query counter block's address, 0 = none (GFX_FS_ARG_QUERY) */
    uint8_t        fs_bgra_mask; /* per-RT: blue-first, not red-first */
    uint8_t        fs_wide_mask; /* per-RT: merged from raw output lanes */
    uint8_t        fs_srgb_mask; /* per-RT: sRGB-encoded before packing */
@@ -250,6 +251,9 @@ struct vp_tr {
    /* The shader declares early fragment tests: the wrapper runs the exact
     * depth/stencil test and write ahead of it, against fs_early_ds. */
    bool           fs_early_tests;
+   /* gl_SampleMaskIn is the coverage after the early depth/stencil test
+    * (post_depth_coverage), not the rasterized coverage. */
+   bool           fs_post_depth_coverage;
    LLVMValueRef   fs_early_ds;
    LLVMValueRef   fs_in_base;   /* iptr interpolated-varyings area */
    LLVMValueRef   fs_out_base;  /* iptr output-colour area */
@@ -741,23 +745,31 @@ emit_csr_read(struct vp_tr *t, unsigned csr, const char *name)
    return LLVMBuildCall2(t->b, fnty, ia, NULL, 0, name);
 }
 
+/* The nearest lower active lane of every lane, or -1 when there is none: the
+ * highest set bit of the active mask below the lane. */
+static LLVMValueRef
+emit_prev_active_lane(struct vp_tr *t, LLVMValueRef lane, LLVMValueRef active)
+{
+   LLVMValueRef below = LLVMBuildAnd(t->b, active,
+      LLVMBuildSub(t->b, LLVMBuildShl(t->b, LLVMConstInt(t->i32, 1, false), lane, ""),
+                   LLVMConstInt(t->i32, 1, false), ""), "below");
+   return LLVMBuildSub(t->b, LLVMConstInt(t->i32, 31, false),
+                       emit_int_intrin(t, "ctlz", below), "prev_lane");
+}
+
 /* Inclusive prefix scan of `val` across the warp (subgroup) under reduction op
- * `rop`: Hillis-Steele over shfl_up. Three guards decide whether a lane combines
- * its neighbour at step d:
- *   - in range: the source lane (lane-d) must exist (lane >= d);
- *   - source active: the source lane must be an active invocation;
- *   - same cluster: for a clustered reduction, the source must not cross the
- *     cluster boundary.
- * The second matters under divergence — a shfl from an inactive lane returns the
- * reader's OWN value, so combining it unconditionally would double-count for a
- * non-idempotent op (add/mul/xor); an active source at a further power-of-two
- * distance is still picked up in a later step. Unrolled to cover NT up to 32.
+ * `rop`, by pointer jumping over the active lanes: every lane starts linked to
+ * its nearest lower active lane, and each step combines the value of the lane
+ * it links to and takes over that lane's link, doubling the number of active
+ * lanes covered. It walks active lanes rather than lane distances, so any active
+ * mask scans exactly -- a shfl from an inactive lane returns the reader's own
+ * value, and stepping over one by distance would drop or double-count lanes for
+ * a non-idempotent op (add/mul/xor). Five steps cover NT up to 32.
  *
  * `cluster` is the width of the lane group a clustered reduction folds over, or
- * 0 for the whole warp. It is a power of two, so a lane's offset within its
- * cluster is `lane & (cluster-1)` and a source at distance d stays inside the
- * cluster exactly when that offset is at least d. No lane reaches past its own
- * cluster, so the scan stops at d == cluster.
+ * 0 for the whole warp. It is a power of two; a link that leaves the lane's
+ * cluster is cut, so no lane combines across the cluster boundary, and a cluster
+ * holds at most `cluster` active lanes, so the scan stops at d == cluster.
  *
  * Returns the inclusive result (NULL + clears ok on an unmapped op). */
 static LLVMValueRef
@@ -767,26 +779,23 @@ emit_subgroup_incl_scan(struct vp_tr *t, nir_op rop, LLVMValueRef val,
    LLVMValueRef acc    = val;
    LLVMValueRef lane   = emit_csr_read(t, VX_CSR_THREAD_ID, "lane");
    LLVMValueRef active = emit_ballot(t, LLVMConstInt(t->i32, 1, false));
-   LLVMValueRef one    = LLVMConstInt(t->i32, 1, false);
-   /* Offset within the cluster; for the unclustered scan this is just the lane. */
-   LLVMValueRef pos    = cluster
-      ? LLVMBuildAnd(t->b, lane, LLVMConstInt(t->i32, cluster - 1u, false), "cpos")
-      : lane;
+   LLVMValueRef none   = LLVMConstInt(t->i32, (unsigned long long)-1, true);
+   LLVMValueRef prev   = emit_prev_active_lane(t, lane, active);
+   /* The lowest lane of this lane's cluster; a link below it leaves the cluster. */
+   LLVMValueRef base   = cluster
+      ? LLVMBuildAnd(t->b, lane, LLVMConstInt(t->i32, ~(cluster - 1u), false), "cbase")
+      : LLVMConstInt(t->i32, 0, false);
    unsigned span = cluster ? cluster : 32u;
    for (unsigned d = 1; d < span && d <= 16u; d <<= 1) {
-      LLVMValueRef dc   = LLVMConstInt(t->i32, d, false);
-      LLVMValueRef nbr  = emit_shfl_up(t, acc, d);
-      LLVMValueRef comb = emit_scan_combine(t, rop, acc, nbr, bits);
+      LLVMValueRef linked = LLVMBuildICmp(t->b, LLVMIntSGE, prev, base, "linked");
+      LLVMValueRef src    = LLVMBuildSelect(t->b, linked, prev, lane, "");
+      LLVMValueRef nbr    = emit_shfl_idx(t, acc, src);
+      LLVMValueRef comb   = emit_scan_combine(t, rop, acc, nbr, bits);
       if (!t->ok)
          return NULL;
-      LLVMValueRef inrange = LLVMBuildICmp(t->b, LLVMIntUGE, pos, dc, "");
-      LLVMValueRef srcbit  = LLVMBuildAnd(t->b,
-         LLVMBuildLShr(t->b, active, LLVMBuildSub(t->b, lane, dc, ""), ""),
-         one, "");
-      LLVMValueRef srcact  = LLVMBuildICmp(t->b, LLVMIntNE, srcbit,
-         LLVMConstInt(t->i32, 0, false), "");
-      LLVMValueRef doit = LLVMBuildAnd(t->b, inrange, srcact, "");
-      acc = LLVMBuildSelect(t->b, doit, comb, acc, "scan");
+      acc = LLVMBuildSelect(t->b, linked, comb, acc, "scan");
+      if ((d << 1) < span && d < 16u)
+         prev = LLVMBuildSelect(t->b, linked, emit_shfl_idx(t, prev, src), none, "");
    }
    return acc;
 }
@@ -3008,35 +3017,19 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       if (in->intrinsic == nir_intrinsic_inclusive_scan) {
          r = incl;
       } else if (in->intrinsic == nir_intrinsic_exclusive_scan) {
-         /* exclusive[i] = the inclusive value of the nearest LOWER active lane;
-          * the first active lane gets the op identity. Probe lower lanes at
-          * power-of-two distances and take the first in-range active one — the
-          * `got` flag keeps it to the NEAREST. Divergence-safe like the inclusive
-          * scan; a fixed shfl_up(1) would read an inactive neighbour under a
-          * strided active mask and deliver the wrong lane's value. */
+         /* exclusive[i] = the inclusive value of the nearest lower active lane;
+          * the first active lane gets the op identity. */
          LLVMValueRef lane   = emit_csr_read(t, VX_CSR_THREAD_ID, "lane");
          LLVMValueRef active = emit_ballot(t, LLVMConstInt(t->i32, 1, false));
-         LLVMValueRef one    = LLVMConstInt(t->i32, 1, false);
-         LLVMValueRef zero   = LLVMConstInt(t->i32, 0, false);
-         LLVMTypeRef  i1t    = LLVMInt1TypeInContext(t->ctx);
-         r = emit_scan_identity(t, rop, bits, LLVMTypeOf(incl));
+         LLVMValueRef prev   = emit_prev_active_lane(t, lane, active);
+         LLVMValueRef ident  = emit_scan_identity(t, rop, bits, LLVMTypeOf(incl));
          if (!t->ok)
             break;
-         LLVMValueRef got = LLVMConstInt(i1t, 0, false);
-         for (unsigned d = 1; d <= 16u; d <<= 1) {
-            LLVMValueRef dc      = LLVMConstInt(t->i32, d, false);
-            LLVMValueRef cand    = emit_shfl_up(t, incl, d);
-            LLVMValueRef inrange = LLVMBuildICmp(t->b, LLVMIntUGE, lane, dc, "");
-            LLVMValueRef srcbit  = LLVMBuildAnd(t->b,
-               LLVMBuildLShr(t->b, active,
-                             LLVMBuildSub(t->b, lane, dc, ""), ""), one, "");
-            LLVMValueRef srcact  = LLVMBuildICmp(t->b, LLVMIntNE, srcbit, zero, "");
-            LLVMValueRef here    = LLVMBuildAnd(t->b, inrange, srcact, "");
-            LLVMValueRef take    = LLVMBuildAnd(t->b, here,
-                                                LLVMBuildNot(t->b, got, ""), "");
-            r   = LLVMBuildSelect(t->b, take, cand, r, "excl");
-            got = LLVMBuildOr(t->b, got, here, "");
-         }
+         LLVMValueRef has = LLVMBuildICmp(t->b, LLVMIntSGE, prev,
+                                          LLVMConstInt(t->i32, 0, false), "");
+         LLVMValueRef cand = emit_shfl_idx(t, incl,
+                                           LLVMBuildSelect(t->b, has, prev, lane, ""));
+         r = LLVMBuildSelect(t->b, has, cand, ident, "excl");
       } else { /* reduce: broadcast the highest active lane's inclusive value */
          LLVMValueRef active = emit_ballot(t, LLVMConstInt(t->i32, 1, false));
          if (cluster) {
@@ -3047,7 +3040,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
             LLVMValueRef base = LLVMBuildAnd(t->b, lane,
                LLVMConstInt(t->i32, ~(cluster - 1u), false), "cbase");
             LLVMValueRef cmask = LLVMBuildShl(t->b,
-               LLVMConstInt(t->i32, (1u << cluster) - 1u, false), base, "cmask");
+               LLVMConstInt(t->i32, cluster < 32u ? (1u << cluster) - 1u : ~0u, false),
+               base, "cmask");
             active = LLVMBuildAnd(t->b, active, cmask, "cactive");
          }
          LLVMValueRef hi = LLVMBuildSub(t->b, LLVMConstInt(t->i32, 31, false),
@@ -7137,6 +7131,7 @@ emit_fs_draw_args(struct vp_tr *t, LLVMValueRef arg)
    t->fs_provoke = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_PROVOKE));
    t->fs_rast    = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_RAST));
    t->fs_smask   = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_SMASK));
+   t->fs_query   = emit_arg_i32(t, arg, GFX_FS_ARG_QUERY);
    if (t->fs_early_tests)
       t->fs_early_ds = LLVMBuildIntToPtr(t->b, emit_arg_i32(t, arg, GFX_FS_ARG_EARLY_DS),
                                          t->ptr, "early_ds");
@@ -7684,6 +7679,55 @@ emit_clip_distance_live(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef vary,
    return phi;
 }
 
+/* Add each active lane's `count` -- below 2^bits -- to 64-bit counter `slot` of
+ * the query block at `block` (0: no counting query is open, and nothing is
+ * added). `block` is a draw argument, so outside a query the warp takes one
+ * uniform branch. The warp's sum is a popcount of one ballot per count bit, and
+ * its lowest active lane adds it with 32-bit atomics: the low word, then the
+ * high word when that carried -- one pair of AMOs per warp rather than one per
+ * lane. */
+static void
+emit_query_add(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef block, unsigned slot,
+               LLVMValueRef count, unsigned bits)
+{
+   LLVMBasicBlockRef bb_sum = LLVMAppendBasicBlockInContext(t->ctx, fn, "q_sum");
+   LLVMBasicBlockRef bb_add = LLVMAppendBasicBlockInContext(t->ctx, fn, "q_add");
+   LLVMBasicBlockRef bb_hi  = LLVMAppendBasicBlockInContext(t->ctx, fn, "q_carry");
+   LLVMBasicBlockRef bb_end = LLVMAppendBasicBlockInContext(t->ctx, fn, "q_end");
+   LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntNE, block,
+                                       LLVMConstNull(LLVMTypeOf(block)), "q_on"),
+                   bb_sum, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_sum);
+   LLVMValueRef sum = LLVMConstInt(t->i32, 0, false);
+   for (unsigned b = 0; b < bits; b++) {
+      LLVMValueRef bit = LLVMBuildAnd(t->b,
+         LLVMBuildLShr(t->b, count, LLVMConstInt(t->i32, b, false), ""),
+         LLVMConstInt(t->i32, 1, false), "");
+      LLVMValueRef n = emit_int_intrin(t, "ctpop", emit_ballot(t, bit));
+      sum = LLVMBuildAdd(t->b, sum,
+                         LLVMBuildShl(t->b, n, LLVMConstInt(t->i32, b, false), ""), "q_n");
+   }
+   LLVMValueRef active = emit_ballot(t, LLVMConstInt(t->i32, 1, false));
+   LLVMValueRef lo_lane = emit_int_intrin(t, "cttz", active);
+   LLVMValueRef lane = emit_csr_read(t, VX_CSR_THREAD_ID, "lane");
+   LLVMValueRef go = LLVMBuildAnd(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, lane, lo_lane, ""),
+      LLVMBuildICmp(t->b, LLVMIntNE, sum, LLVMConstInt(t->i32, 0, false), ""), "q_go");
+   LLVMBuildCondBr(t->b, go, bb_add, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_add);
+   LLVMValueRef lo = LLVMBuildIntToPtr(t->b, addk(t, block, slot * 8u), t->ptr, "q_lo");
+   LLVMValueRef old = LLVMBuildAtomicRMW(t->b, LLVMAtomicRMWBinOpAdd, lo, sum,
+                                         LLVMAtomicOrderingMonotonic, false);
+   LLVMValueRef carry = LLVMBuildICmp(t->b, LLVMIntULT,
+                                      LLVMBuildAdd(t->b, old, sum, ""), old, "q_c");
+   LLVMBuildCondBr(t->b, carry, bb_hi, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_hi);
+   LLVMBuildAtomicRMW(t->b, LLVMAtomicRMWBinOpAdd,
+                      LLVMBuildIntToPtr(t->b, addk(t, block, slot * 8u + 4u), t->ptr, "q_hiw"),
+                      LLVMConstInt(t->i32, 1, false), LLVMAtomicOrderingMonotonic, false);
+   LLVMBuildBr(t->b, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_end);
+}
+
 /* The depth word of the primitive's depth plane at (px, py) plus an offset of
  * (ox16, oy16)/16 px -- the pixel centre at 0, 0, a sample at its offset -- and in
  * *zin whether depth clipping keeps it there. */
@@ -7826,9 +7870,10 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          zin = LLVMBuildAnd(t->b, zin,
             LLVMBuildTrunc(t->b, t->fs_smask, LLVMInt1TypeInContext(t->ctx), ""), "");
       }
-      /* gl_SampleMaskIn: the samples of the pixel this invocation covers. */
-      emit_store_i32(t, addk(t, in_addr, t->fs_sysval_off + 8u),
-                     sample_mask ? sample_mask : LLVMConstInt(t->i32, 1, false));
+      /* gl_SampleMaskIn: the samples of the pixel this invocation covers --
+       * as rasterized, or as left by the early tests under post-depth
+       * coverage, so it is stored once those have run. */
+      LLVMValueRef mask_in = sample_mask ? sample_mask : LLVMConstInt(t->i32, 1, false);
 
       /* run the programmable fragment shader (3rd arg = SW texstate table,
        * 4th = resident FS descriptor table, 5th = the live flag). A lane the
@@ -7874,11 +7919,15 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          LLVMValueRef passed = LLVMBuildCall2(t->b, fty, efn, a, 7, "early_pass");
          if (sample_mask)
             sample_mask = passed;
+         if (t->fs_post_depth_coverage)
+            mask_in = sample_mask ? sample_mask : passed;
          live0 = LLVMBuildZExt(t->b, LLVMBuildICmp(t->b, LLVMIntNE, passed,
                                                    LLVMConstInt(t->i32, 0, false), ""),
                                t->i32, "live0e");
       }
+      emit_store_i32(t, addk(t, in_addr, t->fs_sysval_off + 8u), mask_in);
       LLVMBuildStore(t->b, live0, live);
+      emit_query_add(t, fn, t->fs_query, GFX_QC_FS_INVOCATIONS, live0, 1);
       LLVMValueRef cargs[5] = { in_scr, out_scr, texstate_ptr, desc_ptr, live };
       LLVMBuildCall2(t->b, fs_main_ty, fs_main, cargs, 5, "");
       cov = LLVMBuildLoad2(t->b, t->i32, live, "cov_live");
@@ -8018,6 +8067,8 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
       if (ordered_merge && !t->fs_early_tests)
          emit_vx_frag_order(t, false);
 
+      /* The samples the software merger let through, for an occlusion query. */
+      LLVMValueRef passed = NULL;
       if (msaa) {
          /* gfx_om_fragment_ms_sw(omstate, rt, num_color, samples, mask, px, py,
           * face, lanes, depth[], sref, dual): every attachment in the lane layout
@@ -8050,7 +8101,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
             sample_mask, LLVMConstInt(t->i32, 0, false), "smask_live");
          LLVMTypeRef params[12] = { t->ptr, t->ptr, t->i32, t->i32, t->i32, t->i32,
                                     t->i32, t->i32, t->ptr, t->ptr, t->i32, t->i32 };
-         LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
+         LLVMTypeRef fty = LLVMFunctionType(t->i32,
                                             params, 12, false);
          LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_ms_sw");
          if (!ofn)
@@ -8061,7 +8112,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
                                 mask_live, pxc, pyc, face,
                                 LLVMBuildIntToPtr(t->b, mrt_colors_addr, t->ptr, "lanes"),
                                 t->depth_scr, sref, LLVMConstInt(t->i32, dual, false) };
-         LLVMBuildCall2(t->b, fty, ofn, a, 12, "");
+         passed = LLVMBuildCall2(t->b, fty, ofn, a, 12, "passed");
       } else if (dual) {
          /* The two sources in the single-target lane layout, one after the
           * other: four raw lanes each for a wide target, else the packed word
@@ -8084,14 +8135,14 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
                                                     t->ptr, "lanes");
          LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32,
                                    t->ptr, t->i32, t->i32 };
-         LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
+         LLVMTypeRef fty = LLVMFunctionType(t->i32,
                                             params, 8, false);
          LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_dual_sw");
          if (!ofn)
             ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_dual_sw", fty);
          LLVMValueRef a[8] = { omstate_ptr, cov, pxc, pyc, face, lanes_ptr,
                                depth_i, sref };
-         LLVMBuildCall2(t->b, fty, ofn, a, 8, "");
+         passed = LLVMBuildCall2(t->b, fty, ofn, a, 8, "passed");
       } else if (t->fs_wide_mask) {
          /* A pass with a wide attachment merges through the lane ABI: a wide
           * target hands over its four raw output lanes (float bits, or the
@@ -8112,7 +8163,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          if (num_color > 1) {
             LLVMTypeRef params[10] = { t->ptr, t->ptr, t->i32, t->i32, t->i32,
                                        t->i32, t->i32, t->ptr, t->i32, t->i32 };
-            LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
+            LLVMTypeRef fty = LLVMFunctionType(t->i32,
                                                params, 10, false);
             LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_mrt_wide_sw");
             if (!ofn)
@@ -8120,18 +8171,18 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
             LLVMValueRef a[10] = { omstate_ptr, mrt_ptr,
                                    LLVMConstInt(t->i32, num_color, false),
                                    cov, pxc, pyc, face, lanes_ptr, depth_i, sref };
-            LLVMBuildCall2(t->b, fty, ofn, a, 10, "");
+            passed = LLVMBuildCall2(t->b, fty, ofn, a, 10, "passed");
          } else {
             LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32,
                                       t->ptr, t->i32, t->i32 };
-            LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
+            LLVMTypeRef fty = LLVMFunctionType(t->i32,
                                                params, 8, false);
             LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_wide_sw");
             if (!ofn)
                ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_wide_sw", fty);
             LLVMValueRef a[8] = { omstate_ptr, cov, pxc, pyc, face, lanes_ptr,
                                   depth_i, sref };
-            LLVMBuildCall2(t->b, fty, ofn, a, 8, "");
+            passed = LLVMBuildCall2(t->b, fty, ofn, a, 8, "passed");
          }
       } else if (t->sw_om && num_color > 1) {
          /* >1 colour attachment merges via gfx_om_fragment_mrt_sw(
@@ -8143,7 +8194,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
             emit_store_i32(t, addk(t, mrt_colors_addr, rt * 4), rgba_rt[rt]);
          LLVMTypeRef params[10] = { t->ptr, t->ptr, t->i32, t->i32, t->i32,
                                     t->i32, t->i32, t->ptr, t->i32, t->i32 };
-         LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
+         LLVMTypeRef fty = LLVMFunctionType(t->i32,
                                             params, 10, false);
          LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_mrt_sw");
          if (!ofn)
@@ -8153,7 +8204,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          LLVMValueRef a[10] = { omstate_ptr, mrt_ptr,
                                 LLVMConstInt(t->i32, num_color, false),
                                 cov, pxc, pyc, face, colors_ptr, depth_i, sref };
-         LLVMBuildCall2(t->b, fty, ofn, a, 10, "");
+         passed = LLVMBuildCall2(t->b, fty, ofn, a, 10, "passed");
       } else if (t->sw_om) {
          /* SW output-merger: merge this pixel via gfx_om_fragment_sw(
           * omstate, covered, px, py, face, colour, depth, sref) over the LSU (no
@@ -8161,13 +8212,13 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
           * keeping this wrapper straight-line. */
          LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32,
                                    t->i32, t->i32, t->i32 };
-         LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx),
+         LLVMTypeRef fty = LLVMFunctionType(t->i32,
                                             params, 8, false);
          LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_sw");
          if (!ofn)
             ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_sw", fty);
          LLVMValueRef a[8] = { omstate_ptr, cov, pxc, pyc, face, rgba, depth_i, sref };
-         LLVMBuildCall2(t->b, fty, ofn, a, 8, "");
+         passed = LLVMBuildCall2(t->b, fty, ofn, a, 8, "passed");
       } else {
          /* FF output-merger: export this pixel as a store into the OM aperture,
           * once per colour attachment. An uncovered lane must be skipped --
@@ -8241,6 +8292,10 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
 
          LLVMPositionBuilderAtEnd(t->b, bb_skip);
       }
+      /* A merge passes at most the fragment's samples. */
+      if (passed)
+         emit_query_add(t, fn, t->fs_query, GFX_QC_OCCLUSION, passed,
+                        util_last_bit(MAX2(t->fs_samples, 1u)));
 
       if (ordered_merge)
          emit_vx_frag_order(t, true);
@@ -8813,6 +8868,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       t.fs_int_fmt[i] = (t.is_fs && int_fmt && !(routing && routing->sw_om)) ? int_fmt[i] : 0u;
    t.fs_zfmt = t.is_fs ? zfmt : VP_FS_Z_UNORM24;
    t.fs_early_tests = t.is_fs && nir->info.fs.early_fragment_tests;
+   t.fs_post_depth_coverage = t.fs_early_tests && nir->info.fs.post_depth_coverage;
    t.ctx   = LLVMContextCreate();
    t.mod   = LLVMModuleCreateWithNameInContext("vortex_shader", t.ctx);
    LLVMSetTarget(t.mod, vp_target_triple());

@@ -76,6 +76,7 @@ struct vp_screen {
     * vx_tex / vx_rast / vx_om instructions that will trap on decode. */
    uint32_t hw_num_threads;
    uint32_t hw_num_warps;
+   uint32_t hw_num_clusters;
    uint32_t hw_max_block_size;
    uint64_t hw_isa_flags;
    bool     has_tex;
@@ -269,6 +270,20 @@ struct vp_as_ctx *vp_as_begin(vx_device_h dev, vx_queue_h q, bool has_rtu);
 uint64_t vp_as_relocate(struct vp_as_ctx *c, uint64_t tlas_host);
 bool vp_as_ok(const struct vp_as_ctx *c);
 void vp_as_end(struct vp_as_ctx *c);
+
+/* One counting query: its type, and the device counters at its begin and the
+ * difference at its end, which is folded into llvmpipe's own result once its
+ * counts are final. dev_ok is false when the begin snapshot could not be read:
+ * the query then reports llvmpipe's counts alone. */
+struct vp_counting_query {
+   struct pipe_query *q;
+   unsigned           type;
+   unsigned           index;
+   uint64_t           start[GFX_QC_COUNT];
+   uint64_t           delta[GFX_QC_COUNT];
+   bool               dev_ok;
+   bool               pending;
+};
 
 /* A compiled compute state: llvmpipe's cso plus the Vortex kernel
  * image. vortexpipe's create_compute_state returns one of these
@@ -580,7 +595,6 @@ enum vp_cpu_reason {
    VP_CPU_INDIRECT,        /* stream-output vertex count, or an unmappable indirect buffer */
    VP_CPU_SAMPLES,         /* sample count other than 1 or 4 */
    VP_CPU_QUERY,           /* occlusion/statistics/primitives query open */
-   VP_CPU_RENDER_COND,     /* query-based conditional rendering */
    VP_CPU_VERTEX_INPUT,    /* vertex buffers the device fetch cannot describe */
    VP_CPU_INDEX_UPLOAD,    /* index buffer or topology translation failed */
    VP_CPU_FRAMEBUFFER,     /* attachment format, or no attachment at all */
@@ -748,16 +762,34 @@ struct vp_context {
    void (*lp_destroy_query)(struct pipe_context *, struct pipe_query *);
    bool (*lp_begin_query)(struct pipe_context *, struct pipe_query *);
    bool (*lp_end_query)(struct pipe_context *, struct pipe_query *);
-   /* The counting queries created so far, and how many are currently open. A
-    * query's type is known only at creation, but the count has to be kept at
+   bool (*lp_get_query_result)(struct pipe_context *, struct pipe_query *, bool,
+                               union pipe_query_result *);
+   void (*lp_set_active_query_state)(struct pipe_context *, bool);
+   /* Queries are suspended (set_active_query_state): the blitter's own draws
+    * must not count. */
+   bool                  queries_disabled;
+   /* The counting queries created so far, and how many are currently open: in
+    * all, and those only llvmpipe counts (which keep draws on llvmpipe).
+    * A query's type is known only at creation, but the count has to be kept at
     * begin/end, which are handed the object alone. */
-   struct pipe_query   **counting_queries;
+   struct vp_counting_query *counting_queries;
    unsigned              n_counting_queries;
    unsigned              counting_queries_cap;
    unsigned              n_open_counting_queries;
-   /* Set if a counting query could not be recorded. The device path is then
-    * refused outright rather than risking an uncounted draw. */
-   bool                  counting_query_lost;
+   unsigned              n_open_cpu_queries;
+   /* Open occlusion queries: while there is one, the OM counts the fragments
+    * that pass (VX_DCR_OM_OCC_CTRL). Its 32-bit counters run free, so each
+    * snapshot adds the change since the last one into a 64-bit total. */
+   unsigned              n_open_occlusion;
+   uint32_t              occ_om_last;
+   uint64_t              occ_om_total;
+   /* The context's query counter block (GFX_QC_COUNT 64-bit counters, only ever
+    * added to), which draws count into while a device-counted query is open. */
+   vx_buffer_h           query_block;
+   uint64_t              query_block_dev;
+   /* The statistics a device draw or dispatch defines by its parameters alone,
+    * counted as it is issued, the way a command processor counts them. */
+   uint64_t              host_qc[GFX_QC_COUNT];
 
    /* The bound render targets (set_framebuffer_state). */
    void (*lp_set_framebuffer_state)(struct pipe_context *,
@@ -947,6 +979,7 @@ struct vp_context {
    uint32_t              render_cond_offset;
    bool                  render_cond_cond;
    bool                  render_cond_query;
+   struct pipe_query    *render_cond_q;   /* the query predicate, when render_cond_query */
    void (*lp_render_condition)(struct pipe_context *, struct pipe_query *,
                                bool, enum pipe_render_cond_flag);
    void (*lp_render_condition_mem)(struct pipe_context *, struct pipe_resource *,

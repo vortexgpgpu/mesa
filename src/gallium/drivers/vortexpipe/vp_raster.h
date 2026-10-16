@@ -225,6 +225,8 @@ struct vp_rast_state {
    uint64_t strip_heads;         /* run-head bitmask (device), 0 = one run */
    uint32_t rast;               /* GFX_FS_RAST_PACK: stipple, smoothing, centre */
    uint32_t sample_mask;        /* the pipeline's sample mask (GFX_FS_ARG_SMASK) */
+   uint64_t query_block;        /* query counters to count into, 0 = none (GFX_FS_ARG_QUERY) */
+   bool     occ_count;          /* the OM counts passing fragments (VX_DCR_OM_OCC_CTRL) */
 };
 
 /* Per-attachment output-merger state for a draw targeting >1 colour

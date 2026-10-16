@@ -1089,6 +1089,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       argblk[GFX_FS_ARG_PROVOKE] = rs->provoke;
       argblk[GFX_FS_ARG_RAST] = rs->rast;
       argblk[GFX_FS_ARG_SMASK] = rs->sample_mask;
+      argblk[GFX_FS_ARG_QUERY] = rs->query_block;
 
       /* OM aperture geometry: pad the render target to a power of two on each axis
        * so a fragment export's address is a shift, not a multiply. record_shift 3 =
@@ -1785,6 +1786,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       /* FF OM config — skipped when OM is routed to software (the FS merges via
        * gfx_om_fragment_sw from the resident om descriptor instead). */
       if (!sw_om) {
+      /* Sticky like the rest of the merger state, so every draw sets it. */
+      DCRW(VX_DCR_OM_OCC_CTRL, rs->occ_count ? 1u : 0u);
       /* Per-attachment merger state. VX_DCR_OM_RT_SELECT latches which
        * attachment the colour/blend registers below land in, so each one is
        * programmed under its own select. Written even for a single attachment:

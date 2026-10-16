@@ -20,7 +20,11 @@
 #include <string.h>
 
 #include "vp_private.h"
+#include "vortex.h"          /* vx_dcr_read: a DCR read that carries its cluster tag */
 #include "llvmpipe/lp_flush.h"
+#include "llvmpipe/lp_fence.h"   /* lp_fence_wait: a query's counts are final */
+#include "llvmpipe/lp_query.h"   /* llvmpipe_query, llvmpipe_check_render_cond */
+#include "llvmpipe/lp_context.h" /* llvmpipe_context */
 #include "llvmpipe/lp_texture.h"   /* llvmpipe_resource_is_texture */
 #include "llvmpipe/lp_jit.h"       /* lp_jit_texture_from_pipe */
 #include "gallivm/lp_bld_jit_types.h" /* lp_descriptor, lp_texture_handle */
@@ -40,6 +44,7 @@
 #include "util/simple_mtx.h"
 #include "util/u_memory.h"
 #include "util/u_inlines.h"   /* pipe_buffer_map / unmap */
+#include "util/u_prim.h"      /* u_trim_pipe_prim */
 #include "util/box.h"
 #include "util/u_framebuffer.h"
 #include "util/u_pack_color.h"
@@ -261,7 +266,6 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_INDIRECT]      = "indirect",
    [VP_CPU_SAMPLES]       = "sample-count",
    [VP_CPU_QUERY]         = "open-query",
-   [VP_CPU_RENDER_COND]   = "query-render-condition",
    [VP_CPU_VERTEX_INPUT]  = "vertex-input",
    [VP_CPU_INDEX_UPLOAD]  = "index-upload",
    [VP_CPU_FRAMEBUFFER]   = "framebuffer",
@@ -320,6 +324,8 @@ static bool vp_build_tex_pairs(struct pipe_context *pipe, struct vp_context *vp,
                                const uint32_t size[GFX_FS_DESC_SLOTS],
                                const gfx_sw_texstate_t **out);
 
+static bool vp_render_cond_skips(struct pipe_context *pipe, struct vp_context *vp);
+
 static void
 vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 {
@@ -327,6 +333,10 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    struct vp_cso     *cso = vp->cur_cso;
    bool ran_on_vortex = false;
    enum vp_cpu_reason why = VP_CPU_DEVICE_ERROR;
+
+   /* Conditional rendering gates a dispatch as it does a draw. */
+   if (vp_render_cond_skips(pipe, vp))
+      return;
 
    /* Vortex's CTA dispatcher executes one workgroup as ONE CTA — the
     * KMU's block_size DCR is sized to address one CTA's threads
@@ -337,13 +347,10 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    struct vp_screen *vps = vp_reg_get(pipe->screen);
    uint32_t block_size = info->block[0] * info->block[1] * info->block[2];
 
-   /* An open statistics query counts this dispatch's invocations inside
-    * llvmpipe, which a device dispatch never reaches -- the same counter the
-    * draw path stands aside for, one path over. An occlusion query cannot be
-    * open here (Vulkan scopes those to a render pass, where compute cannot
-    * run), so the shared counter costs nothing in practice and keeps the two
-    * paths reading the same state. */
-   if (vp->n_open_counting_queries || vp->counting_query_lost) {
+   /* A query only llvmpipe counts is counted as llvmpipe executes, which a
+    * device dispatch never reaches; the dispatch stands aside while one is
+    * open, as a draw does. */
+   if (vp->n_open_cpu_queries) {
       why = VP_CPU_QUERY;
       goto fallback;
    }
@@ -507,6 +514,9 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 
    if (ran_on_vortex) {
       vp->launches_device++;
+      if (!vp->queries_disabled)
+         vp->host_qc[GFX_QC_CS_INVOCATIONS] += (uint64_t)block_size *
+            eff_grid[0] * eff_grid[1] * eff_grid[2];
       vp_dbg("vortexpipe: launch_grid ran on Vortex");
       return;
    }
@@ -1934,12 +1944,10 @@ vp_om_ff_routes(const struct vp_context *vp, unsigned i)
 /* Capture colour attachment 0 and the depth/stencil attachment so the
  * Vortex raster path can round-trip them; everything else stays with
  * llvmpipe. */
-/* True for a query whose result the rasterizer produces as it draws. Occlusion
- * and pipeline statistics are counted by llvmpipe while it rasterizes, and the
- * primitive counters by the draw module feeding it; a device draw reaches
- * neither. A timestamp is deliberately absent -- it does not depend on the
- * draw, and counting it here would push every instrumented frame off the
- * device without a single test noticing. */
+/* True for a query whose result counts the draws and dispatches inside it. A
+ * timestamp is deliberately absent -- it does not depend on the draw, and
+ * counting it here would push every instrumented frame off the device without a
+ * single test noticing. */
 static bool
 vp_query_is_counting(unsigned query_type)
 {
@@ -1957,15 +1965,118 @@ vp_query_is_counting(unsigned query_type)
    }
 }
 
+/* A query whose counts the device path produces itself: occlusion in the
+ * software merger kernels and the OM's passing-fragment counter, fragment
+ * invocations in the fragment wrapper, and the statistics a draw or dispatch
+ * defines by its parameters as it is issued. */
 static bool
-vp_query_is_tracked(const struct vp_context *vp, const struct pipe_query *q)
+vp_query_device_counted(unsigned query_type)
+{
+   return query_type == PIPE_QUERY_OCCLUSION_COUNTER ||
+          query_type == PIPE_QUERY_OCCLUSION_PREDICATE ||
+          query_type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE ||
+          query_type == PIPE_QUERY_PIPELINE_STATISTICS ||
+          query_type == PIPE_QUERY_PIPELINE_STATISTICS_SINGLE ||
+          query_type == PIPE_QUERY_PRIMITIVES_GENERATED;
+}
+
+static struct vp_counting_query *
+vp_query_find(const struct vp_context *vp, const struct pipe_query *q)
 {
    for (unsigned i = 0; i < vp->n_counting_queries; i++) {
-      if (vp->counting_queries[i] == q) {
-         return true;
+      if (vp->counting_queries[i].q == q) {
+         return &vp->counting_queries[i];
       }
    }
-   return false;
+   return NULL;
+}
+
+static bool vp_dev_upload(vx_device_h dev, const void *src, size_t bytes,
+                          vx_buffer_h *out_buf, uint64_t *out_addr);
+
+static bool
+vp_query_is_occlusion(unsigned query_type)
+{
+   return query_type == PIPE_QUERY_OCCLUSION_COUNTER ||
+          query_type == PIPE_QUERY_OCCLUSION_PREDICATE ||
+          query_type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE;
+}
+
+/* The context's query counters as they stand, after everything queued. Only an
+ * occlusion query reads the OM's counters, which count only while one is open. */
+static bool
+vp_query_counters(struct pipe_context *pipe, struct vp_context *vp, bool occlusion,
+                  uint64_t c[GFX_QC_COUNT])
+{
+   const struct vp_screen *vps = vp_reg_get(pipe->screen);
+   if (!vp->dev)
+      return false;
+   if (!vp->query_block) {
+      const uint64_t zero[GFX_QC_COUNT] = { 0 };
+      if (!vp_dev_upload(vp->dev, zero, sizeof zero, &vp->query_block, &vp->query_block_dev))
+         return false;
+   }
+   if (!vp_buffer_readback(vp->dev, vp->query_block, c, GFX_QC_COUNT * sizeof(uint64_t)))
+      return false;
+   for (unsigned k = 0; k < GFX_QC_COUNT; k++)
+      c[k] += vp->host_qc[k];
+   if (occlusion && vps->has_om) {
+      /* Each cluster answers with the sum of its OM cores' counters. */
+      uint32_t occ = 0;
+      for (uint32_t i = 0; i < vps->hw_num_clusters; i++) {
+         uint32_t v = 0;
+         if (vx_dcr_read(vp->dev, VX_DCR_OM_OCC_COUNT, i, &v) != 0)
+            return false;
+         occ += v;
+      }
+      vp->occ_om_total += (uint32_t)(occ - vp->occ_om_last);
+      vp->occ_om_last = occ;
+   }
+   c[GFX_QC_OCCLUSION] += vp->occ_om_total;
+   return true;
+}
+
+/* Add a finished query's device counts into llvmpipe's own, once llvmpipe's
+ * counts are final, so every result path -- the CPU read, the copy into a
+ * buffer, the render condition -- sees the sum. */
+static void
+vp_query_fold(struct pipe_context *pipe, struct vp_counting_query *cq)
+{
+   if (!cq || !cq->pending)
+      return;
+   struct llvmpipe_query *pq = (struct llvmpipe_query *)cq->q;
+   if (pq->fence) {
+      /* A fence llvmpipe has not issued yet would never signal. */
+      if (!lp_fence_issued(pq->fence))
+         llvmpipe_flush(pipe, NULL, __func__);
+      lp_fence_wait(pq->fence);
+   }
+   switch (cq->type) {
+   case PIPE_QUERY_OCCLUSION_COUNTER:
+   case PIPE_QUERY_OCCLUSION_PREDICATE:
+   case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
+      pq->end[0] += cq->delta[GFX_QC_OCCLUSION];
+      break;
+   case PIPE_QUERY_PIPELINE_STATISTICS:
+   case PIPE_QUERY_PIPELINE_STATISTICS_SINGLE:
+      pq->stats.ia_vertices    += cq->delta[GFX_QC_IA_VERTICES];
+      pq->stats.ia_primitives  += cq->delta[GFX_QC_IA_PRIMITIVES];
+      pq->stats.vs_invocations += cq->delta[GFX_QC_VS_INVOCATIONS];
+      pq->stats.c_invocations  += cq->delta[GFX_QC_CLIP_INVOCATIONS];
+      pq->stats.c_primitives   += cq->delta[GFX_QC_CLIP_PRIMITIVES];
+      pq->stats.cs_invocations += cq->delta[GFX_QC_CS_INVOCATIONS];
+      /* llvmpipe sums fragment invocations from its per-thread counts. */
+      pq->end[0] += cq->delta[GFX_QC_FS_INVOCATIONS];
+      break;
+   case PIPE_QUERY_PRIMITIVES_GENERATED:
+      /* Without a geometry shader every primitive goes to stream 0. */
+      if (cq->index == 0)
+         pq->num_primitives_generated[0] += (unsigned)cq->delta[GFX_QC_PRIMS_GENERATED];
+      break;
+   default:
+      break;
+   }
+   cq->pending = false;
 }
 
 static struct pipe_query *
@@ -1978,18 +2089,22 @@ vp_create_query(struct pipe_context *pipe, unsigned query_type, unsigned index)
    }
    if (vp->n_counting_queries == vp->counting_queries_cap) {
       const unsigned cap = vp->counting_queries_cap ? vp->counting_queries_cap * 2u : 16u;
-      struct pipe_query **grown =
+      struct vp_counting_query *grown =
          realloc(vp->counting_queries, cap * sizeof *grown);
       if (!grown) {
-         /* Unrecorded means unrecognised at begin_query, which would let a
-          * draw run on the device uncounted. Refuse the device path instead. */
-         vp->counting_query_lost = true;
-         return q;
+         /* An unrecorded query would let a draw run uncounted: fail its
+          * creation instead, which the application sees as out of memory. */
+         vp->lp_destroy_query(pipe, q);
+         return NULL;
       }
       vp->counting_queries = grown;
       vp->counting_queries_cap = cap;
    }
-   vp->counting_queries[vp->n_counting_queries++] = q;
+   struct vp_counting_query *cq = &vp->counting_queries[vp->n_counting_queries++];
+   memset(cq, 0, sizeof *cq);
+   cq->q = q;
+   cq->type = query_type;
+   cq->index = index;
    return q;
 }
 
@@ -1997,11 +2112,9 @@ static void
 vp_destroy_query(struct pipe_context *pipe, struct pipe_query *q)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   for (unsigned i = 0; i < vp->n_counting_queries; i++) {
-      if (vp->counting_queries[i] == q) {
-         vp->counting_queries[i] = vp->counting_queries[--vp->n_counting_queries];
-         break;
-      }
+   struct vp_counting_query *cq = vp_query_find(vp, q);
+   if (cq) {
+      *cq = vp->counting_queries[--vp->n_counting_queries];
    }
    vp->lp_destroy_query(pipe, q);
 }
@@ -2010,8 +2123,21 @@ static bool
 vp_begin_query(struct pipe_context *pipe, struct pipe_query *q)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   if (vp_query_is_tracked(vp, q)) {
+   struct vp_counting_query *cq = vp_query_find(vp, q);
+   if (cq) {
       vp->n_open_counting_queries++;
+      cq->pending = false;
+      if (!vp_query_device_counted(cq->type)) {
+         vp->n_open_cpu_queries++;
+      } else {
+         const bool occlusion = vp_query_is_occlusion(cq->type);
+         cq->dev_ok = vp_query_counters(pipe, vp, occlusion, cq->start);
+         if (!cq->dev_ok && vp->dev)
+            mesa_loge("vortexpipe: query counters unreadable at begin; the query "
+                      "reports llvmpipe's counts only");
+         if (occlusion)
+            vp->n_open_occlusion++;
+      }
    }
    return vp->lp_begin_query(pipe, q);
 }
@@ -2020,12 +2146,59 @@ static bool
 vp_end_query(struct pipe_context *pipe, struct pipe_query *q)
 {
    struct vp_context *vp = vp_reg_get(pipe);
+   struct vp_counting_query *cq = vp_query_find(vp, q);
    /* A timestamp query ends without ever beginning, so only a tracked one is
-    * decremented, and never below zero. */
-   if (vp_query_is_tracked(vp, q) && vp->n_open_counting_queries > 0) {
+    * counted down, and never below zero. */
+   if (cq && vp->n_open_counting_queries > 0) {
       vp->n_open_counting_queries--;
+      if (!vp_query_device_counted(cq->type)) {
+         if (vp->n_open_cpu_queries > 0)
+            vp->n_open_cpu_queries--;
+      } else {
+         const bool occlusion = vp_query_is_occlusion(cq->type);
+         if (occlusion && vp->n_open_occlusion > 0)
+            vp->n_open_occlusion--;
+         uint64_t now[GFX_QC_COUNT];
+         if (cq->dev_ok) {
+            if (vp_query_counters(pipe, vp, occlusion, now)) {
+               for (unsigned k = 0; k < GFX_QC_COUNT; k++)
+                  cq->delta[k] = now[k] - cq->start[k];
+               cq->pending = true;
+            } else {
+               mesa_loge("vortexpipe: query counters unreadable at end; the query "
+                         "reports llvmpipe's counts only");
+            }
+         }
+      }
    }
    return vp->lp_end_query(pipe, q);
+}
+
+static bool
+vp_get_query_result(struct pipe_context *pipe, struct pipe_query *q, bool wait,
+                    union pipe_query_result *result)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   struct vp_counting_query *cq = vp_query_find(vp, q);
+   if (cq && cq->pending) {
+      struct llvmpipe_query *pq = (struct llvmpipe_query *)q;
+      if (!wait && pq->fence && !lp_fence_signalled(pq->fence)) {
+         /* A fence llvmpipe has not issued yet would never signal. */
+         if (!lp_fence_issued(pq->fence))
+            llvmpipe_flush(pipe, NULL, __func__);
+         return false;
+      }
+      vp_query_fold(pipe, cq);
+   }
+   return vp->lp_get_query_result(pipe, q, wait, result);
+}
+
+static void
+vp_set_active_query_state(struct pipe_context *pipe, bool enable)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   vp->queries_disabled = !enable;
+   vp->lp_set_active_query_state(pipe, enable);
 }
 
 static void
@@ -4420,6 +4593,10 @@ vp_rast_state_make(const struct vp_context *vp, uint32_t cull_mode,
    if (r && !r->multisample)
       rs.rast |= GFX_FS_RAST_CENTRE;
    rs.sample_mask = vp->sample_mask;
+   const bool counting = !vp->queries_disabled;
+   rs.query_block = (counting && vp->n_open_counting_queries > vp->n_open_cpu_queries)
+                  ? vp->query_block_dev : 0u;
+   rs.occ_count = counting && vp->n_open_occlusion > 0;
    if (r && r->line_stipple_enable && lines) {
       rs.rast |= GFX_FS_RAST_PACK(r->line_stipple_pattern, r->line_stipple_factor + 1, false);
       /* A strip's segments carry the counter on, restarting where primitive
@@ -4908,6 +5085,7 @@ vp_render_condition(struct pipe_context *pipe, struct pipe_query *query,
 {
    struct vp_context *vp = vp_reg_get(pipe);
    vp->render_cond_query = (query != NULL);
+   vp->render_cond_q     = query;
    vp->render_cond_buf   = NULL;
    vp->lp_render_condition(pipe, query, condition, mode);
 }
@@ -4924,6 +5102,27 @@ vp_render_condition_mem(struct pipe_context *pipe, struct pipe_resource *buffer,
    vp->lp_render_condition_mem(pipe, buffer, offset, condition);
 }
 
+/* The statistics a device draw defines by its parameters, counted as it is
+ * issued: what the input assembler and the vertex stage produce for `views`
+ * replays of the draw. `assembled` is the primitive count setup reports for a
+ * strip it expands, 0 to derive it from the vertex count. */
+static void
+vp_count_draw(struct vp_context *vp, const struct pipe_draw_info *info,
+              unsigned vertices, unsigned count, uint64_t assembled, unsigned views)
+{
+   if (vp->queries_disabled)
+      return;
+   const uint64_t inst = (uint64_t)info->instance_count * views;
+   const uint64_t prims = (assembled ? assembled
+      : (uint64_t)u_decomposed_prims_for_vertices(info->mode, count)) * inst;
+   vp->host_qc[GFX_QC_IA_VERTICES]      += (uint64_t)vertices * inst;
+   vp->host_qc[GFX_QC_VS_INVOCATIONS]   += (uint64_t)vertices * inst;
+   vp->host_qc[GFX_QC_IA_PRIMITIVES]    += prims;
+   vp->host_qc[GFX_QC_PRIMS_GENERATED]  += prims;
+   vp->host_qc[GFX_QC_CLIP_INVOCATIONS] += prims;
+   vp->host_qc[GFX_QC_CLIP_PRIMITIVES]  += prims;
+}
+
 static void
 vp_draw_vbo(struct pipe_context *pipe,
             const struct pipe_draw_info *info,
@@ -4934,17 +5133,14 @@ vp_draw_vbo(struct pipe_context *pipe,
 {
    struct vp_context *vp = vp_reg_get(pipe);
    struct vp_cso     *vs = vp->cur_vs;
+   /* The views of a multiview pass llvmpipe still has to draw, 0 for all. */
+   uint8_t lp_views = 0;
    struct vp_cso     *fs = vp->cur_fs;
 
-   /* A memory predicate gates every path here; the llvmpipe fallback would
-    * re-test it harmlessly. Same polarity as llvmpipe_check_render_cond. */
-   if (vp->render_cond_buf) {
-      uint32_t pred = 0;
-      pipe_buffer_read(pipe, vp->render_cond_buf, vp->render_cond_offset,
-                       sizeof(pred), &pred);
-      if ((pred == 0) != vp->render_cond_cond)
-         return;
-   }
+   /* The render condition gates every path here; the llvmpipe fallback would
+    * re-test it harmlessly. */
+   if (vp_render_cond_skips(pipe, vp))
+      return;
 
    /* An indirect draw carries its vertex count, instance count and first
     * vertex in a buffer rather than in the call. Nothing below reads that
@@ -5051,9 +5247,7 @@ vp_draw_vbo(struct pipe_context *pipe,
     * the divisor travels in the attribute table and the VS indexes by
     * instance/divisor. */
    bool device_draw =
-      /* a query-based render condition has no host-visible predicate word, and
-       * only llvmpipe's own draw loop can test it */
-      !vp->render_cond_query && vp->dev && vs &&
+      vp->dev && vs &&
       !indirect && num_draws == 1 &&
       info->instance_count >= 1 &&
       (list_mode || expand_strip) &&
@@ -5069,9 +5263,7 @@ vp_draw_vbo(struct pipe_context *pipe,
 
    enum vp_cpu_reason why = VP_CPU_DEVICE_ERROR;
    if (!simple) {
-      if (vp->render_cond_query)
-         why = VP_CPU_RENDER_COND;
-      else if (!vp->dev)
+      if (!vp->dev)
          why = VP_CPU_NO_DEVICE;
       else if (!vs || !vs->vxbin || !vs->vs_layout.stride)
          why = VP_CPU_NO_KERNEL;
@@ -5082,7 +5274,12 @@ vp_draw_vbo(struct pipe_context *pipe,
    }
 
    if (simple) {
-      uint32_t count  = draws[0].count;
+      /* Vertices past the last complete primitive start none: the input
+       * assembler drops them, so they are neither shaded nor counted. */
+      unsigned vertices = draws[0].count;
+      if (!u_trim_pipe_prim(info->mode, &vertices))
+         return;
+      uint32_t count  = vertices;
       uint32_t stride = vs->vs_layout.stride;
       /* the device draw is indexed whenever it consumes an index buffer: a
        * genuinely indexed source, or a strip/fan we translate to an index list. */
@@ -5105,15 +5302,12 @@ vp_draw_vbo(struct pipe_context *pipe,
          goto llvmpipe;
       }
 
-      /* An open occlusion or statistics query is counted by llvmpipe's
-       * rasterizer as it draws, and a draw that runs on the device never
-       * reaches it -- the query would come back zero, with no error and no
-       * fallback, because the query state lives entirely in llvmpipe and
-       * nothing here would otherwise notice. Stand aside while one is open:
-       * llvmpipe then both renders and counts, and the result is exact. This
-       * is a refusal, not a limitation of the device -- counting passing
-       * samples in the output merger is what would let such a draw stay. */
-      if (vp->n_open_counting_queries || vp->counting_query_lost) {
+      /* A query only llvmpipe counts is counted as llvmpipe draws, and a draw
+       * that runs on the device never reaches it -- the query would come back
+       * short with no error. Stand aside while one is open; a device-counted
+       * query (vp_query_device_counted) lets the draw stay and count into the
+       * context's counter block. */
+      if (vp->n_open_cpu_queries) {
          why = VP_CPU_QUERY;
          goto llvmpipe;
       }
@@ -5186,6 +5380,9 @@ vp_draw_vbo(struct pipe_context *pipe,
        * can't be gathered, drop the whole draw to llvmpipe. */
       uint64_t    index_dev = 0;
       uint64_t    strip_heads = 0;
+      /* The primitives the input assembler makes of the draw as issued, for the
+       * statistics; a strip or restart expanded to a list counts them here. */
+      uint64_t    assembled = 0;
       vx_buffer_h ibuf      = NULL;
       bool index_ok;
       if (expand_strip || restart) {
@@ -5196,8 +5393,10 @@ vp_draw_vbo(struct pipe_context *pipe,
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
             return;
          }
-         if (index_ok)
+         if (index_ok) {
+            assembled = tris;
             count = tris * vp_prim_verts(info->mode);
+         }
       } else {
          index_ok = !indexed ||
                     vp_gather_index_u32(pipe, vp, info, draws, &index_dev, &ibuf);
@@ -5302,6 +5501,8 @@ vp_draw_vbo(struct pipe_context *pipe,
                               vp->cur_rast->rasterizer_discard)) {
             if (!(vs->vs_nir && vs->vs_nir->info.writes_memory)) {
                vp_dbg("vortexpipe: draw_vbo -> no primitive survives, nothing drawn");
+               vp_count_draw(vp, info, vertices, count, assembled,
+                             vp->fb_viewmask ? util_bitcount(vp->fb_viewmask) : 1u);
                vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
                if (ibuf) vx_buffer_release(ibuf);
                return;
@@ -5666,6 +5867,7 @@ vp_draw_vbo(struct pipe_context *pipe,
              * what carries the finished view back to its own layer: vp_fb_ensure
              * resolves the current planes whenever the key it is asked for
              * differs. */
+            uint8_t drawn_views = 0;
             for (unsigned v = first_layer; v < 8u; v++) {
                if (vmask && !(vmask & (1u << v))) {
                   continue;
@@ -5708,10 +5910,20 @@ vp_draw_vbo(struct pipe_context *pipe,
                                      sc_used ? &sc_rect : NULL,
                                      &fs_consts, &vs_consts,
                                      use_mrt ? &mrt : NULL);
+               if (drew) {
+                  vp_count_draw(vp, info, vertices, count, assembled, 1u);
+                  drawn_views |= vmask ? (uint8_t)(1u << v) : 0u;
+               }
                if (!drew || !vmask) {
                   break;
                }
             }
+            /* Views the device finished before one failed: llvmpipe draws only
+             * the rest, or it would blend and count the finished ones twice.
+             * Each finished view was synced out as the planes moved on, and the
+             * fallback's invalidate carries back whatever is left resident. */
+            if (!drew && drawn_views)
+               lp_views = vmask & ~drawn_views;
          }
          for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++)
             if (cbxfer[i]) pipe_buffer_unmap(pipe, cbxfer[i]);
@@ -5744,6 +5956,11 @@ vp_draw_vbo(struct pipe_context *pipe,
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
             if (ibuf) vx_buffer_release(ibuf);
             return;
+         }
+         if (lp_views) {
+            vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
+            if (ibuf) vx_buffer_release(ibuf);
+            goto llvmpipe;
          }
          /* hw path failed → fall through to VS-on-Vortex + llvmpipe raster */
       }
@@ -5809,6 +6026,14 @@ llvmpipe:
       return;
    /* sync + drop any resident hw renders before llvmpipe draws into the FB. */
    vp_fb_invalidate(pipe, vp);
+   if (lp_views) {
+      struct pipe_framebuffer_state rest = vp->fb_state;
+      rest.viewmask = lp_views;
+      vp->lp_set_framebuffer_state(pipe, &rest);
+      vp->lp_draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
+      vp->lp_set_framebuffer_state(pipe, &vp->fb_state);
+      return;
+   }
    vp->lp_draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
 }
 
@@ -5856,6 +6081,8 @@ vp_context_destroy(struct pipe_context *pipe)
 
    util_unreference_framebuffer_state(&vp->fb_state);
    free(vp->counting_queries);
+   if (vp->query_block)
+      vx_buffer_release(vp->query_block);
    vp->counting_queries = NULL;
    vp->n_counting_queries = 0;
    vp->counting_queries_cap = 0;
@@ -5985,8 +6212,7 @@ static bool vp_clear_zs_device(struct pipe_context *pipe, struct vp_context *vp,
                                struct pipe_surface *dst, unsigned flags,
                                double depth, unsigned stencil,
                                unsigned x, unsigned y, unsigned w, unsigned h);
-static bool vp_render_cond_skips(struct pipe_context *pipe, struct vp_context *vp,
-                                 bool *needs_cpu);
+static bool vp_render_cond_skips(struct pipe_context *pipe, struct vp_context *vp);
 
 static void
 vp_clear_texture(struct pipe_context *pipe, struct pipe_resource *res,
@@ -6009,11 +6235,9 @@ vp_clear_render_target(struct pipe_context *pipe, struct pipe_surface *dst,
                        bool render_condition_enabled)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   bool needs_cpu = false;
-   if (render_condition_enabled && vp_render_cond_skips(pipe, vp, &needs_cpu))
+   if (render_condition_enabled && vp_render_cond_skips(pipe, vp))
       return;
-   if ((render_condition_enabled && needs_cpu) ||
-       !vp_clear_rt_device(pipe, vp, dst, color, dstx, dsty, width, height)) {
+   if (!vp_clear_rt_device(pipe, vp, dst, color, dstx, dsty, width, height)) {
       if (!vp_cpu_work(vp, "clear_render_target", VP_CPU_CLEAR, true)) {
          vp->lp_clear_render_target(pipe, dst, color, dstx, dsty, width, height,
                                     render_condition_enabled);
@@ -6030,11 +6254,9 @@ vp_clear_depth_stencil(struct pipe_context *pipe, struct pipe_surface *dst,
                        bool render_condition_enabled)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   bool needs_cpu = false;
-   if (render_condition_enabled && vp_render_cond_skips(pipe, vp, &needs_cpu))
+   if (render_condition_enabled && vp_render_cond_skips(pipe, vp))
       return;
-   if ((render_condition_enabled && needs_cpu) ||
-       !vp_clear_zs_device(pipe, vp, dst, clear_flags, depth, stencil,
+   if (!vp_clear_zs_device(pipe, vp, dst, clear_flags, depth, stencil,
                            dstx, dsty, width, height)) {
       if (!vp_cpu_work(vp, "clear_depth_stencil", VP_CPU_CLEAR, true)) {
          vp->lp_clear_depth_stencil(pipe, dst, clear_flags, depth, stencil,
@@ -6166,13 +6388,18 @@ vp_copy_region_device(struct pipe_context *pipe, struct vp_context *vp,
 }
 
 /* For an operation that honours the render condition: true when the bound
- * memory predicate says to skip it. A query predicate has no host-visible word,
- * so only llvmpipe can test it (*needs_cpu). */
+ * predicate says to skip it. */
 static bool
-vp_render_cond_skips(struct pipe_context *pipe, struct vp_context *vp,
-                     bool *needs_cpu)
+vp_render_cond_skips(struct pipe_context *pipe, struct vp_context *vp)
 {
-   *needs_cpu = vp->render_cond_query;
+   /* A query predicate is the query's result: its device counts folded into
+    * llvmpipe's, then llvmpipe's own test with the condition's polarity. The
+    * fold waits for the query even in a no-wait mode, which may wait; testing
+    * first could read llvmpipe's count without the device's. */
+   if (vp->render_cond_query) {
+      vp_query_fold(pipe, vp_query_find(vp, vp->render_cond_q));
+      return !llvmpipe_check_render_cond(llvmpipe_context(pipe));
+   }
    if (!vp->render_cond_buf)
       return false;
    uint32_t pred = 0;
@@ -6974,13 +7201,10 @@ vp_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    if (info && (vp_blit_resolve_device(pipe, vp, info) ||
                 vp_blit_resolve_zs_device(pipe, vp, info)))
       return;
-   bool needs_cpu = false;
-   if (info && info->render_condition_enable &&
-       vp_render_cond_skips(pipe, vp, &needs_cpu))
+   if (info && info->render_condition_enable && vp_render_cond_skips(pipe, vp))
       return;
-   if (info && !(info->render_condition_enable && needs_cpu) &&
-       (vp_blit_as_copy(pipe, vp, info) || vp_blit_raw_device(pipe, vp, info) ||
-        vp_blit_device(pipe, vp, info))) {
+   if (info && (vp_blit_as_copy(pipe, vp, info) || vp_blit_raw_device(pipe, vp, info) ||
+                vp_blit_device(pipe, vp, info))) {
       vp_dirty_resource(pipe, info->dst.resource);
       return;
    }
@@ -7019,8 +7243,7 @@ vp_clear(struct pipe_context *pipe, unsigned buffers,
 {
    struct vp_context *vp = vp_reg_get(pipe);
    const struct pipe_framebuffer_state *fb = &vp->fb_state;
-   bool needs_cpu = false;
-   if (vp_render_cond_skips(pipe, vp, &needs_cpu))
+   if (vp_render_cond_skips(pipe, vp))
       return;
 
    unsigned x0 = 0, y0 = 0, x1 = fb->width, y1 = fb->height;
@@ -7030,7 +7253,7 @@ vp_clear(struct pipe_context *pipe, unsigned buffers,
       x1 = MIN2(scissor_state->maxx, x1);
       y1 = MIN2(scissor_state->maxy, y1);
    }
-   bool ok = !needs_cpu;
+   bool ok = true;
    if (x1 > x0 && y1 > y0) {
       for (unsigned i = 0; ok && i < fb->nr_cbufs; i++) {
          if ((buffers & (PIPE_CLEAR_COLOR0 << i)) && fb->cbufs[i])
@@ -7074,6 +7297,9 @@ vp_get_query_result_resource(struct pipe_context *pipe, struct pipe_query *q,
                              unsigned offset)
 {
    struct vp_context *vp = vp_reg_get(pipe);
+   /* Folded even without PIPE_QUERY_WAIT: llvmpipe could find the query done
+    * and write a result that lacks the device's counts. */
+   vp_query_fold(pipe, vp_query_find(vp, q));
    vp_cpu_work(vp, "get_query_result_resource", VP_CPU_QUERY_RESULT, false);
    vp->lp_get_query_result_resource(pipe, q, flags, result_type, index,
                                     resource, offset);
@@ -7115,6 +7341,8 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    vp->lp_destroy_query        = pipe->destroy_query;
    vp->lp_begin_query          = pipe->begin_query;
    vp->lp_end_query            = pipe->end_query;
+   vp->lp_get_query_result     = pipe->get_query_result;
+   vp->lp_set_active_query_state = pipe->set_active_query_state;
    vp->lp_create_dsa_state     = pipe->create_depth_stencil_alpha_state;
    vp->lp_bind_dsa_state       = pipe->bind_depth_stencil_alpha_state;
    vp->lp_delete_dsa_state     = pipe->delete_depth_stencil_alpha_state;
@@ -7175,6 +7403,8 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
       pipe->draw_mesh_tasks    = vp_draw_mesh_tasks;
    if (vp->lp_get_query_result_resource)
       pipe->get_query_result_resource = vp_get_query_result_resource;
+   if (vp->lp_set_active_query_state)
+      pipe->set_active_query_state = vp_set_active_query_state;
 
    pipe->create_compute_state = vp_create_compute_state;
    pipe->bind_compute_state   = vp_bind_compute_state;
@@ -7196,6 +7426,7 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    pipe->destroy_query        = vp_destroy_query;
    pipe->begin_query          = vp_begin_query;
    pipe->end_query            = vp_end_query;
+   pipe->get_query_result     = vp_get_query_result;
    pipe->flush                 = vp_flush;
    pipe->create_depth_stencil_alpha_state = vp_create_dsa_state;
    pipe->bind_depth_stencil_alpha_state   = vp_bind_dsa_state;
