@@ -193,6 +193,7 @@ vp_create_compute_state(struct pipe_context *pipe,
       cso->num_tex_pairs = cs_pairs > 0 ? (unsigned)cs_pairs : 0u;
       cso->uses_addr_table  = vp_nir_uses_addr_table(cs_nir);
       cso->typeless_indexed = vp_nir_typeless_indexed(cs_nir);
+      cso->indexed_cbufs    = vp_nir_indexed_image_cbufs(cs_nir);
       if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24, 0)) {
          if (vp_compile_vxbin(ir, VP_STARTUP_FS, vp_nir_uses_sw_abi(cs_nir),
                               &cso->vxbin, &cso->vxbin_size))
@@ -282,6 +283,7 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_MESH]          = "mesh-draw",
    [VP_CPU_LAYERED]       = "layered-side-effects",
    [VP_CPU_XFB]           = "transform-feedback",
+   [VP_CPU_SPARSE]        = "sparse-image",
 };
 
 /* Counts one llvmpipe execution of `op` under `why`. Under STRICT each reason
@@ -316,6 +318,11 @@ static bool vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
                               int cbuf, const uint8_t *blob, uint32_t bytes,
                               bool want_tex, bool want_fmt, struct vp_tex_heap *heap);
 static bool vp_desc_is_view(const struct vp_context *vp, const struct lp_descriptor *d);
+static bool vp_storage_images_addressable(const struct vp_context *vp,
+                                          const struct vp_desc *descs, uint32_t num_descs,
+                                          uint32_t indexed_cbufs,
+                                          const void *const data[GFX_FS_DESC_SLOTS],
+                                          const uint32_t size[GFX_FS_DESC_SLOTS]);
 static bool vp_build_tex_partners(struct pipe_context *pipe, struct vp_context *vp,
                                   const struct vp_tex_partner *pt, unsigned num,
                                   const void *const data[GFX_FS_DESC_SLOTS],
@@ -443,13 +450,18 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
          if (!m) { cxfer[i] = NULL; cb_ok = false; break; }
          cb.data[i] = (const uint8_t *)m + vp->cbuf_off[i];
          cb.size[i] = vp->cbuf_sz[i];
-         if ((cso->bindless_tex || cso->typeless_indexed) &&
+      }
+      if (cb_ok && !vp_storage_images_addressable(vp, cso->descs, cso->num_descs,
+                                                  cso->indexed_cbufs, cb.data, cb.size)) {
+         why = VP_CPU_SPARSE;
+         cb_ok = false;
+      }
+      for (unsigned i = 0; cb_ok && i < GFX_FS_DESC_SLOTS; i++) {
+         if (cb.data[i] && (cso->bindless_tex || cso->typeless_indexed) &&
              !vp_build_tex_heap(pipe, vp, cso->descs, cso->num_descs, (int)i,
                                 cb.data[i], cb.size[i], cso->bindless_tex,
-                                cso->typeless_indexed, &cb.heap[i])) {
+                                cso->typeless_indexed, &cb.heap[i]))
             cb_ok = false;
-            break;
-         }
       }
       if (cb_ok && !vp_build_tex_pairs(pipe, vp, cso->tex_pairs, cso->num_tex_pairs,
                                        cb.data, cb.size, &cb.pairs))
@@ -803,6 +815,7 @@ vp_create_vs_state(struct pipe_context *pipe,
       vp_scan_descriptors((struct nir_shader *)state->ir.nir,
                           cso->descs, &cso->num_descs);
       cso->typeless_indexed = vp_nir_typeless_indexed((struct nir_shader *)state->ir.nir);
+      cso->indexed_cbufs = vp_nir_indexed_image_cbufs((struct nir_shader *)state->ir.nir);
    }
 
    cso->lp_cso = vp->lp_create_vs_state(pipe, state);
@@ -1227,6 +1240,7 @@ vp_create_fs_state(struct pipe_context *pipe,
       vp_scan_descriptors((struct nir_shader *)state->ir.nir,
                           cso->descs, &cso->num_descs);
       cso->typeless_indexed = vp_nir_typeless_indexed((struct nir_shader *)state->ir.nir);
+      cso->indexed_cbufs = vp_nir_indexed_image_cbufs((struct nir_shader *)state->ir.nir);
       cso->fs_uses_tex = vp_nir_uses_tex((struct nir_shader *)state->ir.nir);
       /* The device's own copy of the shader, lowered for a warp rather than for
        * llvmpipe's vector width. Subgroup lowering constant-folds
@@ -3217,7 +3231,7 @@ vp_desc_image_bytes(const void *desc)
       span = (uint32_t)img->depth * img->img_stride;
    if (img->num_samples > 1 && img->sample_stride)
       span += (uint32_t)(img->num_samples - 1) * img->sample_stride;
-   return img->base_offset + span;
+   return span;
 }
 
 /* Replace the host function-table pointer in a device copy of an image
@@ -4042,6 +4056,97 @@ vp_desc_is_view(const struct vp_context *vp, const struct lp_descriptor *d)
       if (vp->views[i].functions == d->functions)
          return true;
    return false;
+}
+
+/* Is `d` a storage image view of a sparse texture? A texel buffer on a sparse
+ * buffer is not: the buffer is linear, and so is the device's addressing. */
+static bool
+vp_desc_sparse_texture(const struct lp_descriptor *d)
+{
+   const struct lp_texture_functions *f = d->functions;
+   return d->image.base && f && f->state.tiled && f->state.res_target != PIPE_BUFFER;
+}
+
+/* Does the device's linear addressing of a sparse texture's storage view, x * bpp
+ * + y * row_stride + layer * img_stride, land where llvmpipe's tiled one does
+ * (lp_build_tiled_sample_offset)? Within one tile column row y sits at
+ * (y / th) * 64 KiB + (y % th) * tw * bpp tiled: the two agree when the rows are
+ * exactly one tile wide, and either one tile spans the level's height or a
+ * th-row band is a whole 64 KiB tile -- which a 3D tile, several slices deep,
+ * never is. Slices and layers then advance by whole tiles. */
+static bool
+vp_sparse_view_linear(const struct lp_descriptor *d)
+{
+   const struct lp_static_texture_state *st = &((const struct lp_texture_functions *)
+                                                d->functions)->state;
+   const enum pipe_format fmt = st->res_format;
+   unsigned dims = 1;
+   switch (st->res_target) {
+   case PIPE_TEXTURE_2D:
+   case PIPE_TEXTURE_CUBE:
+   case PIPE_TEXTURE_RECT:
+   case PIPE_TEXTURE_2D_ARRAY:
+      dims = 2;
+      break;
+   case PIPE_TEXTURE_3D:
+      dims = 3;
+      break;
+   default:
+      break;
+   }
+   const unsigned samples = MAX2(st->tiled_samples, 1u);
+   const uint32_t bpp = util_format_get_blocksize(fmt);
+   const uint32_t tw = util_format_get_tilesize(fmt, dims, samples, 0);
+   const uint32_t th = util_format_get_tilesize(fmt, dims, samples, 1);
+   if (util_format_get_nblocksx(fmt, d->image.width) > tw ||
+       d->image.row_stride != (uint64_t)tw * bpp)
+      return false;
+   if (util_format_get_nblocksy(fmt, d->image.height) <= th)
+      return true;
+   return dims != 3 && (uint64_t)tw * th * bpp == 64u * 1024u;
+}
+
+/* Can the device run a shader against the storage images it reaches through
+ * `descs` in the bound blobs? A sparse texture's view must be addressable
+ * linearly (vp_sparse_view_linear), and must not be sparse-loaded: the device
+ * holds no residency to answer that load with. An image reached through a
+ * run-time index is translated from its host address on the device, which no
+ * device range covers for a sparse texture's reservation, so the blobs such
+ * accesses index (`indexed_cbufs`) must hold no sparse storage view. A sampled
+ * view whose static state matches a storage view's shares its function table
+ * (llvmpipe_register_texture), and the blob does not record which a slot holds,
+ * so a sampled sparse texture in an indexed blob is refused as well. */
+static bool
+vp_storage_images_addressable(const struct vp_context *vp,
+                              const struct vp_desc *descs, uint32_t num_descs,
+                              uint32_t indexed_cbufs,
+                              const void *const data[GFX_FS_DESC_SLOTS],
+                              const uint32_t size[GFX_FS_DESC_SLOTS])
+{
+   struct lp_descriptor d;
+   for (uint32_t i = 0; i < num_descs; i++) {
+      const unsigned ci = descs[i].cbuf_index;
+      if (descs[i].kind != VP_DESC_IMAGE || ci >= GFX_FS_DESC_SLOTS || !data[ci] ||
+          descs[i].offset + sizeof d > size[ci])
+         continue;
+      memcpy(&d, (const uint8_t *)data[ci] + descs[i].offset, sizeof d);
+      if (vp_desc_sparse_texture(&d) &&
+          (descs[i].sparse_load || !vp_sparse_view_linear(&d)))
+         return false;
+   }
+   for (unsigned ci = 0; ci < GFX_FS_DESC_SLOTS; ci++) {
+      if (!(indexed_cbufs & (1u << ci)) || !data[ci])
+         continue;
+      for (uint32_t off = 0; off + sizeof d <= size[ci]; off += VP_DESC_STRIDE) {
+         memcpy(&d, (const uint8_t *)data[ci] + off, sizeof d);
+         bool storage = false;
+         for (unsigned k = 0; k < vp->n_image_functions && !storage; k++)
+            storage = vp->image_functions[k] == d.functions;
+         if (storage && vp_desc_sparse_texture(&d))
+            return false;
+      }
+   }
+   return true;
 }
 
 /* ---- graphics: output-merger state ----------------------- */
@@ -5183,11 +5288,13 @@ vp_count_draw(struct vp_context *vp, const struct pipe_draw_info *info,
 /* Gather the vertex stage's bound constant buffers for vp_raster_draw: its own
  * table, since the VS overlays vertex meanings on the arg-block slots the
  * compute path uses for constant buffers. With `resident` clear only the
- * buffers are mapped. Released, mapped or not, by vp_vs_consts_release. */
+ * buffers are mapped. A storage image the device cannot address fails the
+ * gather with *why set to VP_CPU_SPARSE. Released, mapped or not, by
+ * vp_vs_consts_release. */
 static bool
 vp_vs_consts_gather(struct pipe_context *pipe, struct vp_context *vp, const struct vp_cso *vs,
                     bool resident, struct vp_fs_consts *c,
-                    struct pipe_transfer *xfer[GFX_FS_DESC_SLOTS])
+                    struct pipe_transfer *xfer[GFX_FS_DESC_SLOTS], enum vp_cpu_reason *why)
 {
    bool ok = true;
    memset(c, 0, sizeof(*c));
@@ -5221,6 +5328,11 @@ vp_vs_consts_gather(struct pipe_context *pipe, struct vp_context *vp, const stru
                                                 vs->num_tex_partners, c->data, c->size,
                                                 &c->partners)) {
       mesa_loge("vortexpipe: vertex shader texture partners could not be made resident");
+      ok = false;
+   }
+   if (ok && !vp_storage_images_addressable(vp, vs->descs, vs->num_descs, vs->indexed_cbufs,
+                                            c->data, c->size)) {
+      *why = VP_CPU_SPARSE;
       ok = false;
    }
    return ok;
@@ -5385,13 +5497,13 @@ vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso
                  bool indexed, const struct vp_vertex_input *vin, uint64_t index_dev,
                  const struct vp_rast_state *rs, const struct vp_viewports *vports,
                  unsigned vertices, uint64_t assembled, bool xfb_counts,
-                 uint8_t *drawn_views, bool *captured)
+                 uint8_t *drawn_views, bool *captured, enum vp_cpu_reason *why)
 {
    *drawn_views = 0;
    *captured = false;
    struct vp_fs_consts vs_consts;
    struct pipe_transfer *xfer[GFX_FS_DESC_SLOTS];
-   bool ok = vp_vs_consts_gather(pipe, vp, vs, true, &vs_consts, xfer);
+   bool ok = vp_vs_consts_gather(pipe, vp, vs, true, &vs_consts, xfer, why);
    struct vp_xfb_params xfbp;
    if (ok && !vp_xfb_params_make(vp, vs, vp_prim_verts(info->mode), rs->query_block, &xfbp)) {
       mesa_loge("vortexpipe: transform-feedback buffers could not be made resident");
@@ -5762,10 +5874,11 @@ vp_draw_vbo(struct pipe_context *pipe,
                                                                pipe->screen->caps.max_point_size,
                                                                strip_heads);
             uint8_t drawn_views = 0;
+            why = VP_CPU_DEVICE_ERROR;
             drew = vp_draw_vs_batch(pipe, vp, vs, info, drawid_offset, draws, count, indexed,
                                     vs->vs_layout.needs_vertex_input ? &vin : NULL,
                                     index_dev, &rs, &vports, vertices, assembled,
-                                    xfb_counts, &drawn_views, &xfb_captured);
+                                    xfb_counts, &drawn_views, &xfb_captured, &why);
             /* Views the device finished are not drawn or counted again. */
             if (!drew && drawn_views)
                lp_views = vp->fb_viewmask & ~drawn_views;
@@ -5774,7 +5887,8 @@ vp_draw_vbo(struct pipe_context *pipe,
          if (ibuf) vx_buffer_release(ibuf);
          if (drew)
             return;
-         why = vin_ok ? VP_CPU_DEVICE_ERROR : VP_CPU_VERTEX_INPUT;
+         if (!vin_ok)
+            why = VP_CPU_VERTEX_INPUT;
          goto llvmpipe;
       }
 
@@ -6193,7 +6307,13 @@ vp_draw_vbo(struct pipe_context *pipe,
          /* Same gather for the vertex stage, which needs its own table. */
          struct vp_fs_consts vs_consts;
          struct pipe_transfer *vscbxfer[GFX_FS_DESC_SLOTS] = { NULL };
-         drew = vp_vs_consts_gather(pipe, vp, vs, drew, &vs_consts, vscbxfer) && drew;
+         drew = vp_vs_consts_gather(pipe, vp, vs, drew, &vs_consts, vscbxfer, &why) && drew;
+         if (drew && !vp_storage_images_addressable(vp, fs->descs, fs->num_descs,
+                                                    fs->indexed_cbufs,
+                                                    fs_consts.data, fs_consts.size)) {
+            why = VP_CPU_SPARSE;
+            drew = false;
+         }
          if (drew) {
             /* Claim the fixed FS device address for this variant, releasing
              * whichever image held it -- a compute kernel included, since both

@@ -327,6 +327,9 @@ struct vp_desc {
     * only ever loaded holds the bytes it was uploaded with, and copying those
     * back is pure work. */
    bool              writable;
+   /* True when this shader reads the descriptor with a sparse image load, whose
+    * residency code the launch must be able to answer for the bound view. */
+   bool              sparse_load;
 };
 #define VP_MAX_DESCS 256
 
@@ -407,6 +410,13 @@ bool vp_nir_uses_addr_table(struct nir_shader *nir);
  * a descriptor indexed at run time? That access reads the view's format from
  * the slot sideband (VP_DESC_SLOT_SIDEBAND). */
 bool vp_nir_typeless_indexed(struct nir_shader *nir);
+
+/* The constant buffers -- descriptor blobs -- from which the shader reaches a
+ * storage image through a descriptor indexed at run time, one bit per buffer
+ * index; UINT32_MAX when an address comes from no known blob. The device
+ * translates such an image's host address itself, so the launch cannot see
+ * which view it reads. */
+uint32_t vp_nir_indexed_image_cbufs(struct nir_shader *nir);
 
 /* Locate the FS's TEX-stage-0 sampled-image descriptor (cbuf_index, byte offset)
  * from its nir_tex_src_texture_handle, so a draw can read lp_jit_texture.base and

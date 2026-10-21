@@ -2192,6 +2192,23 @@ img_texel_coords(struct vp_tr *t, nir_intrinsic_instr *in,
       *layer = zero;
 }
 
+static bool
+img_is_sparse_load(const nir_intrinsic_instr *in)
+{
+   return in->intrinsic == nir_intrinsic_image_sparse_load ||
+          in->intrinsic == nir_intrinsic_bindless_image_sparse_load;
+}
+
+/* A sparse image load's residency code, its last component. The launch refuses
+ * a sparse load of a sparse texture (VP_CPU_SPARSE), so every image a device
+ * kernel sparse-loads is not a sparse texture, and every texel is resident. */
+static void
+emit_image_residency(struct vp_tr *t, nir_intrinsic_instr *in)
+{
+   ssa_set(t, in->def.index, in->def.num_components - 1,
+           LLVMConstInt(LLVMIntTypeInContext(t->ctx, in->def.bit_size), 1, false));
+}
+
 /* A storage-image value in the 32-bit lane the encoders take: a 16-bit float
  * widened to f32 bits, a 16-bit integer extended by the format's sign. */
 static LLVMValueRef
@@ -3517,13 +3534,17 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    /* Storage-image load/store. The image is a bindless descriptor whose device
     * address is src[0]; the texel is at base + emit_image_texel_off (row, layer
     * or slice, and sample). A format outside the table fails loud rather than
-    * writing wrong pixels. */
+    * writing wrong pixels. A sparse load also returns the texel's residency code
+    * as its last component. */
    case nir_intrinsic_image_load:
    case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_image_sparse_load:
+   case nir_intrinsic_bindless_image_sparse_load:
    case nir_intrinsic_image_store:
    case nir_intrinsic_bindless_image_store: {
       bool store = (in->intrinsic == nir_intrinsic_image_store ||
                     in->intrinsic == nir_intrinsic_bindless_image_store);
+      const bool sparse = img_is_sparse_load(in);
       enum pipe_format fmt = nir_intrinsic_format(in);
       if (fmt == PIPE_FORMAT_NONE) {
          if (store)
@@ -3683,6 +3704,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       } else {
          /* Image loads always yield a vec4; channels the format lacks read back
           * as 0 (G,B) and 1 (A) per Vulkan storage-image semantics. */
+         const unsigned ncomp = in->def.num_components - (sparse ? 1u : 0u);
          LLVMValueRef word = NULL;
          if (cls == IMG_UNORM8 || cls == IMG_RGB10A2_UNORM ||
              cls == IMG_RGB10A2_UINT || cls == IMG_RG11B10F)
@@ -3690,7 +3712,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
                LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), "img");
          LLVMTypeRef lt = t->i32;
          unsigned one = is_float ? 0x3f800000u : 1u;
-         for (unsigned c = 0; c < in->def.num_components; c++) {
+         for (unsigned c = 0; c < ncomp; c++) {
             LLVMValueRef val;
             if (c >= nchan) {
                val = LLVMConstInt(lt, (c == 3) ? one : 0u, false);
@@ -3759,6 +3781,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
             }
             ssa_set(t, in->def.index, c, img_lane_out(t, val, in->def.bit_size, is_float));
          }
+         if (sparse)
+            emit_image_residency(t, in);
       }
       break;
    }
@@ -4250,17 +4274,14 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    }
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
    LLVMValueRef desc = intr_src(t, in, 0);
-   LLVMValueRef base = emit_desc_base(t, in, desc, false, "imgbase");
-   LLVMValueRef boff = LLVMBuildZExt(t->b,
-      img_desc_u32(t, desc, offsetof(struct lp_jit_image, base_offset)), t->i64, "");
+   LLVMValueRef addr = emit_desc_base(t, in, desc, false, "imgbase");
    if (dim == GLSL_SAMPLER_DIM_MS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
       LLVMValueRef sample = LLVMBuildZExt(t->b, ssa_get(t, in->src[2].ssa->index, 0),
                                           t->i64, "");
       LLVMValueRef sstride = LLVMBuildZExt(t->b,
          img_desc_u32(t, desc, offsetof(struct lp_jit_image, sample_stride)), t->i64, "");
-      boff = LLVMBuildAdd(t->b, boff, LLVMBuildMul(t->b, sample, sstride, ""), "");
+      addr = LLVMBuildAdd(t->b, addr, LLVMBuildMul(t->b, sample, sstride, ""), "imgaddr");
    }
-   LLVMValueRef addr = LLVMBuildAdd(t->b, base, boff, "imgaddr");
    if (t->iptr != t->i64)
       addr = LLVMBuildTrunc(t->b, addr, t->iptr, "");
    LLVMValueRef row = img_desc_u32(t, desc, offsetof(struct lp_jit_image, row_stride));
@@ -4282,16 +4303,21 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    LLVMValueRef a[8] = { LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), row, istride,
                          x, y, layer, fmt, out };
    LLVMBuildCall2(t->b, fty, fn, a, 8, "");
-   for (unsigned c = 0; c < in->def.num_components && c < 4; c++) {
+   const bool sparse = img_is_sparse_load(in);
+   const unsigned ncomp = in->def.num_components - (sparse ? 1u : 0u);
+   for (unsigned c = 0; c < ncomp && c < 4; c++) {
       LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, c, false) };
       LLVMValueRef p = LLVMBuildGEP2(t->b, LLVMArrayType(t->i32, 4), out, idx, 2, "");
       ssa_set(t, in->def.index, c, LLVMBuildLoad2(t->b, t->i32, p, "texel"));
    }
+   if (sparse)
+      emit_image_residency(t, in);
 }
 
-/* A storage image texel's byte offset from the image base: x by the texel size,
- * y by the row stride, the layer (img_texel_coords) by the image stride, and a
- * multisample image's sample by the sample stride. */
+/* A storage image texel's byte offset from the image base, which already points
+ * at the view's level and first layer: x by the texel size, y by the row stride,
+ * the layer (img_texel_coords) by the image stride, and a multisample image's
+ * sample by the sample stride. */
 static LLVMValueRef
 emit_image_texel_off(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc, unsigned bpp)
 {
@@ -4304,9 +4330,7 @@ emit_image_texel_off(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc
       img_desc_u32(t, desc, offsetof(struct lp_jit_image, row_stride)), t->i64, "");
    LLVMValueRef istride = LLVMBuildZExt(t->b,
       img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride)), t->i64, "");
-   LLVMValueRef off = LLVMBuildZExt(t->b,
-      img_desc_u32(t, desc, offsetof(struct lp_jit_image, base_offset)), t->i64, "");
-   off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, c[0], LLVMConstInt(t->i64, bpp, false), ""), "");
+   LLVMValueRef off = LLVMBuildMul(t->b, c[0], LLVMConstInt(t->i64, bpp, false), "");
    off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, c[1], row, ""), "");
    off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, c[2], istride, ""), "");
    if (dim == GLSL_SAMPLER_DIM_MS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
@@ -4332,17 +4356,14 @@ emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    }
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
    LLVMValueRef desc = intr_src(t, in, 0);
-   LLVMValueRef base = emit_desc_base(t, in, desc, true, "imgbase");
-   LLVMValueRef boff = LLVMBuildZExt(t->b,
-      img_desc_u32(t, desc, offsetof(struct lp_jit_image, base_offset)), t->i64, "");
+   LLVMValueRef addr = emit_desc_base(t, in, desc, true, "imgbase");
    if (dim == GLSL_SAMPLER_DIM_MS) {
       LLVMValueRef sample = LLVMBuildZExt(t->b, ssa_get(t, in->src[2].ssa->index, 0),
                                           t->i64, "");
       LLVMValueRef sstride = LLVMBuildZExt(t->b,
          img_desc_u32(t, desc, offsetof(struct lp_jit_image, sample_stride)), t->i64, "");
-      boff = LLVMBuildAdd(t->b, boff, LLVMBuildMul(t->b, sample, sstride, ""), "");
+      addr = LLVMBuildAdd(t->b, addr, LLVMBuildMul(t->b, sample, sstride, ""), "imgaddr");
    }
-   LLVMValueRef addr = LLVMBuildAdd(t->b, base, boff, "imgaddr");
    if (t->iptr != t->i64)
       addr = LLVMBuildTrunc(t->b, addr, t->iptr, "");
    LLVMValueRef row = img_desc_u32(t, desc, offsetof(struct lp_jit_image, row_stride));
@@ -9825,6 +9846,8 @@ vp_desc_indexed(const nir_intrinsic_instr *in)
    case nir_intrinsic_ssbo_atomic_swap:
    case nir_intrinsic_image_load:
    case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_image_sparse_load:
+   case nir_intrinsic_bindless_image_sparse_load:
    case nir_intrinsic_image_store:
    case nir_intrinsic_bindless_image_store:
    case nir_intrinsic_image_atomic:
@@ -9966,6 +9989,7 @@ vp_scan_descs_into(struct nir_shader *nir, struct vp_desc *out, unsigned cap)
             unsigned elem_bytes = 1;            /* SSBO: num_elements is bytes */
             unsigned cbuf_index = VP_CBUF_SET0;  /* until the address says otherwise */
             bool writable = false;
+            bool sparse_load = false;
             switch (in->intrinsic) {
             case nir_intrinsic_load_ssbo:
                off = vp_desc_addr_offset(in->src[0].ssa, &cbuf_index);
@@ -9988,6 +10012,10 @@ vp_scan_descs_into(struct nir_shader *nir, struct vp_desc *out, unsigned cap)
             case nir_intrinsic_image_atomic_swap:
             case nir_intrinsic_bindless_image_atomic_swap:
                writable = true;
+               FALLTHROUGH;
+            case nir_intrinsic_image_sparse_load:
+            case nir_intrinsic_bindless_image_sparse_load:
+               sparse_load = img_is_sparse_load(in);
                FALLTHROUGH;
             case nir_intrinsic_image_load:
             case nir_intrinsic_bindless_image_load:
@@ -10047,14 +10075,16 @@ vp_scan_descs_into(struct nir_shader *nir, struct vp_desc *out, unsigned cap)
                continue;
             /* Distinct by (cbuf_index, offset): the same byte offset in two sets
              * is two different descriptors. A descriptor that is both loaded
-             * and stored appears once per access, so writability accumulates
-             * onto the entry already recorded -- dropping the duplicate
-             * outright would lose the store when the load was seen first. */
+             * and stored appears once per access, so writability and sparse
+             * loads accumulate onto the entry already recorded -- dropping the
+             * duplicate outright would lose the store when the load was seen
+             * first. */
             bool dup = false;
             for (unsigned k = 0; k < n; k++)
                if (out[k].offset == (unsigned)off &&
                    out[k].cbuf_index == cbuf_index) {
                   out[k].writable |= writable;
+                  out[k].sparse_load |= sparse_load;
                   dup = true;
                   break;
                }
@@ -10065,6 +10095,7 @@ vp_scan_descs_into(struct nir_shader *nir, struct vp_desc *out, unsigned cap)
             out[n].kind       = kind;
             out[n].elem_bytes = elem_bytes;
             out[n].writable   = writable;
+            out[n].sparse_load = sparse_load;
             n++;
          }
       }
@@ -10155,6 +10186,8 @@ vp_nir_typeless_indexed(struct nir_shader *nir)
             switch (in->intrinsic) {
             case nir_intrinsic_image_load:
             case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_image_sparse_load:
+            case nir_intrinsic_bindless_image_sparse_load:
             case nir_intrinsic_image_store:
             case nir_intrinsic_bindless_image_store:
                if (nir_intrinsic_format(in) == PIPE_FORMAT_NONE && vp_desc_indexed(in) >= 0)
@@ -10167,6 +10200,28 @@ vp_nir_typeless_indexed(struct nir_shader *nir)
       }
    }
    return false;
+}
+
+uint32_t
+vp_nir_indexed_image_cbufs(struct nir_shader *nir)
+{
+   uint32_t mask = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (!nir_intrinsic_has_image_dim(in) || vp_desc_indexed(in) < 0)
+               continue;
+            const int ci = vp_desc_addr_cbuf(in->src[0].ssa, 0);
+            if (ci < 0 || ci >= 32)
+               return UINT32_MAX;
+            mask |= 1u << ci;
+         }
+      }
+   }
+   return mask;
 }
 
 /* Does the shader call into the gfx_sw ABI: a texture sample, a load from or
@@ -10187,6 +10242,7 @@ vp_nir_uses_sw_abi(struct nir_shader *nir)
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
             if ((in->intrinsic == nir_intrinsic_image_load ||
                  in->intrinsic == nir_intrinsic_bindless_image_load ||
+                 img_is_sparse_load(in) ||
                  in->intrinsic == nir_intrinsic_image_store ||
                  in->intrinsic == nir_intrinsic_bindless_image_store) &&
                 nir_intrinsic_format(in) == PIPE_FORMAT_NONE)

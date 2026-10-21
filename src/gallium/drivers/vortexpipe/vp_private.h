@@ -381,6 +381,9 @@ struct vp_cso {
    /* It reaches a format-less image through a run-time index, whose format the
     * launch carries in the slot sideband (vp_nir_typeless_indexed). */
    bool            typeless_indexed;
+   /* The blobs it reaches a storage image from through a run-time index
+    * (vp_nir_indexed_image_cbufs). */
+   uint32_t        indexed_cbufs;
    /* Fragment texture descriptor locations, per TEX stage (tex_desc_cbuf/
     * tex_desc_offset): the (cbuf_index, byte offset) of each sampled image's
     * lp_descriptor within its descriptor-set blob, from the tex instruction's
@@ -615,6 +618,8 @@ enum vp_cpu_reason {
    VP_CPU_MESH,            /* mesh/task draw */
    VP_CPU_LAYERED,         /* gl_Layer from a vertex shader with side effects */
    VP_CPU_XFB,             /* transform feedback the device cannot capture */
+   VP_CPU_SPARSE,          /* sparse storage image the device cannot address,
+                            * or whose residency a sparse load asks for */
    VP_CPU_REASON_COUNT
 };
 
