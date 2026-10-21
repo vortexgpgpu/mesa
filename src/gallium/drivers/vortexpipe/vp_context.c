@@ -27,6 +27,7 @@
 #include "llvmpipe/lp_context.h" /* llvmpipe_context */
 #include "llvmpipe/lp_texture.h"   /* llvmpipe_resource_is_texture */
 #include "llvmpipe/lp_jit.h"       /* lp_jit_texture_from_pipe */
+#include "draw/draw_context.h"      /* draw_so_target: llvmpipe's stream-output target */
 #include "gallivm/lp_bld_jit_types.h" /* lp_descriptor, lp_texture_handle */
 #include "vp_nir_to_llvm.h"
 #include "vp_compile.h"
@@ -280,6 +281,7 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_QUERY_RESULT]  = "query-result",
    [VP_CPU_MESH]          = "mesh-draw",
    [VP_CPU_LAYERED]       = "layered-side-effects",
+   [VP_CPU_XFB]           = "transform-feedback",
 };
 
 /* Counts one llvmpipe execution of `op` under `why`. Under STRICT each reason
@@ -751,6 +753,23 @@ vp_vs_fetch_key_make(const struct vp_context *vp, const struct vp_cso *vs,
    }
 }
 
+/* Whether the shader writes memory a later command can read: a buffer, image
+ * or global store, or an atomic. */
+static bool
+vp_nir_stores_memory(struct nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_intrinsic_writes_external_memory(nir_instr_as_intrinsic(instr)))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 /* create_vs_state returns a struct vp_cso* (llvmpipe's cso + the
  * compiled Vortex vertex-shader kernel); bind/delete unwrap it. */
 static void *
@@ -794,6 +813,7 @@ vp_create_vs_state(struct pipe_context *pipe,
    if (vs_nir) {
       cso->vs_nir = vs_nir;
       cso->vs_uses_tex = vp_nir_uses_tex(vs_nir);
+      cso->vs_stores = vp_nir_stores_memory(vs_nir);
       /* On the copy the kernel is translated from, which is what reads the table. */
       cso->uses_addr_table = vp_nir_uses_addr_table(vs_nir);
       const int vs_partners = vp_nir_tex_partners(vs_nir, cso->tex_partners,
@@ -1960,6 +1980,7 @@ vp_query_is_counting(unsigned query_type)
    case PIPE_QUERY_PIPELINE_STATISTICS_SINGLE:
    case PIPE_QUERY_PRIMITIVES_GENERATED:
    case PIPE_QUERY_PRIMITIVES_EMITTED:
+   case PIPE_QUERY_SO_STATISTICS:
       return true;
    default:
       return false;
@@ -1978,7 +1999,8 @@ vp_query_device_counted(unsigned query_type)
           query_type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE ||
           query_type == PIPE_QUERY_PIPELINE_STATISTICS ||
           query_type == PIPE_QUERY_PIPELINE_STATISTICS_SINGLE ||
-          query_type == PIPE_QUERY_PRIMITIVES_GENERATED;
+          query_type == PIPE_QUERY_PRIMITIVES_GENERATED ||
+          query_type == PIPE_QUERY_SO_STATISTICS;
 }
 
 static struct vp_counting_query *
@@ -2073,6 +2095,12 @@ vp_query_fold(struct pipe_context *pipe, struct vp_counting_query *cq)
       /* Without a geometry shader every primitive goes to stream 0. */
       if (cq->index == 0)
          pq->num_primitives_generated[0] += (unsigned)cq->delta[GFX_QC_PRIMS_GENERATED];
+      break;
+   case PIPE_QUERY_SO_STATISTICS:
+      if (cq->index == 0) {
+         pq->num_primitives_written[0]   += (unsigned)cq->delta[GFX_QC_XFB_WRITTEN];
+         pq->num_primitives_generated[0] += (unsigned)cq->delta[GFX_QC_XFB_NEEDED];
+      }
       break;
    default:
       break;
@@ -5134,19 +5162,276 @@ vp_render_condition_mem(struct pipe_context *pipe, struct pipe_resource *buffer,
  * strip it expands, 0 to derive it from the vertex count. */
 static void
 vp_count_draw(struct vp_context *vp, const struct pipe_draw_info *info,
-              unsigned vertices, unsigned count, uint64_t assembled, unsigned views)
+              unsigned vertices, unsigned count, uint64_t assembled, unsigned views,
+              bool xfb)
 {
    if (vp->queries_disabled)
       return;
    const uint64_t inst = (uint64_t)info->instance_count * views;
    const uint64_t prims = (assembled ? assembled
       : (uint64_t)u_decomposed_prims_for_vertices(info->mode, count)) * inst;
+   if (xfb)
+      vp->host_qc[GFX_QC_XFB_NEEDED] += prims;
    vp->host_qc[GFX_QC_IA_VERTICES]      += (uint64_t)vertices * inst;
    vp->host_qc[GFX_QC_VS_INVOCATIONS]   += (uint64_t)vertices * inst;
    vp->host_qc[GFX_QC_IA_PRIMITIVES]    += prims;
    vp->host_qc[GFX_QC_PRIMS_GENERATED]  += prims;
    vp->host_qc[GFX_QC_CLIP_INVOCATIONS] += prims;
    vp->host_qc[GFX_QC_CLIP_PRIMITIVES]  += prims;
+}
+
+/* Gather the vertex stage's bound constant buffers for vp_raster_draw: its own
+ * table, since the VS overlays vertex meanings on the arg-block slots the
+ * compute path uses for constant buffers. With `resident` clear only the
+ * buffers are mapped. Released, mapped or not, by vp_vs_consts_release. */
+static bool
+vp_vs_consts_gather(struct pipe_context *pipe, struct vp_context *vp, const struct vp_cso *vs,
+                    bool resident, struct vp_fs_consts *c,
+                    struct pipe_transfer *xfer[GFX_FS_DESC_SLOTS])
+{
+   bool ok = true;
+   memset(c, 0, sizeof(*c));
+   c->descs     = vs->descs;
+   c->num_descs = vs->num_descs;
+   c->uses_addr_table = vs->uses_addr_table;
+   for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
+      xfer[i] = NULL;
+      if (!vp->vs_cbuf[i] || !vp->vs_cbuf_sz[i])
+         continue;
+      void *m = pipe_buffer_map(pipe, vp->vs_cbuf[i], PIPE_MAP_READ, &xfer[i]);
+      if (!m) { xfer[i] = NULL; continue; }
+      c->data[i] = (const uint8_t *)m + vp->vs_cbuf_off[i];
+      c->size[i] = vp->vs_cbuf_sz[i];
+      if ((vs->vs_uses_tex || vs->typeless_indexed) && resident && ok &&
+          !vp_build_tex_heap(pipe, vp, vs->descs, vs->num_descs, (int)i,
+                             c->data[i], c->size[i], vs->vs_uses_tex,
+                             vs->typeless_indexed, &c->heap[i])) {
+         mesa_loge("vortexpipe: vertex shader textures could not be made resident");
+         ok = false;
+      }
+   }
+   if (resident && ok && !vp_build_tex_pairs(pipe, vp, vs->tex_pairs, vs->num_tex_pairs,
+                                             c->data, c->size, &c->pairs)) {
+      mesa_loge("vortexpipe: vertex shader texture/sampler pairs could not be made "
+                "resident");
+      ok = false;
+   }
+   c->num_pairs = vs->num_tex_pairs;
+   if (resident && ok && !vp_build_tex_partners(pipe, vp, vs->tex_partners,
+                                                vs->num_tex_partners, c->data, c->size,
+                                                &c->partners)) {
+      mesa_loge("vortexpipe: vertex shader texture partners could not be made resident");
+      ok = false;
+   }
+   return ok;
+}
+
+static void
+vp_vs_consts_release(struct pipe_context *pipe, struct vp_fs_consts *c,
+                     struct pipe_transfer *xfer[GFX_FS_DESC_SLOTS])
+{
+   for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
+      if (xfer[i])
+         pipe_buffer_unmap(pipe, xfer[i]);
+      free((void *)c->heap[i].slot);
+      free((void *)c->heap[i].entries);
+      free((void *)c->heap[i].formats);
+   }
+   free((void *)c->pairs);
+   vp_tex_partners_free(&c->partners);
+}
+
+/* ---- transform feedback ------------------------------------------ */
+
+/* Whether a stream-output target is bound: transform feedback is active. */
+static bool
+vp_xfb_active(const struct vp_context *vp)
+{
+   for (unsigned b = 0; b < vp->num_so_targets; b++)
+      if (vp->so_targets[b])
+         return true;
+   return false;
+}
+
+/* The buffers a draw with vertex shader `vs` captures into: bound, and written
+ * by the shader. */
+static unsigned
+vp_xfb_mask(const struct vp_context *vp, const struct vp_cso *vs)
+{
+   unsigned bound = 0;
+   for (unsigned b = 0; b < vp->num_so_targets; b++)
+      if (vp->so_targets[b])
+         bound |= 1u << b;
+   return vs ? bound & vs->vs_layout.xfb_mask : 0u;
+}
+
+/* Bring the filled sizes the device holds into the targets' internal offsets,
+ * where llvmpipe and the frontend read them. */
+static bool
+vp_xfb_sync_from_device(struct vp_context *vp)
+{
+   if (!vp->xfb_dev_ahead)
+      return true;
+   uint32_t words[8];
+   if (!vp_buffer_readback(vp->dev, vp->xfb_state, words, sizeof words)) {
+      mesa_loge("vortexpipe: transform-feedback filled sizes unreadable; the "
+                "host keeps the sizes it relayed last");
+      return false;
+   }
+   for (unsigned b = 0; b < vp->num_so_targets; b++) {
+      if (vp->so_targets[b])
+         ((struct draw_so_target *)vp->so_targets[b])->internal_offset =
+            (int)words[4u * vp->xfb_parity + b];
+   }
+   vp->xfb_dev_ahead = false;
+   return true;
+}
+
+static void
+vp_set_stream_output_targets(struct pipe_context *pipe, unsigned num,
+                             struct pipe_stream_output_target **targets,
+                             const unsigned *offsets, enum mesa_prim output_prim)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   /* An append offset keeps the size the target reached, which a device draw
+    * may have advanced. */
+   vp_xfb_sync_from_device(vp);
+   vp->lp_set_stream_output_targets(pipe, num, targets, offsets, output_prim);
+   vp->num_so_targets = MIN2(num, PIPE_MAX_SO_BUFFERS);
+   for (unsigned b = 0; b < PIPE_MAX_SO_BUFFERS; b++)
+      vp->so_targets[b] = b < vp->num_so_targets ? targets[b] : NULL;
+   vp->xfb_upload = vp->num_so_targets > 0;
+}
+
+static uint32_t
+vp_stream_output_target_offset(struct pipe_stream_output_target *target)
+{
+   struct vp_context *vp = vp_reg_get(target->context);
+   vp_xfb_sync_from_device(vp);
+   return vp->lp_stream_output_target_offset(target);
+}
+
+/* A device draw's capture: the bound range of each buffer it captures into and
+ * the filled sizes it starts from. False when the state cannot be made
+ * resident. */
+static bool
+vp_xfb_params_make(struct vp_context *vp, const struct vp_cso *vs, unsigned per,
+                   uint64_t query_block, struct vp_xfb_params *x)
+{
+   memset(x, 0, sizeof *x);
+   x->mask = vp_xfb_mask(vp, vs);
+   if (!x->mask)
+      return true;
+   if (!vp->xfb_state) {
+      const uint32_t zero[8] = { 0 };
+      uint64_t addr = 0;
+      if (!vp_dev_upload(vp->dev, zero, sizeof zero, &vp->xfb_state, &addr))
+         return false;
+   }
+   for (unsigned b = 0; b < PIPE_MAX_SO_BUFFERS; b++) {
+      const struct pipe_stream_output_target *t = vp->so_targets[b];
+      if (t)
+         x->sizes[b] = (uint32_t)((const struct draw_so_target *)t)->internal_offset;
+      if (!((x->mask >> b) & 1u))
+         continue;
+      const uint8_t *base = NULL;
+      uint32_t total = 0;
+      if (!vp_resource_host_range(t->buffer, &base, &total))
+         return false;
+      const uint32_t off = MIN2(t->buffer_offset, total);
+      x->host[b] = base + off;
+      x->size[b] = MIN2(t->buffer_size, total - off);
+   }
+   x->per = per;
+   x->query_block = query_block;
+   x->state = vp->xfb_state;
+   x->parity = vp->xfb_parity;
+   x->upload = vp->xfb_upload;
+   return true;
+}
+
+/* A device draw captured: its sizes are now the device's, in the other half. */
+static void
+vp_xfb_committed(struct vp_context *vp, const struct vp_xfb_params *x)
+{
+   if (!x->mask)
+      return;
+   vp->xfb_parity ^= 1u;
+   vp->xfb_upload = false;
+   vp->xfb_dev_ahead = true;
+}
+
+/* llvmpipe is about to draw with capture active: it captures through the
+ * targets, from their internal offsets, and the next device draw starts from
+ * where it leaves them. */
+static void
+vp_xfb_before_llvmpipe(struct vp_context *vp)
+{
+   if (!vp_xfb_active(vp))
+      return;
+   vp_xfb_sync_from_device(vp);
+   vp->xfb_upload = true;
+}
+
+/* A draw no primitive of which reaches the rasterizer, run for its vertex
+ * stage's side effects: the vertex launch alone, once per view of a multiview
+ * pass. The front end, the fixed-function units and the fragment shader do no
+ * work for it, so none is launched. On failure *drawn_views holds the views
+ * that did run and *captured whether one of them captured. */
+static bool
+vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso *vs,
+                 const struct pipe_draw_info *info, unsigned drawid_offset,
+                 const struct pipe_draw_start_count_bias *draws, uint32_t count,
+                 bool indexed, const struct vp_vertex_input *vin, uint64_t index_dev,
+                 const struct vp_rast_state *rs, const struct vp_viewports *vports,
+                 unsigned vertices, uint64_t assembled, bool xfb_counts,
+                 uint8_t *drawn_views, bool *captured)
+{
+   *drawn_views = 0;
+   *captured = false;
+   struct vp_fs_consts vs_consts;
+   struct pipe_transfer *xfer[GFX_FS_DESC_SLOTS];
+   bool ok = vp_vs_consts_gather(pipe, vp, vs, true, &vs_consts, xfer);
+   struct vp_xfb_params xfbp;
+   if (ok && !vp_xfb_params_make(vp, vs, vp_prim_verts(info->mode), rs->query_block, &xfbp)) {
+      mesa_loge("vortexpipe: transform-feedback buffers could not be made resident");
+      ok = false;
+   }
+   bool xfb_pending = ok && xfbp.mask != 0;
+   const struct vp_om_params om = { .samples = 1u };
+   const uint8_t vmask = vp->fb_viewmask;
+   for (unsigned v = 0; ok && v < 8u; v++) {
+      if (vmask && !(vmask & (1u << v)))
+         continue;
+      ok = vp_raster_draw(pipe->screen, vp->dev, vp->raster_pool,
+                          vs->vxbin, vs->vxbin_size, &vs->vx_module, &vs->vx_kernel,
+                          NULL, 0, NULL, NULL,
+                          count, indexed ? 0u : draws[0].start,
+                          info->instance_count, info->start_instance,
+                          &vs->vs_layout, vin, index_dev, 0, 0, 0, 0, &om,
+                          0, NULL, NULL, rs, vmask ? v : 0u, drawid_offset,
+                          info->index_size ? draws[0].index_bias : (int32_t)draws[0].start,
+                          false, false, false, vports, NULL, &vs_consts, NULL,
+                          xfb_pending ? &xfbp : NULL);
+      if (ok && xfb_pending) {
+         vp_xfb_committed(vp, &xfbp);
+         xfb_pending = false;
+         *captured = true;
+      }
+      if (ok) {
+         vp_count_draw(vp, info, vertices, count, assembled, 1u, xfb_counts);
+         *drawn_views |= vmask ? (uint8_t)(1u << v) : 0u;
+      }
+      if (!vmask)
+         break;
+   }
+   vp_vs_consts_release(pipe, &vs_consts, xfer);
+   if (ok) {
+      vp->draws_device++;
+      vp_dbg("vortexpipe: draw_vbo -> Vortex VS only (%u verts x %u instances, nothing "
+             "rasterized)", count, info->instance_count);
+   }
+   return ok;
 }
 
 static void
@@ -5161,6 +5446,8 @@ vp_draw_vbo(struct pipe_context *pipe,
    struct vp_cso     *vs = vp->cur_vs;
    /* The views of a multiview pass llvmpipe still has to draw, 0 for all. */
    uint8_t lp_views = 0;
+   /* The device captured this draw before part of it failed. */
+   bool xfb_captured = false;
    struct vp_cso     *fs = vp->cur_fs;
 
    /* The render condition gates every path here; the llvmpipe fallback would
@@ -5311,11 +5598,6 @@ vp_draw_vbo(struct pipe_context *pipe,
        * genuinely indexed source, or a strip/fan we translate to an index list. */
       bool dev_indexed = indexed || expand_strip;
 
-      /* Resolve the fragment-shader variant this draw needs BEFORE anything is
-       * mapped: the routing it was compiled with drives every decision below,
-       * and a variant that has to compile forks the toolchain. A shader with no
-       * device path for this key resolves to NULL and falls through to
-       * llvmpipe. */
       /* The device rasterizer's sample pattern is the fixed 4x table in
        * gfx_frag_rast.h, and the coverage mask it produces is always a 4-sample
        * mask. Merging that at any other count would silently use the wrong
@@ -5338,60 +5620,17 @@ vp_draw_vbo(struct pipe_context *pipe,
          goto llvmpipe;
       }
 
-      struct vp_fs_variant *fsv = NULL;
-      if (fs) {
-         /* A colour format the fixed-function merger cannot store has to be
-          * merged in software, and which merger the shader calls is decided
-          * when it is translated. So the routing goes into the key rather than
-          * being read at draw time from a kernel already compiled for the
-          * other one. */
-         struct vp_sw_routing routing = fs->fs_routing;
-         /* The fixed-function merger has no second-source factors. */
-         if (vp->cur_blend && vp->cur_blend->uses_src1)
-            routing.sw_om = true;
-         for (unsigned i = 0; i < vp->fb_nr_cbufs; i++) {
-            if (!vp_om_ff_routes(vp, i)) {
-               routing.sw_om = true;
-               break;
-            }
-         }
-         /* A multi-attachment fragment is several exports, and each one re-runs
-          * the depth/stencil stage. That is only self-consistent while the stage
-          * cannot change state between them, so a depth- or stencil-WRITING MRT
-          * draw merges in software. Depth testing is fine: every export tests the
-          * same unchanged value. The device asserts this rather than trusting the
-          * driver, in both the RTL and the SimX model. */
-         if (fs->fs_num_color > 1 && vp->cur_dsa &&
-             (vp->cur_dsa->depth_write ||
-              vp->cur_dsa->stencil_writemask[0] ||
-              vp->cur_dsa->stencil_writemask[1])) {
-            routing.sw_om = true;
-         }
-         /* The export address holds x and y in power-of-two fields, so a large
-          * enough render target runs off the top of the aperture window and
-          * would land on another pixel's record. */
-         if (!vp_om_aperture_fits(vp->fb_width, vp->fb_height,
-                                  vp_fs_zfmt(vp->fb_depth) == VP_FS_Z_FLOAT32,
-                                  fs->fs_num_color))
-            routing.sw_om = true;
-         uint8_t srgb_mask = 0;
-         uint8_t int_fmt[GFX_OM_MAX_RT] = { 0 };
-         for (unsigned i = 0; i < vp->fb_nr_cbufs && i < GFX_OM_MAX_RT; i++) {
-            if (vp->fb_color_format[i] == VX_OM_COLOR_FORMAT_SRGB8A8)
-               srgb_mask |= (uint8_t)(1u << i);
-            if ((vp->fb_color_int_mask >> i) & 1u)
-               int_fmt[i] = (uint8_t)vp->fb_color_format[i];
-         }
-         const struct vp_fs_variant_key key =
-            vp_fs_key_make(&routing, vp->fb_samples, vp->fb_color_bgra_mask,
-                           vp->fb_color_wide_mask, srgb_mask, int_fmt,
-                           vp_fs_zfmt(vp->fb_depth),
-                           (vp->cur_blend ? vp->cur_blend->ms_flags : 0u) |
-                           ((vp->fb_samples > 1 &&
-                             (vp->min_samples > 1 || fs->fs_sample_shading))
-                            ? VP_FS_MS_SAMPLE_RATE : 0u));
-         fsv = vp_fs_variant_get(fs, &key);
+      /* Transform feedback: the buffers this draw captures into, and whether
+       * its primitives count as needed by a stream query. A shader whose
+       * capture the vertex kernel cannot carry leaves the device only while
+       * capture is active. */
+      const bool xfb_on = vp_xfb_active(vp);
+      if (xfb_on && vs->vs_layout.xfb_unsupported) {
+         why = VP_CPU_XFB;
+         goto llvmpipe;
       }
+      const bool xfb_counts = xfb_on && vs->vs_layout.xfb_mask != 0;
+      const unsigned xfb_mask = vp_xfb_mask(vp, vs);
 
       /* Gather the vertex-buffer geometry if the VS fetches inputs;
        * if it needs them and we can't supply them, fall back wholly. */
@@ -5441,26 +5680,6 @@ vp_draw_vbo(struct pipe_context *pipe,
       static int sw_raster = -1;
       if (sw_raster < 0)
          sw_raster = getenv("VORTEXPIPE_SW_RASTER") != NULL;
-      struct vp_screen *vps = vp_reg_get(pipe->screen);
-      /* A unit absent from the device runs in software (the FS was compiled
-       * for it) rather than dropping the whole draw to llvmpipe. RASTER, OM and
-       * TEX may each be HW or SW; the device path is taken as long as every unit
-       * the draw needs is satisfied HW-or-SW. */
-      bool fs_sw_om     = fsv && fsv->key.routing.sw_om;
-      bool fs_sw_raster = fsv && fsv->key.routing.sw_raster;
-      bool gfx_hw = vps && (vps->has_raster || fs_sw_raster)
-                        && (vps->has_om     || fs_sw_om);
-      bool tex_needed = fs && fs->fs_uses_tex && vp->cur_tex != NULL;
-      /* A sampler on a TEX-less device no longer drops to llvmpipe — the FS was
-       * compiled to sample in software (fs_routing.sw_tex), so the device path
-       * runs HW raster + (HW/SW) OM + SW TEX. Only skip if the FS was NOT built
-       * for SW texturing (e.g. caps changed under a cached shader). */
-      bool fs_sw_tex = fsv && fsv->key.routing.sw_tex;
-      if (gfx_hw && tex_needed && !vps->has_tex && !fs_sw_tex) {
-         mesa_logw("vortexpipe: draw_vbo: device lacks TEX extension and FS not "
-                   "compiled for SW texturing — skipping hardware RASTER+OM path");
-         gfx_hw = false;
-      }
       /* The viewport array for the device front end. Gallium already reduced
        * each VkViewport to window-space scale/translate (captured in
        * set_viewport_states); setup maps clip->screen through the slot each
@@ -5517,9 +5736,125 @@ vp_draw_vbo(struct pipe_context *pipe,
       const unsigned fb_layers = (!vp->fb_viewmask && vs->vs_layout.layer_off >= 0)
                                ? MAX2(util_framebuffer_get_num_layers(&vp->fb_state), 1u) : 1u;
       vports.layer_max = fb_layers - 1u;
-      const bool layered_ok = fb_layers == 1u ||
-                              !(vs->vs_nir && vs->vs_nir->info.writes_memory);
+      const bool layered_ok = fb_layers == 1u || !vs->vs_stores;
 
+      /* Culling every face and discarding the rasterizer both leave nothing to
+       * rasterize. The vertex stage still runs for its side effects -- memory
+       * stores and the capture -- as a batch of its own, without the front end
+       * or a fragment shader; a draw without side effects is only counted. */
+      const bool polygons = info->mode != MESA_PRIM_POINTS && info->mode != MESA_PRIM_LINES &&
+                            info->mode != MESA_PRIM_LINE_STRIP;
+      if (vp->cur_rast && ((polygons && vp->cur_rast->cull_face == PIPE_FACE_FRONT_AND_BACK) ||
+                           vp->cur_rast->rasterizer_discard)) {
+         if (!vs->vs_stores && !xfb_mask) {
+            vp_dbg("vortexpipe: draw_vbo -> no primitive survives, nothing drawn");
+            vp_count_draw(vp, info, vertices, count, assembled,
+                          vp->fb_viewmask ? util_bitcount(vp->fb_viewmask) : 1u, xfb_counts);
+            vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
+            if (ibuf) vx_buffer_release(ibuf);
+            return;
+         }
+         bool drew = false;
+         if (vin_ok) {
+            const struct vp_rast_state rs = vp_rast_state_make(vp, vp_cull_mode(vp->cur_rast),
+                                                               slot_zmin, slot_zmax,
+                                                               vports.count, info->mode,
+                                                               pipe->screen->caps.max_point_size,
+                                                               strip_heads);
+            uint8_t drawn_views = 0;
+            drew = vp_draw_vs_batch(pipe, vp, vs, info, drawid_offset, draws, count, indexed,
+                                    vs->vs_layout.needs_vertex_input ? &vin : NULL,
+                                    index_dev, &rs, &vports, vertices, assembled,
+                                    xfb_counts, &drawn_views, &xfb_captured);
+            /* Views the device finished are not drawn or counted again. */
+            if (!drew && drawn_views)
+               lp_views = vp->fb_viewmask & ~drawn_views;
+         }
+         vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
+         if (ibuf) vx_buffer_release(ibuf);
+         if (drew)
+            return;
+         why = vin_ok ? VP_CPU_DEVICE_ERROR : VP_CPU_VERTEX_INPUT;
+         goto llvmpipe;
+      }
+
+      /* Only a draw that rasterizes gets this far, so a fragment variant is
+       * resolved -- and compiled, the first time -- for drawing alone. */
+      struct vp_fs_variant *fsv = NULL;
+      if (fs) {
+         /* A colour format the fixed-function merger cannot store has to be
+          * merged in software, and which merger the shader calls is decided
+          * when it is translated. So the routing goes into the key rather than
+          * being read at draw time from a kernel already compiled for the
+          * other one. */
+         struct vp_sw_routing routing = fs->fs_routing;
+         /* The fixed-function merger has no second-source factors. */
+         if (vp->cur_blend && vp->cur_blend->uses_src1)
+            routing.sw_om = true;
+         for (unsigned i = 0; i < vp->fb_nr_cbufs; i++) {
+            if (!vp_om_ff_routes(vp, i)) {
+               routing.sw_om = true;
+               break;
+            }
+         }
+         /* A multi-attachment fragment is several exports, and each one re-runs
+          * the depth/stencil stage. That is only self-consistent while the stage
+          * cannot change state between them, so a depth- or stencil-WRITING MRT
+          * draw merges in software. Depth testing is fine: every export tests the
+          * same unchanged value. The device asserts this rather than trusting the
+          * driver, in both the RTL and the SimX model. */
+         if (fs->fs_num_color > 1 && vp->cur_dsa &&
+             (vp->cur_dsa->depth_write ||
+              vp->cur_dsa->stencil_writemask[0] ||
+              vp->cur_dsa->stencil_writemask[1])) {
+            routing.sw_om = true;
+         }
+         /* The export address holds x and y in power-of-two fields, so a large
+          * enough render target runs off the top of the aperture window and
+          * would land on another pixel's record. */
+         if (!vp_om_aperture_fits(vp->fb_width, vp->fb_height,
+                                  vp_fs_zfmt(vp->fb_depth) == VP_FS_Z_FLOAT32,
+                                  fs->fs_num_color))
+            routing.sw_om = true;
+         uint8_t srgb_mask = 0;
+         uint8_t int_fmt[GFX_OM_MAX_RT] = { 0 };
+         for (unsigned i = 0; i < vp->fb_nr_cbufs && i < GFX_OM_MAX_RT; i++) {
+            if (vp->fb_color_format[i] == VX_OM_COLOR_FORMAT_SRGB8A8)
+               srgb_mask |= (uint8_t)(1u << i);
+            if ((vp->fb_color_int_mask >> i) & 1u)
+               int_fmt[i] = (uint8_t)vp->fb_color_format[i];
+         }
+         const struct vp_fs_variant_key key =
+            vp_fs_key_make(&routing, vp->fb_samples, vp->fb_color_bgra_mask,
+                           vp->fb_color_wide_mask, srgb_mask, int_fmt,
+                           vp_fs_zfmt(vp->fb_depth),
+                           (vp->cur_blend ? vp->cur_blend->ms_flags : 0u) |
+                           ((vp->fb_samples > 1 &&
+                             (vp->min_samples > 1 || fs->fs_sample_shading))
+                            ? VP_FS_MS_SAMPLE_RATE : 0u));
+         fsv = vp_fs_variant_get(fs, &key);
+      }
+
+      struct vp_screen *vps = vp_reg_get(pipe->screen);
+      /* A unit absent from the device runs in software (the FS was compiled
+       * for it) rather than dropping the whole draw to llvmpipe. RASTER, OM and
+       * TEX may each be HW or SW; the device path is taken as long as every unit
+       * the draw needs is satisfied HW-or-SW. */
+      bool fs_sw_om     = fsv && fsv->key.routing.sw_om;
+      bool fs_sw_raster = fsv && fsv->key.routing.sw_raster;
+      bool gfx_hw = vps && (vps->has_raster || fs_sw_raster)
+                        && (vps->has_om     || fs_sw_om);
+      bool tex_needed = fs && fs->fs_uses_tex && vp->cur_tex != NULL;
+      /* A sampler on a TEX-less device no longer drops to llvmpipe — the FS was
+       * compiled to sample in software (fs_routing.sw_tex), so the device path
+       * runs HW raster + (HW/SW) OM + SW TEX. Only skip if the FS was NOT built
+       * for SW texturing (e.g. caps changed under a cached shader). */
+      bool fs_sw_tex = fsv && fsv->key.routing.sw_tex;
+      if (gfx_hw && tex_needed && !vps->has_tex && !fs_sw_tex) {
+         mesa_logw("vortexpipe: draw_vbo: device lacks TEX extension and FS not "
+                   "compiled for SW texturing — skipping hardware RASTER+OM path");
+         gfx_hw = false;
+      }
       /* A pass with no attachment at all still rasterizes for the shader's side
        * effects, into the device-only planes vp_fb_ensure gives it. */
       bool hw_path = vin_ok && !sw_raster && gfx_hw && fsv && vp->fb_color_ok &&
@@ -5546,24 +5881,7 @@ vp_draw_vbo(struct pipe_context *pipe,
       if (hw_path) {
          uint32_t w = vp->fb_width, h = vp->fb_height;
 
-         uint32_t cull_mode = vp_cull_mode(vp->cur_rast);
-         /* Culling every face and discarding the rasterizer both produce no
-          * fragment; the vertex shader still runs when it has side effects, with
-          * setup dropping every primitive, and the draw is skipped otherwise. */
-         const bool polygons = info->mode != MESA_PRIM_POINTS && info->mode != MESA_PRIM_LINES &&
-                               info->mode != MESA_PRIM_LINE_STRIP;
-         if (vp->cur_rast && ((polygons && vp->cur_rast->cull_face == PIPE_FACE_FRONT_AND_BACK) ||
-                              vp->cur_rast->rasterizer_discard)) {
-            if (!(vs->vs_nir && vs->vs_nir->info.writes_memory)) {
-               vp_dbg("vortexpipe: draw_vbo -> no primitive survives, nothing drawn");
-               vp_count_draw(vp, info, vertices, count, assembled,
-                             vp->fb_viewmask ? util_bitcount(vp->fb_viewmask) : 1u);
-               vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-               if (ibuf) vx_buffer_release(ibuf);
-               return;
-            }
-            cull_mode = SETUP_CULL_ALL;
-         }
+         const uint32_t cull_mode = vp_cull_mode(vp->cur_rast);
 
          /* gather the OM state from the bound depth/blend csos */
          struct vp_om_params om = { 0 };
@@ -5872,47 +6190,10 @@ vp_draw_vbo(struct pipe_context *pipe,
                       "made resident");
             drew = false;
          }
-         /* Same gather for the vertex stage, which needs its own table: the VS
-          * overlays vertex meanings on the arg-block slots the compute path
-          * uses for constant buffers, so it cannot read them from there. */
+         /* Same gather for the vertex stage, which needs its own table. */
          struct vp_fs_consts vs_consts;
-         memset(&vs_consts, 0, sizeof(vs_consts));
-         vs_consts.descs     = vs->descs;
-         vs_consts.num_descs = vs->num_descs;
-         vs_consts.uses_addr_table = vs->uses_addr_table;
          struct pipe_transfer *vscbxfer[GFX_FS_DESC_SLOTS] = { NULL };
-         for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
-            if (!vp->vs_cbuf[i] || !vp->vs_cbuf_sz[i])
-               continue;
-            void *m = pipe_buffer_map(pipe, vp->vs_cbuf[i], PIPE_MAP_READ,
-                                      &vscbxfer[i]);
-            if (!m) { vscbxfer[i] = NULL; continue; }
-            vs_consts.data[i] = (const uint8_t *)m + vp->vs_cbuf_off[i];
-            vs_consts.size[i] = vp->vs_cbuf_sz[i];
-            if ((vs->vs_uses_tex || vs->typeless_indexed) && drew &&
-                !vp_build_tex_heap(pipe, vp, vs->descs, vs->num_descs, (int)i,
-                                   vs_consts.data[i], vs_consts.size[i],
-                                   vs->vs_uses_tex, vs->typeless_indexed,
-                                   &vs_consts.heap[i])) {
-               mesa_loge("vortexpipe: vertex shader textures could not be made "
-                         "resident");
-               drew = false;
-            }
-         }
-         if (drew && !vp_build_tex_pairs(pipe, vp, vs->tex_pairs, vs->num_tex_pairs,
-                                         vs_consts.data, vs_consts.size, &vs_consts.pairs)) {
-            mesa_loge("vortexpipe: vertex shader texture/sampler pairs could not be "
-                      "made resident");
-            drew = false;
-         }
-         vs_consts.num_pairs = vs->num_tex_pairs;
-         if (drew && !vp_build_tex_partners(pipe, vp, vs->tex_partners,
-                                            vs->num_tex_partners, vs_consts.data,
-                                            vs_consts.size, &vs_consts.partners)) {
-            mesa_loge("vortexpipe: vertex shader texture partners could not be "
-                      "made resident");
-            drew = false;
-         }
+         drew = vp_vs_consts_gather(pipe, vp, vs, drew, &vs_consts, vscbxfer) && drew;
          if (drew) {
             /* Claim the fixed FS device address for this variant, releasing
              * whichever image held it -- a compute kernel included, since both
@@ -5934,7 +6215,17 @@ vp_draw_vbo(struct pipe_context *pipe,
              * current planes whenever the key it is asked for differs. */
             uint8_t drawn_views = 0;
             const unsigned replays = vmask ? 8u : fb_layers;
-            for (unsigned n = 0; n < replays; n++) {
+            /* The capture runs in the first replay only: one draw, captured once. */
+            struct vp_xfb_params xfbp;
+            const bool xfb_ok = vp_xfb_params_make(vp, vs, vp_prim_verts(info->mode),
+                                                   rs.query_block, &xfbp);
+            if (!xfb_ok) {
+               mesa_loge("vortexpipe: transform-feedback buffers could not be made "
+                         "resident");
+               drew = false;
+            }
+            bool xfb_pending = xfb_ok && xfbp.mask != 0;
+            for (unsigned n = 0; xfb_ok && n < replays; n++) {
                const unsigned v = vmask ? first_layer + n : (first_layer + n) % replays;
                if (vmask && (v >= 8u || !(vmask & (1u << v)))) {
                   continue;
@@ -5973,11 +6264,17 @@ vp_draw_vbo(struct pipe_context *pipe,
                                      fs_sw_tex, fs_sw_om,
                                      fs_sw_raster, &vports,
                                      &fs_consts, &vs_consts,
-                                     use_mrt ? &mrt : NULL);
+                                     use_mrt ? &mrt : NULL,
+                                     xfb_pending ? &xfbp : NULL);
+               if (drew && xfb_pending) {
+                  vp_xfb_committed(vp, &xfbp);
+                  xfb_pending = false;
+                  xfb_captured = true;
+               }
                /* Each view is a draw of its own; each layer of a layered draw
                 * is a slice of one, which the statistics count once. */
                if (drew && (vmask || n == 0))
-                  vp_count_draw(vp, info, vertices, count, assembled, 1u);
+                  vp_count_draw(vp, info, vertices, count, assembled, 1u, xfb_counts);
                if (drew)
                   drawn_views |= vmask ? (uint8_t)(1u << v) : 0u;
                if (!drew && !vmask && n != 0)
@@ -6004,15 +6301,7 @@ vp_draw_vbo(struct pipe_context *pipe,
          }
          free((void *)fs_consts.pairs);
          vp_tex_partners_free(&fs_consts.partners);
-         for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++)
-            if (vscbxfer[i]) pipe_buffer_unmap(pipe, vscbxfer[i]);
-         for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
-            free((void *)vs_consts.heap[i].slot);
-            free((void *)vs_consts.heap[i].entries);
-            free((void *)vs_consts.heap[i].formats);
-         }
-         free((void *)vs_consts.pairs);
-         vp_tex_partners_free(&vs_consts.partners);
+         vp_vs_consts_release(pipe, &vs_consts, vscbxfer);
          if (drew) {
             vp->rfb_dirty = true;   /* device colour ahead of the resource */
             vp->rfb_zdirty |= om.depth_test && om.depth_write;
@@ -6060,7 +6349,7 @@ vp_draw_vbo(struct pipe_context *pipe,
        * llvmpipe handles instancing. STRICT refuses it, since llvmpipe still
        * rasterizes. */
       if (vin_ok && !dev_indexed && info->instance_count == 1 &&
-          info->start_instance == 0 && !vp_strict_mode()) {
+          info->start_instance == 0 && !vp_strict_mode() && !xfb_on) {
          vx_buffer_h vsbuf  = NULL;
          uint64_t    vsaddr = 0;
          if (vp_launch_vs(pipe->screen, vp->dev, vs->vxbin, vs->vxbin_size,
@@ -6096,15 +6385,30 @@ llvmpipe:
       return;
    /* sync + drop any resident hw renders before llvmpipe draws into the FB. */
    vp_fb_invalidate(pipe, vp);
+   /* llvmpipe writes host allocations directly and reports none of them, so
+    * every resident device copy is suspect from here on. */
+   vp_screen_resident_dirty_all(pipe->screen);
+   /* A draw the device already captured is redrawn with no stream-output
+    * target, so nothing is captured or counted a second time; the filled sizes
+    * stay the device's. */
+   if (xfb_captured)
+      vp->lp_set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_UNKNOWN);
+   else
+      vp_xfb_before_llvmpipe(vp);
    if (lp_views) {
       struct pipe_framebuffer_state rest = vp->fb_state;
       rest.viewmask = lp_views;
       vp->lp_set_framebuffer_state(pipe, &rest);
       vp->lp_draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
       vp->lp_set_framebuffer_state(pipe, &vp->fb_state);
-      return;
+   } else {
+      vp->lp_draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
    }
-   vp->lp_draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
+   if (xfb_captured) {
+      const unsigned append[PIPE_MAX_SO_BUFFERS] = { ~0u, ~0u, ~0u, ~0u };
+      vp->lp_set_stream_output_targets(pipe, vp->num_so_targets, vp->so_targets, append,
+                                       MESA_PRIM_UNKNOWN);
+   }
 }
 
 /* present / sync point: copy any resident hw renders back to the colour
@@ -6153,6 +6457,8 @@ vp_context_destroy(struct pipe_context *pipe)
    free(vp->counting_queries);
    if (vp->query_block)
       vx_buffer_release(vp->query_block);
+   if (vp->xfb_state)
+      vx_buffer_release(vp->xfb_state);
    vp->counting_queries = NULL;
    vp->n_counting_queries = 0;
    vp->counting_queries_cap = 0;
@@ -7454,6 +7760,8 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    vp->lp_clear                = pipe->clear;
    vp->lp_draw_mesh_tasks      = pipe->draw_mesh_tasks;
    vp->lp_get_query_result_resource = pipe->get_query_result_resource;
+   vp->lp_set_stream_output_targets = pipe->set_stream_output_targets;
+   vp->lp_stream_output_target_offset = pipe->stream_output_target_offset;
    pipe->buffer_subdata        = vp_buffer_subdata;
    pipe->texture_subdata       = vp_texture_subdata;
    pipe->buffer_unmap          = vp_transfer_unmap;
@@ -7475,6 +7783,8 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
       pipe->get_query_result_resource = vp_get_query_result_resource;
    if (vp->lp_set_active_query_state)
       pipe->set_active_query_state = vp_set_active_query_state;
+   pipe->set_stream_output_targets   = vp_set_stream_output_targets;
+   pipe->stream_output_target_offset = vp_stream_output_target_offset;
 
    pipe->create_compute_state = vp_create_compute_state;
    pipe->bind_compute_state   = vp_bind_compute_state;

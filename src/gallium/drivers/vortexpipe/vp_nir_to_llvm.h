@@ -39,6 +39,12 @@ struct vp_vs_layout {
    int      psize_off;                  /* gl_PointSize's byte offset, -1 if unwritten */
    int      vpi_off;                    /* gl_ViewportIndex's byte offset, -1 if unwritten */
    int      layer_off;                  /* gl_Layer's byte offset, -1 if unwritten */
+   /* Transform feedback: the buffers the shader captures into on vertex stream
+    * 0 (bit b = XfbBuffer b) and each one's XfbStride in bytes. */
+   unsigned xfb_mask;
+   unsigned xfb_stride[4];
+   /* The shader has a transform-feedback output the kernel cannot capture. */
+   bool     xfb_unsupported;
 };
 
 /* Per-unit software-fallback routing (compile-time). When a unit is
@@ -142,7 +148,40 @@ void vp_free_ir(char *ir);
  * buffer device address is the buffer's host mapping -- and the kernel maps it
  * onto that memory's resident device copy through this table. */
 #define VP_ARG_BDA       (VP_ARG_VS_FIRSTVTX + 1)
-#define VP_ARG_SLOTS     (VP_ARG_BDA + 1)
+/* Vertex stage: the device address of the draw's struct vp_xfb_draw, 0 when the
+ * draw captures nothing. Read only by a shader with transform-feedback outputs. */
+#define VP_ARG_VS_XFB    (VP_ARG_BDA + 1)
+#define VP_ARG_SLOTS     (VP_ARG_VS_XFB + 1)
+
+/* A capturing draw's transform-feedback state, as its vertex kernel reads it.
+ *
+ * Thread gid of the vertex kernel shades vertex gid % per of primitive gid / per
+ * in API primitive order, so its vertex goes to byte off + gid * stride of each
+ * buffer, a closed form needing no scan. A primitive is written only when every
+ * captured buffer has room for all of it; primitives all have `per` vertices,
+ * so that holds for the first W of them and none after. The filled sizes are
+ * device words: the draw reads them at off_rd, and its thread 0 writes the
+ * advanced ones to off_wr, a different pair, so no thread reads a word another
+ * writes. */
+struct vp_xfb_draw {
+   uint64_t base[4];        /* device address of each bound range */
+   uint32_t size[4];        /* bytes in each bound range */
+   uint64_t off_rd;         /* device address of the uint32_t[4] filled sizes */
+   uint64_t off_wr;         /* ... and of the four the draw leaves behind */
+   uint64_t query_block;    /* GFX_QC_* counters, 0 when no query counts */
+   uint32_t prims;          /* primitives in the draw, every instance */
+   uint32_t per;            /* vertices per primitive: 1, 2 or 3 */
+   uint32_t mask;           /* buffers captured into: written by the shader, bound */
+   uint32_t pad;
+};
+#define VP_XFB_BASE     0u
+#define VP_XFB_SIZE     32u
+#define VP_XFB_OFF_RD   48u
+#define VP_XFB_OFF_WR   56u
+#define VP_XFB_QUERY    64u
+#define VP_XFB_PRIMS    72u
+#define VP_XFB_PER      76u
+#define VP_XFB_MASK     80u
 
 /* Vertex and fragment stages: the same translation table, in the slot after the
  * constant-buffer bases of the stage's descriptor table (GFX_FS_DESC_SLOTS of

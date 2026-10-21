@@ -3379,15 +3379,17 @@ static void handle_begin_transform_feedback(struct vk_cmd_queue_entry *cmd,
    struct vk_cmd_begin_transform_feedback_ext *btf = &cmd->u.begin_transform_feedback_ext;
    uint32_t offsets[4] = {0};
 
+   /* Counter i resumes transform feedback buffer firstCounterBuffer + i. */
    for (unsigned i = 0; btf->counter_buffers && i < btf->counter_buffer_count; i++) {
-      if (!btf->counter_buffers[i])
+      const unsigned idx = btf->first_counter_buffer + i;
+      if (!btf->counter_buffers[i] || idx >= ARRAY_SIZE(offsets))
          continue;
 
       pipe_buffer_read(state->pctx,
-                       btf->counter_buffers ? lvp_buffer_from_handle(btf->counter_buffers[i])->bo : NULL,
+                       lvp_buffer_from_handle(btf->counter_buffers[i])->bo,
                        btf->counter_buffer_offsets ? btf->counter_buffer_offsets[i] : 0,
                        4,
-                       &offsets[i]);
+                       &offsets[idx]);
    }
    state->pctx->set_stream_output_targets(state->pctx, state->num_so_targets,
                                           state->so_targets, offsets, MESA_PRIM_UNKNOWN);
@@ -3399,15 +3401,18 @@ static void handle_end_transform_feedback(struct vk_cmd_queue_entry *cmd,
    struct vk_cmd_end_transform_feedback_ext *etf = &cmd->u.end_transform_feedback_ext;
 
    if (etf->counter_buffer_count) {
+      /* Counter i saves transform feedback buffer firstCounterBuffer + i. */
       for (unsigned i = 0; etf->counter_buffers && i < etf->counter_buffer_count; i++) {
-         if (!etf->counter_buffers[i])
+         const unsigned idx = etf->first_counter_buffer + i;
+         if (!etf->counter_buffers[i] || idx >= ARRAY_SIZE(state->so_targets) ||
+             !state->so_targets[idx])
             continue;
 
          uint32_t offset;
-         offset = state->pctx->stream_output_target_offset(state->so_targets[i]);
+         offset = state->pctx->stream_output_target_offset(state->so_targets[idx]);
 
          pipe_buffer_write(state->pctx,
-                           etf->counter_buffers ? lvp_buffer_from_handle(etf->counter_buffers[i])->bo : NULL,
+                           lvp_buffer_from_handle(etf->counter_buffers[i])->bo,
                            etf->counter_buffer_offsets ? etf->counter_buffer_offsets[i] : 0,
                            4,
                            &offset);
@@ -3422,16 +3427,20 @@ static void handle_draw_indirect_byte_count(struct vk_cmd_queue_entry *cmd,
    struct vk_cmd_draw_indirect_byte_count_ext *dibc = &cmd->u.draw_indirect_byte_count_ext;
    struct pipe_draw_start_count_bias draw = {0};
 
+   uint32_t bytes = 0;
    pipe_buffer_read(state->pctx,
                     lvp_buffer_from_handle(dibc->counter_buffer)->bo,
                     dibc->counter_buffer_offset,
-                    4, &draw.count);
+                    4, &bytes);
 
    state->info.start_instance = cmd->u.draw_indirect_byte_count_ext.first_instance;
    state->info.instance_count = cmd->u.draw_indirect_byte_count_ext.instance_count;
    state->info.index_size = 0;
 
-   draw.count /= cmd->u.draw_indirect_byte_count_ext.vertex_stride;
+   /* The vertices captured past counterOffset: max(0, counter - counterOffset)
+    * / vertexStride. */
+   draw.count = (bytes > dibc->counter_offset ? bytes - dibc->counter_offset : 0) /
+                dibc->vertex_stride;
    state->pctx->draw_vbo(state->pctx, &state->info, 0, NULL, &draw, 1);
 }
 

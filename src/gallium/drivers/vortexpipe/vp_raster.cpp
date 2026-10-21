@@ -82,6 +82,15 @@ static_assert(offsetof(vortex::graphics::rast_prim_t, attribs.z) == 44 &&
               offsetof(vortex::graphics::rast_prim_t, attribs.w1) == 152 &&
               offsetof(vortex::graphics::rast_prim_t, facing) == 212,
               "rast_prim_t plane offsets moved");
+static_assert(offsetof(struct vp_xfb_draw, base) == VP_XFB_BASE &&
+              offsetof(struct vp_xfb_draw, size) == VP_XFB_SIZE &&
+              offsetof(struct vp_xfb_draw, off_rd) == VP_XFB_OFF_RD &&
+              offsetof(struct vp_xfb_draw, off_wr) == VP_XFB_OFF_WR &&
+              offsetof(struct vp_xfb_draw, query_block) == VP_XFB_QUERY &&
+              offsetof(struct vp_xfb_draw, prims) == VP_XFB_PRIMS &&
+              offsetof(struct vp_xfb_draw, per) == VP_XFB_PER &&
+              offsetof(struct vp_xfb_draw, mask) == VP_XFB_MASK,
+              "the vertex kernel reads struct vp_xfb_draw at these offsets");
 static_assert(VP_RAST_PRIM_STRIDE == sizeof(vortex::graphics::rast_prim_t),
               "RASTER primitive stride must be the whole rast_prim_t record");
 
@@ -197,6 +206,9 @@ struct vp_raster_pool {
    /* Its per-viewport depth bounds (vp_zbounds[SETUP_MAX_VIEWPORTS]). */
    vx_buffer_h ztab_buf;
    uint64_t    ztab_dev;
+   /* A capturing draw's struct vp_xfb_draw. */
+   vx_buffer_h xfb_buf;
+   uint64_t    xfb_dev;
 };
 
 extern "C" struct vp_raster_pool *
@@ -217,6 +229,7 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
    if (pool->early_ds_buf) vx_buffer_release(pool->early_ds_buf);
    if (pool->vptab_buf)    vx_buffer_release(pool->vptab_buf);
    if (pool->ztab_buf)     vx_buffer_release(pool->ztab_buf);
+   if (pool->xfb_buf)      vx_buffer_release(pool->xfb_buf);
    delete pool;
 }
 
@@ -812,8 +825,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                const struct vp_viewports *vps,
                const struct vp_fs_consts *fs_consts,
                const struct vp_fs_consts *vs_consts,
-               const struct vp_mrt_params *mrt)
+               const struct vp_mrt_params *mrt,
+               const struct vp_xfb_params *xfb)
 {
+   const bool vs_only = fs_vxbin == NULL;
    /* A draw targeting >1 colour attachment exports once per attachment, and the
     * merger carries per-attachment state selected by the attachment index the
     * export address carries. Whether that is legal depends on depth/stencil
@@ -928,13 +943,14 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    /* Descriptors the shaders write. A store executes against the device copy of
     * the resource, so without a copy back into the host backing the write is
     * real on device and invisible to the application. Both stages can carry
-    * one, hence room for both stages' descriptor sets. */
+    * one, hence room for both stages' descriptor sets, and for the transform
+    * feedback buffers. */
    struct {
       vx_buffer_h buf;
       uint64_t    host;
       uint32_t    off;
       uint32_t    size;
-   } wb[2 * VP_MAX_DESCS];
+   } wb[2 * VP_MAX_DESCS + 4];
    uint32_t n_wb = 0;
 
    /* Acceleration structures the shaders reach, brought across on first use and
@@ -962,13 +978,13 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * slots (*_module_io); the front end is shared by the device's contexts
        * (vp_frontend_get). compile-once,
        * upload-resident-once — no /tmp round-trip, no per-draw reload. */
-      if (*fs_module_io == NULL) {
+      if (!vs_only && *fs_module_io == NULL) {
          VP_CHECK(vx_module_load_bytes(dev, fs_vxbin, fs_vxbin_size, fs_module_io),
                   "vx_module_load_bytes(fs)");
          VP_CHECK(vx_module_get_kernel(*fs_module_io, "main", fs_kernel_io),
                   "vx_module_get_kernel(fs)");
       }
-      kbuf = *fs_kernel_io;
+      kbuf = vs_only ? NULL : *fs_kernel_io;
 
       if (*vs_module_io == NULL) {
          VP_CHECK(vx_module_load_bytes(dev, vs_vxbin, vs_vxbin_size, vs_module_io),
@@ -978,10 +994,12 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       }
       k_vs = *vs_kernel_io;
 
-      if (!vp_pool_module(dev, pool))
-         goto done;
-      k_setup   = pool->k_setup;
-      k_binning = pool->k_binning;
+      if (!vs_only) {
+         if (!vp_pool_module(dev, pool))
+            goto done;
+         k_setup   = pool->k_setup;
+         k_binning = pool->k_binning;
+      }
 
       uint64_t nt = 1, nw = 1, nc = 1;
       VP_CHECK(vx_device_query(dev, VX_CAPS_NUM_THREADS, &nt), "vx_device_query(NUM_THREADS)");
@@ -1021,7 +1039,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       /* Lay out (or reuse) the persistent front-end working set, then build
        * the shared pipe_arg_t from the pool's cached device addresses plus
        * this draw's counts. */
-      if (!vp_pool_ensure(dev, pool, num_tris, num_bins, keys_cap, T)) {
+      if (!vs_only && !vp_pool_ensure(dev, pool, num_tris, num_bins, keys_cap, T)) {
          mesa_loge("vortexpipe: raster: front-end pool sizing failed");
          goto done;
       }
@@ -1051,15 +1069,17 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          sv.halfz = arg.vp_halfz;
          vp_raster_slot_rect(width, height, v, &vptab[i].scissor_x, &vptab[i].scissor_y);
       }
-      if (!pool->vptab_buf) {
-         VP_CHECK(vx_buffer_create(dev, sizeof(vptab), 0, &pool->vptab_buf),
-                  "vx_buffer_create(viewports)");
-         VP_CHECK(vx_buffer_address(pool->vptab_buf, &pool->vptab_dev),
-                  "vx_buffer_address(viewports)");
+      if (!vs_only) {
+         if (!pool->vptab_buf) {
+            VP_CHECK(vx_buffer_create(dev, sizeof(vptab), 0, &pool->vptab_buf),
+                     "vx_buffer_create(viewports)");
+            VP_CHECK(vx_buffer_address(pool->vptab_buf, &pool->vptab_dev),
+                     "vx_buffer_address(viewports)");
+         }
+         VP_CHECK(vx_enqueue_write(q, pool->vptab_buf, 0, vptab,
+                                   vp_count * sizeof(setup_vp_slot_t), 0, NULL, NULL),
+                  "vx_enqueue_write(viewports)");
       }
-      VP_CHECK(vx_enqueue_write(q, pool->vptab_buf, 0, vptab,
-                                vp_count * sizeof(setup_vp_slot_t), 0, NULL, NULL),
-               "vx_enqueue_write(viewports)");
       arg.vp_table_addr = pool->vptab_dev;
       arg.vp_count  = vp_count;
       arg.vpi_off   = vp_count > 1 && layout->vpi_off > 0 ? (uint32_t)layout->vpi_off : 0u;
@@ -1115,7 +1135,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          memcpy(&hi, &rs->z.zclampf_hi, 4);
          argblk[GFX_FS_ARG_ZCLAMPF] = GFX_FS_ZPAIR(lo, hi);
       }
-      if (rs->zslots) {
+      if (rs->zslots && !vs_only) {
          static_assert(sizeof(struct vp_zbounds) == 24, "GFX_FS_ARG_ZTABLE entry");
          if (!pool->ztab_buf) {
             VP_CHECK(vx_buffer_create(dev, sizeof(rs->zslot), 0, &pool->ztab_buf),
@@ -1339,15 +1359,17 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
             goto done;
          fs_desc_table[i] = cb_dev;
       }
-      VP_CHECK(vx_buffer_create(dev, sizeof(fs_desc_table), 0, &fs_desc_buf),
-               "vx_buffer_create(fs_desc)");
-      uint64_t fs_desc_dev = 0;
-      VP_CHECK(vx_buffer_address(fs_desc_buf, &fs_desc_dev),
-               "vx_buffer_address(fs_desc)");
-      VP_CHECK(vx_enqueue_write(q, fs_desc_buf, 0, fs_desc_table,
-                                sizeof(fs_desc_table), 0, NULL, NULL),
-               "vx_enqueue_write(fs_desc)");
-      argblk[GFX_FS_ARG_DESC] = fs_desc_dev;
+      if (!vs_only) {
+         VP_CHECK(vx_buffer_create(dev, sizeof(fs_desc_table), 0, &fs_desc_buf),
+                  "vx_buffer_create(fs_desc)");
+         uint64_t fs_desc_dev = 0;
+         VP_CHECK(vx_buffer_address(fs_desc_buf, &fs_desc_dev),
+                  "vx_buffer_address(fs_desc)");
+         VP_CHECK(vx_enqueue_write(q, fs_desc_buf, 0, fs_desc_table,
+                                   sizeof(fs_desc_table), 0, NULL, NULL),
+                  "vx_enqueue_write(fs_desc)");
+         argblk[GFX_FS_ARG_DESC] = fs_desc_dev;
+      }
 
       /* The resident texture descriptors, one per TEX stage in stage order: the
        * FS reaches stage s at arg[1] + s * sizeof(gfx_sw_texstate_t). Built
@@ -1461,6 +1483,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * vx_enqueue_draw (async uploads + submit-time arg copy). */
       uint32_t vs_attr_table[VP_ATTR_TABLE_WORDS] = { 0 };
       uint64_t vs_argblk[VP_ARG_SLOTS] = { 0 };
+      struct vp_xfb_draw xfb_draw = {};
       vs_argblk[0] = vs_out_dev;
       if (vin && vin->num_attrs) {
          /* Upload each distinct vertex-buffer resource once; an attribute then
@@ -1683,6 +1706,58 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       vs_argblk[VP_ARG_VS_COUNT] = total_verts;
       vs_argblk[VP_ARG_DESC] = vs_desc_dev;
 
+      /* Transform feedback: each captured range is resident like a storage
+       * buffer -- uploaded where the host changed it, so bytes the capture
+       * skips keep their contents -- and comes home with the draw. The filled
+       * sizes stay on the device; a value the host relayed since the last
+       * device draw is written into the half this draw reads, ahead of it. */
+      if (xfb && xfb->mask) {
+         uint64_t state_dev = 0;
+         VP_CHECK(vx_buffer_address(xfb->state, &state_dev), "vx_buffer_address(xfb state)");
+         for (uint32_t b = 0; b < 4; b++) {
+            /* An empty range has room for nothing: the draw runs and its
+             * capture writes no primitive. */
+            if (!((xfb->mask >> b) & 1u) || !xfb->size[b])
+               continue;
+            vx_buffer_h rbuf = NULL;
+            uint32_t roff = 0;
+            const uint64_t rdev = vp_screen_resident_addr(screen, xfb->host[b], xfb->size[b],
+                                                          &rbuf, &roff);
+            if (!rdev) {
+               mesa_loge("vortexpipe: raster: no device memory for a transform-feedback buffer");
+               goto done;
+            }
+            if (!vp_screen_resident_upload(screen, q, xfb->host[b], xfb->size[b]))
+               goto done;
+            xfb_draw.base[b] = rdev;
+            xfb_draw.size[b] = xfb->size[b];
+            wb[n_wb].buf  = rbuf;
+            wb[n_wb].host = (uint64_t)(uintptr_t)xfb->host[b];
+            wb[n_wb].off  = roff;
+            wb[n_wb].size = xfb->size[b];
+            n_wb++;
+         }
+         xfb_draw.off_rd = state_dev + 16u * xfb->parity;
+         xfb_draw.off_wr = state_dev + 16u * (xfb->parity ^ 1u);
+         xfb_draw.query_block = xfb->query_block;
+         xfb_draw.per   = xfb->per;
+         xfb_draw.prims = verts_per_instance / xfb->per * inst_count;
+         xfb_draw.mask  = xfb->mask;
+         if (xfb->upload)
+            VP_CHECK(vx_enqueue_write(q, xfb->state, 16u * xfb->parity, xfb->sizes,
+                                      sizeof(xfb->sizes), 0, NULL, NULL),
+                     "vx_enqueue_write(xfb sizes)");
+         if (!pool->xfb_buf) {
+            VP_CHECK(vx_buffer_create(dev, sizeof(xfb_draw), 0, &pool->xfb_buf),
+                     "vx_buffer_create(xfb)");
+            VP_CHECK(vx_buffer_address(pool->xfb_buf, &pool->xfb_dev),
+                     "vx_buffer_address(xfb)");
+         }
+         VP_CHECK(vx_enqueue_write(q, pool->xfb_buf, 0, &xfb_draw, sizeof(xfb_draw), 0,
+                                   NULL, NULL), "vx_enqueue_write(xfb)");
+         vs_argblk[VP_ARG_VS_XFB] = pool->xfb_dev;
+      }
+
       /* FS launch fills every HW lane: block = threads × warps (one CTA/core),
        * grid = cores. (nt/nw/nc queried above for the VS geometry.)
        * Launch descriptors + per-stage args must outlive vx_enqueue_draw
@@ -1767,7 +1842,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * arg block in a device buffer and resolve the FS entry PC for FRAG_ENTRY.
        * The write is enqueued before the draw so it lands before any warp runs. */
       uint64_t frag_entry = 0, fa_dev = 0;
-      if (!sw_raster) {
+      if (!sw_raster && !vs_only) {
          VP_CHECK(vx_buffer_create(dev, sizeof(argblk), VX_MEM_READ, &fabuf),
                   "vx_buffer_create(fragargs)");
          VP_CHECK(vx_buffer_address(fabuf, &fa_dev), "vx_buffer_address(fragargs)");
@@ -1794,136 +1869,138 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       };
 
       LAUNCH(&vsli);   /* stage 0: vertex shader (folded into the draw) */
-      for (uint32_t s = 0; s < NSTAGE; ++s) LAUNCH(&li[s]);
+      if (!vs_only) {
+         for (uint32_t s = 0; s < NSTAGE; ++s) LAUNCH(&li[s]);
 
-      /* FF RASTER producer config — skipped when raster is routed to software
-       * (the one-thread-per-tile FS walks the primbuf itself; no FF producer). */
-      if (!sw_raster) {
-      DCRW(VX_DCR_RASTER_TBUF_ADDR,   (uint32_t)(tile_dev / 64));
-      DCRW(VX_DCR_RASTER_TILE_COUNT,  num_bins);
-      DCRW(VX_DCR_RASTER_PBUF_ADDR,   (uint32_t)(prim_dev / 64));
-      DCRW(VX_DCR_RASTER_PBUF_STRIDE, VP_RAST_PRIM_STRIDE);
-      /* The draw-wide rectangle is the render target: each primitive record
-       * narrows it to its viewport slot's rectangle. */
-      DCRW(VX_DCR_RASTER_SCISSOR_X,   RAST_SCISSOR_PACK(0, width));
-      DCRW(VX_DCR_RASTER_SCISSOR_Y,   RAST_SCISSOR_PACK(0, height));
-      /* Arm the fragment work distributor: FS entry PC + device args pointer.
-       * The RASTER unit injects a fragment warp per covered quad only
-       * when FRAG_ENTRY is non-zero — without this the grid-less FS never runs. */
-      DCRW(VX_DCR_RASTER_FRAG_ENTRY_LO, (uint32_t)(frag_entry & 0xffffffffu));
-      DCRW(VX_DCR_RASTER_FRAG_ENTRY_HI, (uint32_t)(frag_entry >> 32));
-      DCRW(VX_DCR_RASTER_FRAG_PARAM_LO, (uint32_t)(fa_dev & 0xffffffffu));
-      DCRW(VX_DCR_RASTER_FRAG_PARAM_HI, (uint32_t)(fa_dev >> 32));
-      /* Early-Z is the rasterizer's, which decodes this register itself, so
-       * every draw it runs must set it -- the value is sticky, and a draw that
-       * merges in software would otherwise cull against the depth buffer of
-       * whichever earlier draw left it armed. The software merger keeps its
-       * depth where the OM's depth registers do not point. */
-      DCRW(VX_DCR_OM_EARLYZ_SAFE, (!sw_om && om->earlyz_safe) ? 1u : 0u);
-      }
-
-      /* FF OM config — skipped when OM is routed to software (the FS merges via
-       * gfx_om_fragment_sw from the resident om descriptor instead). */
-      if (!sw_om) {
-      /* Sticky like the rest of the merger state, so every draw sets it. */
-      DCRW(VX_DCR_OM_OCC_CTRL, rs->occ_count ? 1u : 0u);
-      /* Per-attachment merger state. VX_DCR_OM_RT_SELECT latches which
-       * attachment the colour/blend registers below land in, so each one is
-       * programmed under its own select. Written even for a single attachment:
-       * the select is sticky, and a stale one from a previous MRT draw would
-       * silently retarget this draw's colour writes. */
-      for (uint32_t k = 0; k < (mrt_active ? mrt->num_color : 1u); k++) {
-         DCRW(VX_DCR_OM_RT_SELECT,     k);
-         DCRW(VX_DCR_OM_CBUF_ADDR,     (uint32_t)((mrt_active ? mrt->color_dev[k]
-                                                              : color_dev) / 64));
-         DCRW(VX_DCR_OM_CBUF_PITCH,    mrt_active ? mrt->pitch[k] : width * om->color_bpp);
-         const uint32_t cfmt = mrt_active ? mrt->color_format[k] : om->color_format;
-         uint32_t cmask = mrt_active ? mrt->colormask[k] : om->colormask;
-         uint32_t bmode = mrt_active ? mrt->blend_mode[k] : om->blend_mode;
-         uint32_t bfunc = mrt_active ? mrt->blend_func[k] : om->blend_func;
-         /* An integer attachment never blends; its writemask covers the bytes
-          * each channel was packed into. */
-         if (vp_om_ff_int_format(cfmt)) {
-            cmask = vp_om_ff_int_writemask(cfmt, cmask);
-            if ((bmode & 0xffffu) != VX_OM_BLEND_MODE_LOGICOP) {
-               bmode = (VX_OM_BLEND_MODE_ADD << 16) | VX_OM_BLEND_MODE_ADD;
-               bfunc = (VX_OM_BLEND_FUNC_ZERO << 24) | (VX_OM_BLEND_FUNC_ZERO << 16)
-                     | (VX_OM_BLEND_FUNC_ONE  << 8)  | (VX_OM_BLEND_FUNC_ONE  << 0);
-            }
+         /* FF RASTER producer config — skipped when raster is routed to software
+          * (the one-thread-per-tile FS walks the primbuf itself; no FF producer). */
+         if (!sw_raster) {
+         DCRW(VX_DCR_RASTER_TBUF_ADDR,   (uint32_t)(tile_dev / 64));
+         DCRW(VX_DCR_RASTER_TILE_COUNT,  num_bins);
+         DCRW(VX_DCR_RASTER_PBUF_ADDR,   (uint32_t)(prim_dev / 64));
+         DCRW(VX_DCR_RASTER_PBUF_STRIDE, VP_RAST_PRIM_STRIDE);
+         /* The draw-wide rectangle is the render target: each primitive record
+          * narrows it to its viewport slot's rectangle. */
+         DCRW(VX_DCR_RASTER_SCISSOR_X,   RAST_SCISSOR_PACK(0, width));
+         DCRW(VX_DCR_RASTER_SCISSOR_Y,   RAST_SCISSOR_PACK(0, height));
+         /* Arm the fragment work distributor: FS entry PC + device args pointer.
+          * The RASTER unit injects a fragment warp per covered quad only
+          * when FRAG_ENTRY is non-zero — without this the grid-less FS never runs. */
+         DCRW(VX_DCR_RASTER_FRAG_ENTRY_LO, (uint32_t)(frag_entry & 0xffffffffu));
+         DCRW(VX_DCR_RASTER_FRAG_ENTRY_HI, (uint32_t)(frag_entry >> 32));
+         DCRW(VX_DCR_RASTER_FRAG_PARAM_LO, (uint32_t)(fa_dev & 0xffffffffu));
+         DCRW(VX_DCR_RASTER_FRAG_PARAM_HI, (uint32_t)(fa_dev >> 32));
+         /* Early-Z is the rasterizer's, which decodes this register itself, so
+          * every draw it runs must set it -- the value is sticky, and a draw that
+          * merges in software would otherwise cull against the depth buffer of
+          * whichever earlier draw left it armed. The software merger keeps its
+          * depth where the OM's depth registers do not point. */
+         DCRW(VX_DCR_OM_EARLYZ_SAFE, (!sw_om && om->earlyz_safe) ? 1u : 0u);
          }
-         DCRW(VX_DCR_OM_CBUF_FORMAT,   vp_om_ff_store_format(cfmt));
-         DCRW(VX_DCR_OM_CBUF_WRITEMASK, cmask);
-         DCRW(VX_DCR_OM_BLEND_MODE,    bmode);
-         DCRW(VX_DCR_OM_BLEND_FUNC,    bfunc);
-         DCRW(VX_DCR_OM_BLEND_CONST,   mrt_active ? mrt->blend_const[k]
-                                                  : om->blend_const);
-         /* The logic op is pipeline-wide in Vulkan, so every attachment gets
-          * the same one -- it is written per attachment only because the
-          * register lives behind the select. */
-         DCRW(VX_DCR_OM_LOGIC_OP,      om->logic_op);
-      }
-      DCRW(VX_DCR_OM_RT_SELECT,        0);
-      DCRW(VX_DCR_OM_ZBUF_ADDR,        (uint32_t)(depth_dev / 64));
-      DCRW(VX_DCR_OM_ZBUF_PITCH,       width * vp_om_depth_texel_bytes(om->depth_format));
-      DCRW(VX_DCR_OM_DEPTH_FUNC,       om->depth_test ? om->depth_func : VX_OM_DEPTH_FUNC_ALWAYS);
-      DCRW(VX_DCR_OM_DEPTH_WRITEMASK,  (om->depth_test && om->depth_write) ? 1u : 0u);
-      DCRW(VX_DCR_OM_DEPTH_FORMAT,     om->depth_format);
-      DCRW(VX_DCR_OM_STENCIL_FUNC,      om->stencil_func);
-      DCRW(VX_DCR_OM_STENCIL_ZPASS,     om->stencil_zpass);
-      DCRW(VX_DCR_OM_STENCIL_ZFAIL,     om->stencil_zfail);
-      DCRW(VX_DCR_OM_STENCIL_FAIL,      om->stencil_fail);
-      DCRW(VX_DCR_OM_STENCIL_REF,       om->stencil_ref);
-      DCRW(VX_DCR_OM_STENCIL_MASK,      om->stencil_mask);
-      DCRW(VX_DCR_OM_STENCIL_WRITEMASK, om->stencil_writemask);
 
-      /* OM aperture: a fragment export is a store into a virtual address range
-       * that the cluster's OM ingress peels off the L1->L2 trunk. The address is
-       * shift-only (the pitch is padded to a power of two), so the ingress decodes
-       * it by bit-slicing rather than dividing. Both sides must agree, so the same
-       * geometry is programmed here and handed to the FS in its arg block. */
-      DCRW(VX_DCR_OM_APERTURE_XBITS,        ap_xbits);
-      DCRW(VX_DCR_OM_APERTURE_YBITS,        ap_ybits);
-      DCRW(VX_DCR_OM_APERTURE_RECORD_SHIFT, ap_shift);
-      DCRW(VX_DCR_OM_APERTURE_DEPTH_ONLY,   depth_only ? 1u : 0u);
-      }
+         /* FF OM config — skipped when OM is routed to software (the FS merges via
+          * gfx_om_fragment_sw from the resident om descriptor instead). */
+         if (!sw_om) {
+         /* Sticky like the rest of the merger state, so every draw sets it. */
+         DCRW(VX_DCR_OM_OCC_CTRL, rs->occ_count ? 1u : 0u);
+         /* Per-attachment merger state. VX_DCR_OM_RT_SELECT latches which
+          * attachment the colour/blend registers below land in, so each one is
+          * programmed under its own select. Written even for a single attachment:
+          * the select is sticky, and a stale one from a previous MRT draw would
+          * silently retarget this draw's colour writes. */
+         for (uint32_t k = 0; k < (mrt_active ? mrt->num_color : 1u); k++) {
+            DCRW(VX_DCR_OM_RT_SELECT,     k);
+            DCRW(VX_DCR_OM_CBUF_ADDR,     (uint32_t)((mrt_active ? mrt->color_dev[k]
+                                                                 : color_dev) / 64));
+            DCRW(VX_DCR_OM_CBUF_PITCH,    mrt_active ? mrt->pitch[k] : width * om->color_bpp);
+            const uint32_t cfmt = mrt_active ? mrt->color_format[k] : om->color_format;
+            uint32_t cmask = mrt_active ? mrt->colormask[k] : om->colormask;
+            uint32_t bmode = mrt_active ? mrt->blend_mode[k] : om->blend_mode;
+            uint32_t bfunc = mrt_active ? mrt->blend_func[k] : om->blend_func;
+            /* An integer attachment never blends; its writemask covers the bytes
+             * each channel was packed into. */
+            if (vp_om_ff_int_format(cfmt)) {
+               cmask = vp_om_ff_int_writemask(cfmt, cmask);
+               if ((bmode & 0xffffu) != VX_OM_BLEND_MODE_LOGICOP) {
+                  bmode = (VX_OM_BLEND_MODE_ADD << 16) | VX_OM_BLEND_MODE_ADD;
+                  bfunc = (VX_OM_BLEND_FUNC_ZERO << 24) | (VX_OM_BLEND_FUNC_ZERO << 16)
+                        | (VX_OM_BLEND_FUNC_ONE  << 8)  | (VX_OM_BLEND_FUNC_ONE  << 0);
+               }
+            }
+            DCRW(VX_DCR_OM_CBUF_FORMAT,   vp_om_ff_store_format(cfmt));
+            DCRW(VX_DCR_OM_CBUF_WRITEMASK, cmask);
+            DCRW(VX_DCR_OM_BLEND_MODE,    bmode);
+            DCRW(VX_DCR_OM_BLEND_FUNC,    bfunc);
+            DCRW(VX_DCR_OM_BLEND_CONST,   mrt_active ? mrt->blend_const[k]
+                                                     : om->blend_const);
+            /* The logic op is pipeline-wide in Vulkan, so every attachment gets
+             * the same one -- it is written per attachment only because the
+             * register lives behind the select. */
+            DCRW(VX_DCR_OM_LOGIC_OP,      om->logic_op);
+         }
+         DCRW(VX_DCR_OM_RT_SELECT,        0);
+         DCRW(VX_DCR_OM_ZBUF_ADDR,        (uint32_t)(depth_dev / 64));
+         DCRW(VX_DCR_OM_ZBUF_PITCH,       width * vp_om_depth_texel_bytes(om->depth_format));
+         DCRW(VX_DCR_OM_DEPTH_FUNC,       om->depth_test ? om->depth_func : VX_OM_DEPTH_FUNC_ALWAYS);
+         DCRW(VX_DCR_OM_DEPTH_WRITEMASK,  (om->depth_test && om->depth_write) ? 1u : 0u);
+         DCRW(VX_DCR_OM_DEPTH_FORMAT,     om->depth_format);
+         DCRW(VX_DCR_OM_STENCIL_FUNC,      om->stencil_func);
+         DCRW(VX_DCR_OM_STENCIL_ZPASS,     om->stencil_zpass);
+         DCRW(VX_DCR_OM_STENCIL_ZFAIL,     om->stencil_zfail);
+         DCRW(VX_DCR_OM_STENCIL_FAIL,      om->stencil_fail);
+         DCRW(VX_DCR_OM_STENCIL_REF,       om->stencil_ref);
+         DCRW(VX_DCR_OM_STENCIL_MASK,      om->stencil_mask);
+         DCRW(VX_DCR_OM_STENCIL_WRITEMASK, om->stencil_writemask);
 
-      /* TEX unit, one DCR bank per stage the FS samples: the texels are
-       * residency-cached at tex_dev[s] -- A8R8G8B8 for the FF colour formats this
-       * path serves, raw depth for the D16/D24/D32F views its compare stage
-       * reads. SW-textured draws (sw_tex) skip the FF TEX config -- the FS
-       * samples in software from the resident descriptors (argblk[1]). */
-      for (uint32_t s = 0; s < num_tex && !sw_tex; ++s) {
-         const struct vp_tex_params *ts = &tex[s];
-         const bool depth = ts->format == VX_TEX_FORMAT_D16 ||
-                            ts->format == VX_TEX_FORMAT_D24 ||
-                            ts->format == VX_TEX_FORMAT_D32F;
-         DCRW(VX_DCR_TEX_STAGE,        s);
-         DCRW(VX_DCR_TEX_DIM,          (ts->height << 16) | ts->width);
-         DCRW(VX_DCR_TEX_FORMAT,       depth ? ts->format : (uint32_t)VX_TEX_FORMAT_A8R8G8B8);
-         DCRW(VX_DCR_TEX_FILTER,       ts->filter | (ts->reduction << VX_TEX_FILTER_REDUCTION_SHIFT) |
-                                       ((ts->compare_func & ((1u << VX_TEX_FILTER_COMPARE_BITS) - 1u))
-                                        << VX_TEX_FILTER_COMPARE_SHIFT));
-         DCRW(VX_DCR_TEX_WRAP,         (ts->wrap_v << 16) | ts->wrap_u);
-         /* The colour a tap outside [0,1) resolves to under WRAP_BORDER. The
-          * unit substitutes it after the format decode, so it is already in the
-          * decoded ARGB8888 the blend works in. Written unconditionally: it is
-          * read only for a border wrap, and a stale value under any other wrap
-          * would be a state leak between draws. */
-         /* A depth stage's border is the depth a compare reads, as an f32. */
-         DCRW(VX_DCR_TEX_BORDER,       depth ? ts->border_t[0] : ts->border);
-         /* The unit's base is 64-byte granular, while a view's first level or
-          * layer can start anywhere in the resident chain: the remainder rides
-          * in every level's offset, which the unit adds after the layer. */
-         const uint32_t base_rem = (uint32_t)(tex_dev[s] & 63u);
-         DCRW(VX_DCR_TEX_ADDR,         (uint32_t)(tex_dev[s] / 64));
-         DCRW(VX_DCR_TEX_LAYER_STRIDE, ts->layer_stride);
-         /* Per-LOD mip byte offsets: the TEX unit indexes mipoff[selected lod]
-          * (VX_tex_core) to reach that level's texels within the resident base. */
-         for (uint32_t j = 0; j <= (uint32_t)VX_TEX_LOD_MAX; ++j)
-            DCRW(VX_DCR_TEX_MIPOFF_BASE + j, ts->mip_off[j] + base_rem);
-      }
+         /* OM aperture: a fragment export is a store into a virtual address range
+          * that the cluster's OM ingress peels off the L1->L2 trunk. The address is
+          * shift-only (the pitch is padded to a power of two), so the ingress decodes
+          * it by bit-slicing rather than dividing. Both sides must agree, so the same
+          * geometry is programmed here and handed to the FS in its arg block. */
+         DCRW(VX_DCR_OM_APERTURE_XBITS,        ap_xbits);
+         DCRW(VX_DCR_OM_APERTURE_YBITS,        ap_ybits);
+         DCRW(VX_DCR_OM_APERTURE_RECORD_SHIFT, ap_shift);
+         DCRW(VX_DCR_OM_APERTURE_DEPTH_ONLY,   depth_only ? 1u : 0u);
+         }
 
-      LAUNCH(&fli);
+         /* TEX unit, one DCR bank per stage the FS samples: the texels are
+          * residency-cached at tex_dev[s] -- A8R8G8B8 for the FF colour formats this
+          * path serves, raw depth for the D16/D24/D32F views its compare stage
+          * reads. SW-textured draws (sw_tex) skip the FF TEX config -- the FS
+          * samples in software from the resident descriptors (argblk[1]). */
+         for (uint32_t s = 0; s < num_tex && !sw_tex; ++s) {
+            const struct vp_tex_params *ts = &tex[s];
+            const bool depth = ts->format == VX_TEX_FORMAT_D16 ||
+                               ts->format == VX_TEX_FORMAT_D24 ||
+                               ts->format == VX_TEX_FORMAT_D32F;
+            DCRW(VX_DCR_TEX_STAGE,        s);
+            DCRW(VX_DCR_TEX_DIM,          (ts->height << 16) | ts->width);
+            DCRW(VX_DCR_TEX_FORMAT,       depth ? ts->format : (uint32_t)VX_TEX_FORMAT_A8R8G8B8);
+            DCRW(VX_DCR_TEX_FILTER,       ts->filter | (ts->reduction << VX_TEX_FILTER_REDUCTION_SHIFT) |
+                                          ((ts->compare_func & ((1u << VX_TEX_FILTER_COMPARE_BITS) - 1u))
+                                           << VX_TEX_FILTER_COMPARE_SHIFT));
+            DCRW(VX_DCR_TEX_WRAP,         (ts->wrap_v << 16) | ts->wrap_u);
+            /* The colour a tap outside [0,1) resolves to under WRAP_BORDER. The
+             * unit substitutes it after the format decode, so it is already in the
+             * decoded ARGB8888 the blend works in. Written unconditionally: it is
+             * read only for a border wrap, and a stale value under any other wrap
+             * would be a state leak between draws. */
+            /* A depth stage's border is the depth a compare reads, as an f32. */
+            DCRW(VX_DCR_TEX_BORDER,       depth ? ts->border_t[0] : ts->border);
+            /* The unit's base is 64-byte granular, while a view's first level or
+             * layer can start anywhere in the resident chain: the remainder rides
+             * in every level's offset, which the unit adds after the layer. */
+            const uint32_t base_rem = (uint32_t)(tex_dev[s] & 63u);
+            DCRW(VX_DCR_TEX_ADDR,         (uint32_t)(tex_dev[s] / 64));
+            DCRW(VX_DCR_TEX_LAYER_STRIDE, ts->layer_stride);
+            /* Per-LOD mip byte offsets: the TEX unit indexes mipoff[selected lod]
+             * (VX_tex_core) to reach that level's texels within the resident base. */
+            for (uint32_t j = 0; j <= (uint32_t)VX_TEX_LOD_MAX; ++j)
+               DCRW(VX_DCR_TEX_MIPOFF_BASE + j, ts->mip_off[j] + base_rem);
+         }
+
+         LAUNCH(&fli);
+      }
 
       /* Submit the whole draw as ONE device-orchestrated command: the CP
        * expands the resident descriptor and sequences setup→bin→

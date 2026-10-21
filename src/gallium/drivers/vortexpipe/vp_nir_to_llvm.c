@@ -37,6 +37,7 @@
 #include <string.h>
 
 #include "nir.h"
+#include "nir_xfb_info.h"
 #include "compiler/glsl_types.h"
 #include "util/log.h"
 #include "util/format/u_formats.h"
@@ -48,7 +49,10 @@
 
 /* Max vector components per NIR def: a vec4 plus a sparse op's residency code. */
 #define VP_MAXC 5
-#define VP_MAXV 64   /* max tracked variables per shader */
+/* Max tracked variables per shader: room for an output or input variable per
+ * component of maxVertexOutputComponents (128), as a shader declaring each one
+ * with its own component qualifier has, plus its function temporaries. */
+#define VP_MAXV 256
 
 /* KMU CTA CSRs (VX_types.h): per-thread / per-block index registers. */
 #define VX_CSR_CTA_THREAD_ID_X 0xCD3   /* local invocation id, +c for y/z */
@@ -230,6 +234,12 @@ struct vp_tr {
    LLVMValueRef   first_vertex;   /* i32 gl_BaseVertex (firstVertex / vertexOffset) */
    LLVMValueRef   out_base;     /* iptr output-buffer device address */
    unsigned       out_stride;   /* bytes per output vertex record */
+   /* Transform feedback: the draw's struct vp_xfb_draw (iptr, 0 = not
+    * capturing), and the block every path out of the shader ends in, where the
+    * capture runs once the outputs are final. NULL for a shader with no
+    * transform-feedback outputs. */
+   LLVMValueRef   xfb_desc;
+   LLVMBasicBlockRef vs_exit;
    LLVMValueRef   attr_table;   /* iptr addr of the {base,stride}[] table */
    /* fragment-shader state (is_fs only) */
    bool           is_fs;
@@ -1086,7 +1096,82 @@ glsl_bytes(const struct glsl_type *gt)
 {
    if (glsl_type_is_array(gt))
       return glsl_get_length(gt) * glsl_bytes(glsl_get_array_element(gt));
+   if (glsl_type_is_struct_or_ifc(gt)) {
+      unsigned n = 0;
+      for (unsigned i = 0; i < glsl_get_length(gt); i++)
+         n += glsl_bytes(glsl_get_struct_field(gt, i));
+      return n;
+   }
    return glsl_get_components(gt) * (glsl_get_bit_size(gt) / 8u);
+}
+
+/* Bytes a varying of type `gt` takes in a vertex record or a fragment input
+ * record: a 16-byte slot per location. Array elements, matrix columns and
+ * struct members each start on a location of their own, so a value's place is
+ * 16 * location + 4 * component wherever it sits in its variable -- the place
+ * the fragment stage, the capture and the other variables packed into the same
+ * locations by component all agree on. */
+static unsigned
+vp_io_bytes(const struct glsl_type *gt)
+{
+   return 16u * MAX2(glsl_count_attribute_slots(gt, false), 1u);
+}
+
+/* Does the type hold a struct anywhere. */
+static bool
+vp_type_has_struct(const struct glsl_type *gt)
+{
+   return glsl_type_is_struct_or_ifc(glsl_without_array(gt));
+}
+
+/* Is the deref inside a variable laid out by location: a vertex output or a
+ * fragment input, other than a compact clip/cull array, which packs four
+ * elements to a location; or a temporary holding a struct, which takes the
+ * same layout so every member starts aligned. */
+static bool
+vp_deref_by_location(const struct vp_tr *t, nir_deref_instr *d)
+{
+   const nir_variable *root = nir_deref_instr_get_variable(d);
+   if (!root || root->data.compact)
+      return false;
+   return (t->is_vs && root->data.mode == nir_var_shader_out) ||
+          (t->is_fs && root->data.mode == nir_var_shader_in) ||
+          (root->data.mode == nir_var_function_temp && vp_type_has_struct(root->type));
+}
+
+/* The vectors of a varying of type `gt` laid out by location from byte `off`:
+ * each one's offset and its 32-bit words, appended to offs/words from *n, up to
+ * `cap`. False past `cap`. */
+static bool
+vp_io_leaves(const struct glsl_type *gt, unsigned off, unsigned *offs, unsigned *words,
+             unsigned *n, unsigned cap)
+{
+   if (glsl_type_is_array(gt) || glsl_type_is_matrix(gt)) {
+      const struct glsl_type *e = glsl_type_is_array(gt) ? glsl_get_array_element(gt)
+                                                         : glsl_get_column_type(gt);
+      const unsigned len = glsl_type_is_array(gt) ? glsl_get_length(gt)
+                                                  : glsl_get_matrix_columns(gt);
+      for (unsigned i = 0; i < len; i++) {
+         if (!vp_io_leaves(e, off + i * vp_io_bytes(e), offs, words, n, cap))
+            return false;
+      }
+      return true;
+   }
+   if (glsl_type_is_struct_or_ifc(gt)) {
+      for (unsigned i = 0; i < glsl_get_length(gt); i++) {
+         const struct glsl_type *f = glsl_get_struct_field(gt, i);
+         if (!vp_io_leaves(f, off, offs, words, n, cap))
+            return false;
+         off += vp_io_bytes(f);
+      }
+      return true;
+   }
+   if (*n >= cap)
+      return false;
+   offs[*n] = off;
+   words[*n] = glsl_bytes(gt) / 4u;
+   (*n)++;
+   return true;
 }
 
 /* LLVM storage type for a glsl type; each scalar is an i32 or i64. */
@@ -1247,6 +1332,7 @@ static LLVMValueRef emit_quad_deriv(struct vp_tr *t, LLVMValueRef value,
 
 /* i32 load from an iptr address (defined with the fragment wrapper, below). */
 static LLVMValueRef emit_load_i32(struct vp_tr *t, LLVMValueRef addr);
+static void emit_store_i32(struct vp_tr *t, LLVMValueRef addr, LLVMValueRef val);
 
 /* An identity the optimizer cannot see through: an empty asm whose output is
  * tied to its input, so it costs no instruction and yields a value with no
@@ -1986,8 +2072,13 @@ emit_deref(struct vp_tr *t, nir_deref_instr *d)
                LLVMPositionBuilderBefore(t->b, first);
             else
                LLVMPositionBuilderAtEnd(t->b, t->entry);
+            const bool by_location = vp_type_has_struct(v->type);
             LLVMValueRef a = LLVMBuildAlloca(t->b,
-               glsl_to_llvm(t, v->type), v->name ? v->name : "tmp");
+               by_location ? LLVMArrayType(t->i32, vp_io_bytes(v->type) / 4u)
+                           : glsl_to_llvm(t, v->type),
+               v->name ? v->name : "tmp");
+            if (by_location)
+               LLVMSetAlignment(a, 16);
             LLVMPositionBuilderAtEnd(t->b, cur);
             e = &t->vars[t->nvars++];
             e->var = v; e->alloca = a; e->out_off = -1;
@@ -2038,9 +2129,26 @@ emit_deref(struct vp_tr *t, nir_deref_instr *d)
       LLVMValueRef base = ssa_get(t, d->parent.ssa->index, 0);
       LLVMValueRef idx  = ssa_get(t, d->arr.index.ssa->index, 0);
       if (!base || !idx) { VP_FAIL(t); return; }
+      const unsigned stride = vp_deref_by_location(t, d) ? vp_io_bytes(d->type)
+                                                         : glsl_bytes(d->type);
       LLVMValueRef off = LLVMBuildMul(t->b, vp_to_iptr(t, idx),
-         vp_iptr_const(t, glsl_bytes(d->type)), "");
+         vp_iptr_const(t, stride), "");
       addr = LLVMBuildAdd(t->b, base, off, "elem");
+      break;
+   }
+   case nir_deref_type_struct: {
+      /* A member of a struct or block: after the locations of the members
+       * before it. */
+      LLVMValueRef base = ssa_get(t, d->parent.ssa->index, 0);
+      if (!base || !vp_deref_by_location(t, d)) {
+         VP_FAIL(t);
+         return;
+      }
+      const struct glsl_type *st = nir_deref_instr_parent(d)->type;
+      unsigned off = 0;
+      for (unsigned i = 0; i < d->strct.index; i++)
+         off += vp_io_bytes(glsl_get_struct_field(st, i));
+      addr = LLVMBuildAdd(t->b, base, vp_iptr_const(t, off), "member");
       break;
    }
    default:
@@ -6459,6 +6567,8 @@ emit_cfg(struct vp_tr *t, nir_function_impl *impl,
       } else if (blk->successors[0] &&
                  blk->successors[0] != impl->end_block) {
          LLVMBuildBr(t->b, bb[blk->successors[0]->index]);
+      } else if (t->vs_exit) {
+         LLVMBuildBr(t->b, t->vs_exit);
       } else {
          LLVMBuildRetVoid(t->b);
       }
@@ -6658,6 +6768,234 @@ vs_scan_outputs(struct vp_tr *t, struct nir_shader *nir,
       }
       vs_scan_clip_cull(t, nir, out_vs);
    }
+}
+
+/* The record byte offset of 32-bit component `comp` (0-3, of the slot) of
+ * output location `loc`, or -1 when no output covers the location. Records are
+ * laid out by location (vp_io_bytes), compact arrays included. */
+static int
+vs_out_comp_off(const struct vp_tr *t, unsigned loc, unsigned comp)
+{
+   for (unsigned i = 0; i < t->nvars; i++) {
+      const nir_variable *var = t->vars[i].var;
+      if (var->data.mode != nir_var_shader_out || t->vars[i].out_off < 0)
+         continue;
+      const unsigned first = var->data.location;
+      if (loc < first || loc >= first + vp_out_nslots(var))
+         continue;
+      const int slot = (t->vars[i].out_off - 4 * (int)var->data.location_frac) / 16;
+      return 16 * (slot + (int)(loc - first)) + 4 * (int)comp;
+   }
+   return -1;
+}
+
+/* Record the shader's transform-feedback buffers in the layout and check every
+ * captured output has a record slot to be read from. False when the kernel
+ * captures nothing: the shader has no transform-feedback output, or one the
+ * capture cannot carry, which the layout reports so that only the draws that
+ * capture leave the device. */
+static bool
+vs_scan_xfb(struct vp_tr *t, const struct nir_shader *nir, struct vp_vs_layout *out_vs)
+{
+   const nir_xfb_info *xfb = nir->xfb_info;
+   if (out_vs) {
+      out_vs->xfb_mask = 0;
+      out_vs->xfb_unsupported = false;
+      memset(out_vs->xfb_stride, 0, sizeof out_vs->xfb_stride);
+   }
+   if (!xfb || !xfb->output_count)
+      return false;
+   unsigned mask = 0;
+   for (unsigned i = 0; i < xfb->output_count; i++) {
+      const nir_xfb_output_info *o = &xfb->outputs[i];
+      /* Only a geometry shader emits to another vertex stream, and a 16-bit
+       * output shares its record word with another. */
+      bool placed = true;
+      for (unsigned c = 0; c < 4; c++) {
+         if ((o->component_mask >> c) & 1u)
+            placed &= vs_out_comp_off(t, o->location, c) >= 0;
+      }
+      if (o->buffer >= 4 || xfb->buffer_to_stream[o->buffer] != 0 || o->high_16bits ||
+          !xfb->buffers[o->buffer].stride || !placed) {
+         if (out_vs)
+            out_vs->xfb_unsupported = true;
+         return false;
+      }
+      mask |= 1u << o->buffer;
+   }
+   if (out_vs) {
+      out_vs->xfb_mask = mask;
+      for (unsigned b = 0; b < 4; b++)
+         out_vs->xfb_stride[b] = (mask >> b) & 1u ? xfb->buffers[b].stride : 0u;
+   }
+   return true;
+}
+
+/* Add `n` to 64-bit counter `slot` of the block at `block` with 32-bit
+ * atomics: the low word, then the high word when that carried. Leaves the
+ * builder in the block both paths join. */
+static void
+emit_counter_amo(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef block, unsigned slot,
+                 LLVMValueRef n)
+{
+   LLVMBasicBlockRef bb_hi   = LLVMAppendBasicBlockInContext(t->ctx, fn, "qc_carry");
+   LLVMBasicBlockRef bb_done = LLVMAppendBasicBlockInContext(t->ctx, fn, "qc_done");
+   LLVMValueRef old = LLVMBuildAtomicRMW(t->b, LLVMAtomicRMWBinOpAdd,
+                                         LLVMBuildIntToPtr(t->b, addk(t, block, slot * 8u),
+                                                           t->ptr, "qc_lo"),
+                                         n, LLVMAtomicOrderingMonotonic, false);
+   LLVMValueRef carry = LLVMBuildICmp(t->b, LLVMIntULT,
+                                      LLVMBuildAdd(t->b, old, n, ""), old, "qc_c");
+   LLVMBuildCondBr(t->b, carry, bb_hi, bb_done);
+   LLVMPositionBuilderAtEnd(t->b, bb_hi);
+   LLVMBuildAtomicRMW(t->b, LLVMAtomicRMWBinOpAdd,
+                      LLVMBuildIntToPtr(t->b, addk(t, block, slot * 8u + 4u), t->ptr, "qc_hi"),
+                      LLVMConstInt(t->i32, 1, false), LLVMAtomicOrderingMonotonic, false);
+   LLVMBuildBr(t->b, bb_done);
+   LLVMPositionBuilderAtEnd(t->b, bb_done);
+}
+
+/* Add `n` to 64-bit counter `slot` of the query block at `block` (0: none),
+ * from one thread. */
+static void
+emit_counter_add(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef block, unsigned slot,
+                 LLVMValueRef n)
+{
+   LLVMBasicBlockRef bb_add = LLVMAppendBasicBlockInContext(t->ctx, fn, "qc_add");
+   LLVMBasicBlockRef bb_end = LLVMAppendBasicBlockInContext(t->ctx, fn, "qc_end");
+   LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntNE, block,
+                                       LLVMConstNull(LLVMTypeOf(block)), "qc_on"),
+                   bb_add, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_add);
+   emit_counter_amo(t, fn, block, slot, n);
+   LLVMBuildBr(t->b, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_end);
+}
+
+/* A 64-bit device address field of the xfb descriptor, as an iptr. */
+static LLVMValueRef
+xfb_addr_field(struct vp_tr *t, LLVMValueRef d, unsigned off)
+{
+   LLVMValueRef v = LLVMBuildLoad2(t->b, t->i64,
+                                   LLVMBuildIntToPtr(t->b, addk(t, d, off), t->ptr, ""), "");
+   return t->iptr == t->i64 ? v : LLVMBuildTrunc(t->b, v, t->i32, "");
+}
+
+/* Transform-feedback capture (struct vp_xfb_draw): each thread copies its
+ * vertex's captured components from its record into every buffer with room for
+ * its whole primitive, at the closed-form slot gid * stride past the filled
+ * size; thread 0 then commits the advanced sizes and the written count. */
+static void
+emit_vs_xfb(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
+{
+   LLVMBasicBlockRef bb_on  = LLVMAppendBasicBlockInContext(t->ctx, fn, "xfb_on");
+   LLVMBasicBlockRef bb_end = LLVMAppendBasicBlockInContext(t->ctx, fn, "xfb_end");
+   LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntNE, t->xfb_desc,
+                                       LLVMConstNull(t->iptr), "xfb_capture"),
+                   bb_on, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_on);
+
+   const LLVMValueRef d = t->xfb_desc;
+   const LLVMValueRef gid = t->vraw;
+   LLVMValueRef per  = emit_load_i32(t, addk(t, d, VP_XFB_PER));
+   LLVMValueRef mask = emit_load_i32(t, addk(t, d, VP_XFB_MASK));
+   LLVMValueRef off_rd = xfb_addr_field(t, d, VP_XFB_OFF_RD);
+   LLVMValueRef prim = LLVMBuildUDiv(t->b, gid, per, "xfb_prim");
+   /* The vertex count up to the end of this thread's primitive, in 64 bits: a
+    * buffer may be 4 GiB, past which an RV32 product would wrap. */
+   LLVMValueRef endv = LLVMBuildZExt(t->b,
+      LLVMBuildMul(t->b, LLVMBuildAdd(t->b, prim, LLVMConstInt(t->i32, 1, false), ""),
+                   per, ""), t->i64, "xfb_endv");
+
+   LLVMValueRef live[4] = { NULL }, off[4] = { NULL }, size[4] = { NULL };
+   LLVMValueRef fits_all = LLVMConstInt(LLVMInt1TypeInContext(t->ctx), 1, false);
+   for (unsigned b = 0; b < 4; b++) {
+      if (!(xfb->buffers_written & (1u << b)))
+         continue;
+      live[b] = LLVMBuildICmp(t->b, LLVMIntNE,
+                              LLVMBuildAnd(t->b, mask, LLVMConstInt(t->i32, 1u << b, false), ""),
+                              LLVMConstInt(t->i32, 0, false), "xfb_live");
+      off[b]  = emit_load_i32(t, addk(t, off_rd, 4u * b));
+      size[b] = emit_load_i32(t, addk(t, d, VP_XFB_SIZE + 4u * b));
+      LLVMValueRef need = LLVMBuildAdd(t->b, LLVMBuildZExt(t->b, off[b], t->i64, ""),
+         LLVMBuildMul(t->b, endv, LLVMConstInt(t->i64, xfb->buffers[b].stride, false), ""),
+         "xfb_need");
+      LLVMValueRef fits = LLVMBuildICmp(t->b, LLVMIntULE, need,
+                                        LLVMBuildZExt(t->b, size[b], t->i64, ""), "");
+      fits_all = LLVMBuildAnd(t->b, fits_all,
+                              LLVMBuildOr(t->b, LLVMBuildNot(t->b, live[b], ""), fits, ""),
+                              "xfb_fits");
+   }
+
+   LLVMValueRef rec = LLVMBuildAdd(t->b, t->out_base,
+      LLVMBuildMul(t->b, vp_to_iptr(t, gid), vp_iptr_const(t, t->out_stride), ""), "xfb_rec");
+   for (unsigned b = 0; b < 4; b++) {
+      if (!live[b])
+         continue;
+      LLVMBasicBlockRef bb_w = LLVMAppendBasicBlockInContext(t->ctx, fn, "xfb_write");
+      LLVMBasicBlockRef bb_n = LLVMAppendBasicBlockInContext(t->ctx, fn, "xfb_next");
+      LLVMBuildCondBr(t->b, LLVMBuildAnd(t->b, fits_all, live[b], ""), bb_w, bb_n);
+      LLVMPositionBuilderAtEnd(t->b, bb_w);
+      LLVMValueRef dst = LLVMBuildAdd(t->b, xfb_addr_field(t, d, VP_XFB_BASE + 8u * b),
+         LLVMBuildAdd(t->b, vp_to_iptr(t, off[b]),
+                      LLVMBuildMul(t->b, vp_to_iptr(t, gid),
+                                   vp_iptr_const(t, xfb->buffers[b].stride), ""), ""),
+         "xfb_dst");
+      for (unsigned i = 0; i < xfb->output_count; i++) {
+         const nir_xfb_output_info *o = &xfb->outputs[i];
+         if (o->buffer != b)
+            continue;
+         unsigned k = 0;
+         for (unsigned c = 0; c < 4; c++) {
+            if (!(o->component_mask & (1u << c)))
+               continue;
+            const unsigned src = (unsigned)vs_out_comp_off(t, o->location, c);
+            emit_store_i32(t, addk(t, dst, o->offset + 4u * k++),
+                           emit_load_i32(t, addk(t, rec, src)));
+         }
+      }
+      LLVMBuildBr(t->b, bb_n);
+      LLVMPositionBuilderAtEnd(t->b, bb_n);
+   }
+
+   /* Thread 0 exists in every non-empty draw. W = min(P, the primitives each
+    * captured buffer has room for): a buffer filled past its size has room for
+    * none. */
+   LLVMBasicBlockRef bb_c = LLVMAppendBasicBlockInContext(t->ctx, fn, "xfb_commit");
+   LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, gid, LLVMConstInt(t->i32, 0, false), ""),
+                   bb_c, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_c);
+   LLVMValueRef w = emit_load_i32(t, addk(t, d, VP_XFB_PRIMS));
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   for (unsigned b = 0; b < 4; b++) {
+      if (!live[b])
+         continue;
+      LLVMValueRef room = LLVMBuildSelect(t->b,
+         LLVMBuildICmp(t->b, LLVMIntULE, off[b], size[b], ""),
+         LLVMBuildSub(t->b, size[b], off[b], ""), zero, "xfb_room");
+      LLVMValueRef fit = LLVMBuildUDiv(t->b, room,
+         LLVMBuildMul(t->b, per, LLVMConstInt(t->i32, xfb->buffers[b].stride, false), ""),
+         "xfb_fit");
+      w = LLVMBuildSelect(t->b,
+                          LLVMBuildAnd(t->b, live[b],
+                                       LLVMBuildICmp(t->b, LLVMIntULT, fit, w, ""), ""),
+                          fit, w, "xfb_w");
+   }
+   LLVMValueRef off_wr = xfb_addr_field(t, d, VP_XFB_OFF_WR);
+   LLVMValueRef wverts = LLVMBuildMul(t->b, w, per, "xfb_wverts");
+   for (unsigned b = 0; b < 4; b++) {
+      LLVMValueRef v = live[b]
+         ? LLVMBuildSelect(t->b, live[b],
+              LLVMBuildAdd(t->b, off[b],
+                 LLVMBuildMul(t->b, wverts,
+                              LLVMConstInt(t->i32, xfb->buffers[b].stride, false), ""), ""),
+              off[b], "")
+         : emit_load_i32(t, addk(t, off_rd, 4u * b));
+      emit_store_i32(t, addk(t, off_wr, 4u * b), v);
+   }
+   emit_counter_add(t, fn, xfb_addr_field(t, d, VP_XFB_QUERY), GFX_QC_XFB_WRITTEN, w);
+   LLVMBuildBr(t->b, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_end);
 }
 
 /* Whether the shader calls interpolateAtOffset/AtSample/AtCentroid. */
@@ -7403,7 +7741,17 @@ emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef vary,
       const nir_variable *var = t->vars[i].var;
       if (!var || var->data.mode != nir_var_shader_in || t->vars[i].src_off < 0)
          continue;
-      const unsigned nwords = glsl_bytes(var->type) / 4u;
+      /* The input record mirrors the vertex record's layout, so each vector
+       * keeps its offset from the variable's start on both sides. */
+      unsigned leaf_off[VP_VS_MAX_SLOTS], leaf_words[VP_VS_MAX_SLOTS], nleaf = 0;
+      if (t->vars[i].clip_elem >= 0) {
+         leaf_off[0] = 0;
+         leaf_words[0] = glsl_bytes(var->type) / 4u;
+         nleaf = 1;
+      } else if (!vp_io_leaves(var->type, 0, leaf_off, leaf_words, &nleaf, VP_VS_MAX_SLOTS)) {
+         VP_FAIL(t);
+         return;
+      }
       LLVMValueRef dst = addk(t, in_addr, (unsigned)t->vars[i].out_off);
       unsigned src = (unsigned)t->vars[i].src_off;
       LLVMValueRef base[3] = { rec[0], rec[1], rec[2] }, base_pv = rec_pv;
@@ -7415,20 +7763,23 @@ emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef vary,
          base_pv = LLVMBuildAdd(t->b, rec_pv, clip_off, "");
          src = 4u * (unsigned)t->vars[i].clip_elem;
       }
-      for (unsigned c = 0; c < nwords; c++) {
-         if (var->data.interpolation == INTERP_MODE_FLAT) {
-            emit_store_i32(t, addk(t, dst, c * 4),
-                           emit_load_i32(t, addk(t, base_pv, src + c * 4)));
-            continue;
+      for (unsigned l = 0; l < nleaf; l++) {
+         for (unsigned w = 0; w < leaf_words[l]; w++) {
+            const unsigned c = leaf_off[l] + 4u * w;
+            if (var->data.interpolation == INTERP_MODE_FLAT) {
+               emit_store_i32(t, addk(t, dst, c),
+                              emit_load_i32(t, addk(t, base_pv, src + c)));
+               continue;
+            }
+            const enum vp_interp_at at = vp_input_interp_at(t, var);
+            LLVMValueRef *wt = var->data.interpolation == INTERP_MODE_NOPERSPECTIVE
+                             ? lambda_at[at] : beta_at[at];
+            LLVMValueRef a[3];
+            for (unsigned k = 0; k < 3; k++)
+               a[k] = emit_load_f32(t, addk(t, base[k], src + c));
+            emit_store_i32(t, addk(t, dst, c),
+                           LLVMBuildBitCast(t->b, emit_bary_combine(t, wt, a), t->i32, ""));
          }
-         const enum vp_interp_at at = vp_input_interp_at(t, var);
-         LLVMValueRef *wt = var->data.interpolation == INTERP_MODE_NOPERSPECTIVE
-                          ? lambda_at[at] : beta_at[at];
-         LLVMValueRef a[3];
-         for (unsigned k = 0; k < 3; k++)
-            a[k] = emit_load_f32(t, addk(t, base[k], src + c * 4));
-         emit_store_i32(t, addk(t, dst, c * 4),
-                        LLVMBuildBitCast(t->b, emit_bary_combine(t, wt, a), t->i32, ""));
       }
    }
 
@@ -7797,7 +8148,6 @@ emit_query_add(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef block, unsigned sl
 {
    LLVMBasicBlockRef bb_sum = LLVMAppendBasicBlockInContext(t->ctx, fn, "q_sum");
    LLVMBasicBlockRef bb_add = LLVMAppendBasicBlockInContext(t->ctx, fn, "q_add");
-   LLVMBasicBlockRef bb_hi  = LLVMAppendBasicBlockInContext(t->ctx, fn, "q_carry");
    LLVMBasicBlockRef bb_end = LLVMAppendBasicBlockInContext(t->ctx, fn, "q_end");
    LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntNE, block,
                                        LLVMConstNull(LLVMTypeOf(block)), "q_on"),
@@ -7819,16 +8169,7 @@ emit_query_add(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef block, unsigned sl
       LLVMBuildICmp(t->b, LLVMIntNE, sum, LLVMConstInt(t->i32, 0, false), ""), "q_go");
    LLVMBuildCondBr(t->b, go, bb_add, bb_end);
    LLVMPositionBuilderAtEnd(t->b, bb_add);
-   LLVMValueRef lo = LLVMBuildIntToPtr(t->b, addk(t, block, slot * 8u), t->ptr, "q_lo");
-   LLVMValueRef old = LLVMBuildAtomicRMW(t->b, LLVMAtomicRMWBinOpAdd, lo, sum,
-                                         LLVMAtomicOrderingMonotonic, false);
-   LLVMValueRef carry = LLVMBuildICmp(t->b, LLVMIntULT,
-                                      LLVMBuildAdd(t->b, old, sum, ""), old, "q_c");
-   LLVMBuildCondBr(t->b, carry, bb_hi, bb_end);
-   LLVMPositionBuilderAtEnd(t->b, bb_hi);
-   LLVMBuildAtomicRMW(t->b, LLVMAtomicRMWBinOpAdd,
-                      LLVMBuildIntToPtr(t->b, addk(t, block, slot * 8u + 4u), t->ptr, "q_hiw"),
-                      LLVMConstInt(t->i32, 1, false), LLVMAtomicOrderingMonotonic, false);
+   emit_counter_amo(t, fn, block, slot, sum);
    LLVMBuildBr(t->b, bb_end);
    LLVMPositionBuilderAtEnd(t->b, bb_end);
 }
@@ -9191,6 +9532,13 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       t.first_vertex = LLVMBuildTrunc(t.b,
          LLVMBuildLoad2(t.b, t.i64, LLVMBuildGEP2(t.b, t.i64, t.arg, &fvi, 1, ""),
                         "firstvtx64"), t.i32, "firstvtx");
+      if (vs_scan_xfb(&t, nir, out_vs)) {
+         LLVMValueRef xi = LLVMConstInt(t.i32, VP_ARG_VS_XFB, false);
+         LLVMValueRef x64 = LLVMBuildLoad2(t.b, t.i64,
+            LLVMBuildGEP2(t.b, t.i64, t.arg, &xi, 1, ""), "xfb64");
+         t.xfb_desc = (t.iptr == t.i64) ? x64 : LLVMBuildTrunc(t.b, x64, t.i32, "xfb");
+         t.vs_exit = LLVMAppendBasicBlockInContext(t.ctx, fn, "vs_exit");
+      }
       LLVMValueRef vpi_is0   = LLVMBuildICmp(t.b, LLVMIntEQ, vpi,
                                              LLVMConstInt(t.i32, 0, false), "vpi0");
       /* guard the div/rem against a zero divisor on the non-instanced fast path */
@@ -9290,6 +9638,11 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
        * index-resolve merge block (cont_bb), not the original entry, which the
        * index-buffer branch already terminated. */
       emit_cfg(&t, impl, fn, LLVMGetInsertBlock(t.b));
+      if (t.ok && t.vs_exit) {
+         LLVMPositionBuilderAtEnd(t.b, t.vs_exit);
+         emit_vs_xfb(&t, fn, nir->xfb_info);
+         LLVMBuildRetVoid(t.b);
+      }
 
       free(t.val);
       t.val = NULL;

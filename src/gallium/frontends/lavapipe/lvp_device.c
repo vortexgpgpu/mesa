@@ -762,11 +762,11 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
     * implements a number of optional Vulkan features purely in CPU
     * software that the Vortex on-device graphics pipeline does NOT
     * implement. vp_raster is a fixed VS -> raster -> FS SIMT pipeline: it
-    * has no geometry/tessellation/mesh/task stages, no transform feedback,
-    * and a single fixed-function viewport. Advertising those as supported
-    * is dishonest -- an app (or the eventual dEQP-VK CTS run) that enables
-    * one would silently drop to an llvmpipe CPU fallback rather than run on
-    * Vortex, defeating the point of the device.
+    * has no geometry/tessellation/mesh/task stages, and transform feedback
+    * has vertex stream 0 only. Advertising the missing stages and streams as
+    * supported is dishonest -- an app (or the eventual dEQP-VK CTS run) that
+    * enables one would silently drop to an llvmpipe CPU fallback rather than
+    * run on Vortex, defeating the point of the device.
     *
     * Gate the honest-off overrides on the underlying screen actually being
     * the vortexpipe screen, so a plain-llvmpipe lavapipe device (Vortex not
@@ -779,9 +779,8 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
     * software fallback exists, or unverified) and flagged for later review:
     * rayQuery / ray-tracing-pipeline (RTU + SW fallback), plain `multiview`
     * layered rendering, and pipelineStatisticsQuery. The unimplemented
-    * extensions themselves (VK_EXT_mesh_shader, _transform_feedback,
-    * tessellation/geometry) are still advertised; extension-list pruning is
-    * a larger, separate change and is deferred.
+    * extensions themselves (tessellation/geometry) are still advertised;
+    * extension-list pruning is a larger, separate change and is deferred.
     */
    {
       const char *dev_name =
@@ -797,12 +796,12 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
          features->meshShader                  = false;
          features->meshShaderQueries           = false;
          features->multiviewMeshShader         = false;
-         /* No on-device transform feedback / geometry streams. */
-         features->transformFeedback           = false;
+         /* Transform feedback captures vertex stream 0, from the vertex
+          * shader; the other streams come from a geometry shader. */
          features->geometryStreams             = false;
-         /* A non-zero vertex stream is produced only by a geometry shader or
-          * transform feedback, neither of which the device has, so the query
-          * can never be asked about one. The stream-0 query still works. */
+         /* A non-zero vertex stream is produced only by a geometry shader,
+          * which the device does not have, so the query can never be asked
+          * about one. The stream-0 query still works. */
          features->primitivesGeneratedQueryWithNonZeroStreams = false;
          /* 64-bit atomics: rv32 has no 64-bit AMO encoding, and the device
           * shader path carries atomics at 32 bits on either XLEN, so neither
@@ -1404,8 +1403,6 @@ lvp_physical_device_init(struct lvp_physical_device *device,
       if (dev_name && !strncmp(dev_name, "vortexpipe", 10)) {
          /* No mesh or task pipeline on device. */
          device->vk.supported_extensions.EXT_mesh_shader = false;
-         /* No transform feedback or geometry streams on device. */
-         device->vk.supported_extensions.EXT_transform_feedback = false;
          /* No 64-bit integer atomics on the device (lvp_get_features). */
          device->vk.supported_extensions.KHR_shader_atomic_int64 = false;
          /* Every feature _float2 adds that lavapipe offers is a float min/max,

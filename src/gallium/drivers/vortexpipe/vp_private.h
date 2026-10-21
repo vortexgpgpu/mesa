@@ -401,6 +401,10 @@ struct vp_cso {
    /* The vertex shader samples a texture. Outside the fragment stage every
     * texture is bindless, so the draw builds the VS its own heap. */
    bool     vs_uses_tex;
+   /* The vertex shader stores to memory. NIR's writes_memory also counts
+    * transform-feedback outputs, which a draw captures once however it is
+    * replayed, so it cannot tell the two apart. */
+   bool     vs_stores;
    unsigned tex_desc_cbuf[VX_TEX_STAGE_COUNT];
    unsigned tex_desc_offset[VX_TEX_STAGE_COUNT];
    /* Each TEX stage's sampler descriptor: its texture's own unless the op
@@ -610,6 +614,7 @@ enum vp_cpu_reason {
    VP_CPU_QUERY_RESULT,    /* query result written into a buffer */
    VP_CPU_MESH,            /* mesh/task draw */
    VP_CPU_LAYERED,         /* gl_Layer from a vertex shader with side effects */
+   VP_CPU_XFB,             /* transform feedback the device cannot capture */
    VP_CPU_REASON_COUNT
 };
 
@@ -792,6 +797,25 @@ struct vp_context {
    /* The statistics a device draw or dispatch defines by its parameters alone,
     * counted as it is issued, the way a command processor counts them. */
    uint64_t              host_qc[GFX_QC_COUNT];
+
+   /* Transform feedback. The bound targets are llvmpipe's, forwarded to it so
+    * a draw it runs captures exactly; their internal offsets are the host's
+    * copy of the filled sizes. A device draw keeps them on the device instead,
+    * in xfb_state (uint32_t[2][4]): it reads half xfb_parity and leaves the
+    * advanced sizes in the other, so consecutive draws need no host round trip.
+    * The host copy and the device copy are reconciled only where one side
+    * needs the other's: xfb_upload when the host's are newer (a Begin, or an
+    * llvmpipe draw), xfb_dev_ahead when the device's are. */
+   void (*lp_set_stream_output_targets)(struct pipe_context *, unsigned,
+                                        struct pipe_stream_output_target **,
+                                        const unsigned *, enum mesa_prim);
+   uint32_t (*lp_stream_output_target_offset)(struct pipe_stream_output_target *);
+   struct pipe_stream_output_target *so_targets[PIPE_MAX_SO_BUFFERS];
+   unsigned              num_so_targets;
+   vx_buffer_h           xfb_state;
+   unsigned              xfb_parity;
+   bool                  xfb_upload;
+   bool                  xfb_dev_ahead;
 
    /* The bound render targets (set_framebuffer_state). */
    void (*lp_set_framebuffer_state)(struct pipe_context *,

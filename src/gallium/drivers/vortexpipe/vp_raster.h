@@ -320,6 +320,24 @@ struct vp_tex_params {
    uint32_t    res_level[VX_TEX_LOD_MAX + 1];
 };
 
+/* Transform feedback for a capturing draw: the buffers the vertex kernel
+ * captures into and the filled sizes it starts from (struct vp_xfb_draw is what
+ * the kernel reads). */
+struct vp_xfb_params {
+   uint32_t    mask;            /* buffers captured into */
+   const void *host[4];         /* host bytes of each bound range */
+   uint32_t    size[4];         /* bytes in each */
+   uint32_t    per;             /* vertices per primitive: 1, 2 or 3 */
+   uint64_t    query_block;     /* GFX_QC_* block to count into, 0 = none */
+   /* The context's filled sizes, uint32_t[2][4]: the draw reads half `parity`
+    * and writes the other. With `upload` set, `sizes` -- relayed from the host
+    * since the last device draw -- go into the half read first. */
+   vx_buffer_h state;
+   uint32_t    parity;
+   bool        upload;
+   uint32_t    sizes[4];
+};
+
 /* Build the resident SW-sampler descriptor for a texture whose (rebased) chain
  * lives at device address `tex_dev`. */
 void vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev,
@@ -352,6 +370,15 @@ void vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev,
  *   first_vertex_param  gl_BaseVertex: firstVertex, or vertexOffset when indexed.
  *   vps           the viewport array and its scissors; setup selects a slot
  *                 per primitive and confines it to the slot's rectangle.
+ *   xfb           the transform feedback the vertex stage captures, or NULL
+ *                 when the draw captures nothing.
+ *
+ * A draw no primitive of which can reach the rasterizer -- rasterizer discard,
+ * or both faces culled -- still runs its vertex shader for its side effects:
+ * memory stores and transform feedback. With fs_vxbin NULL the batch is that
+ * vertex launch alone; the front end, the fixed-function state and the fragment
+ * launch are left out, and the colour, depth, texture, OM and MRT arguments are
+ * unused.
  *
  * Returns true on success; false leaves `color` untouched so the
  * caller can fall back. */
@@ -387,7 +414,8 @@ bool vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                     const struct vp_viewports *vps,
                     const struct vp_fs_consts *fs_consts,
                     const struct vp_fs_consts *vs_consts,
-                    const struct vp_mrt_params *mrt);
+                    const struct vp_mrt_params *mrt,
+                    const struct vp_xfb_params *xfb);
 
 /* Fold a multisample pass's sample-interleaved colour plane into a dense
  * single-sample one, on the device. Runs at pass end, after the last draw. */
