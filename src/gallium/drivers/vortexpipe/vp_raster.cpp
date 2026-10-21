@@ -378,7 +378,7 @@ vp_pool_ensure(vx_device_h dev, struct vp_raster_pool *pool,
       { (uint64_t)B * 4,                           &a.bincount_addr,  W   },
       { (uint64_t)B * 4,                           &a.binbase_addr,   W   },
       { (uint64_t)TILEBUF_SZ,                      &a.tilebuf_addr,   RWP },
-      { (uint64_t)3 * 4,                           &a.meta_addr,      W   },
+      { (uint64_t)PIPE_META_WORDS * 4,             &a.meta_addr,      W   },
       /* Varying sources per emitted primitive. RASTER never fetches them --
        * only the fragment kernel does -- so they need no physical mapping,
        * unlike the primitive buffer they parallel. */
@@ -874,6 +874,12 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       mesa_logw("vortexpipe: raster: draw has no complete primitive");
       return false;
    }
+   /* RASTER numbers a pass's records with a VX_RASTER_PID_BITS pid, at most
+    * GFX_RASTER_MAX_PRIMS of them, and a front-end pass of PIPE_PASS_MAX_PRIMS
+    * primitives stays within that. A larger draw runs as consecutive passes over
+    * its primitive ranges, in draw order. */
+   const uint32_t pass_tris  = MIN2(num_tris, (uint32_t)PIPE_PASS_MAX_PRIMS);
+   const uint32_t num_passes = (num_tris + PIPE_PASS_MAX_PRIMS - 1) / PIPE_PASS_MAX_PRIMS;
    if (!pool) {
       mesa_loge("vortexpipe: raster: no front-end pool");
       return false;
@@ -892,7 +898,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    const uint32_t bin_rows = (height + BIN - 1) / BIN;
    const uint32_t num_bins = bin_cols * bin_rows;
    const uint32_t MS       = SETUP_MAX_SUB;
-   const uint32_t P_max    = num_tris * MS;          /* worst-case kept prims */
+   const uint32_t P_max    = pass_tris * MS;         /* worst-case kept prims of a pass */
 
    /* keys[] holds one (bin,prim) entry per coarse 128 px bin a prim's bbox
     * covers; the exact count is meta[1], known only on-device. Size worst-case
@@ -1039,12 +1045,11 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       /* Lay out (or reuse) the persistent front-end working set, then build
        * the shared pipe_arg_t from the pool's cached device addresses plus
        * this draw's counts. */
-      if (!vs_only && !vp_pool_ensure(dev, pool, num_tris, num_bins, keys_cap, T)) {
+      if (!vs_only && !vp_pool_ensure(dev, pool, pass_tris, num_bins, keys_cap, T)) {
          mesa_loge("vortexpipe: raster: front-end pool sizing failed");
          goto done;
       }
       pipe_arg_t arg = pool->addr;               /* device addresses */
-      arg.num_tris   = num_tris;
       arg.stage      = 0;
       arg.width      = width;
       arg.height     = height;
@@ -1764,24 +1769,35 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * (the runtime copies them at submit). */
       const uint32_t NSTAGE = 9;
       const uint32_t sgrid[NSTAGE] = { G, 1, G,  G, 1, G,  G, 1, G };
-      pipe_arg_t       kargs[NSTAGE];
-      vx_launch_info_t vsli{}, li[NSTAGE], fli{};
+      /* A VS-only draw (transform feedback under rasterizer discard) runs no
+       * front end. */
+      const uint32_t fe_launches = vs_only ? 0u : num_passes * NSTAGE;
+      std::vector<pipe_arg_t>       kargs(fe_launches);
+      std::vector<vx_launch_info_t> li(fe_launches);
+      vx_launch_info_t vsli{}, fli{};
 
       /* stage 0: vertex shader (one thread per vertex). */
       vsli.struct_size = sizeof(vsli); vsli.kernel = k_vs;
       vsli.args_host = vs_argblk; vsli.args_size = sizeof(vs_argblk);
       vsli.ndim = 1; vsli.grid_dim[0] = vs_grid; vsli.block_dim[0] = vs_block;
 
-      for (uint32_t s = 0; s < NSTAGE; ++s) {
-         kargs[s] = arg; kargs[s].stage = s;
-         li[s] = vx_launch_info_t{};
-         li[s].struct_size = sizeof(li[s]);
-         li[s].kernel      = (s < PIPE_STAGE_BCOUNT) ? k_setup : k_binning;
-         li[s].args_host   = &kargs[s];
-         li[s].args_size   = sizeof(pipe_arg_t);
-         li[s].ndim        = 1;
-         li[s].grid_dim[0]  = sgrid[s];
-         li[s].block_dim[0] = T;
+      for (uint32_t p = 0; p < fe_launches / NSTAGE; ++p) {
+         const uint32_t base = p * PIPE_PASS_MAX_PRIMS;
+         for (uint32_t s = 0; s < NSTAGE; ++s) {
+            const uint32_t i = p * NSTAGE + s;
+            kargs[i] = arg;
+            kargs[i].stage     = s;
+            kargs[i].prim_base = base;
+            kargs[i].num_tris  = MIN2(num_tris - base, (uint32_t)PIPE_PASS_MAX_PRIMS);
+            li[i] = vx_launch_info_t{};
+            li[i].struct_size  = sizeof(li[i]);
+            li[i].kernel       = (s < PIPE_STAGE_BCOUNT) ? k_setup : k_binning;
+            li[i].args_host    = &kargs[i];
+            li[i].args_size    = sizeof(pipe_arg_t);
+            li[i].ndim         = 1;
+            li[i].grid_dim[0]  = sgrid[s];
+            li[i].block_dim[0] = T;
+         }
       }
 
       fli.struct_size = sizeof(fli); fli.kernel = kbuf;
@@ -2000,6 +2016,13 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          }
 
          LAUNCH(&fli);
+
+         /* The draw's later passes rebin into the same pool buffers, so the
+          * unit state above holds for them all; each FS launch re-walks the bins. */
+         for (uint32_t p = 1; p < num_passes; ++p) {
+            for (uint32_t s = 0; s < NSTAGE; ++s) LAUNCH(&li[p * NSTAGE + s]);
+            LAUNCH(&fli);
+         }
       }
 
       /* Submit the whole draw as ONE device-orchestrated command: the CP
