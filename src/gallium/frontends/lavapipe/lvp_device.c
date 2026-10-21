@@ -804,26 +804,30 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
           * transform feedback, neither of which the device has, so the query
           * can never be asked about one. The stream-0 query still works. */
          features->primitivesGeneratedQueryWithNonZeroStreams = false;
-         /* Atomics: the device A-extension has only 32-bit integer AMOs.
-          * 64-bit atomics have no RV32 encoding at all; float atomics would
-          * lower to an integer compare-exchange loop but the float-atomic
-          * buffer path currently reads uninitialized memory. Advertise the
-          * honest set — 32-bit integer atomics only (int32 atomics pass CTS).
-          * float16/float64 are already reported unsupported above. */
+         /* 64-bit atomics: rv32 has no 64-bit AMO encoding, and the device
+          * shader path carries atomics at 32 bits on either XLEN, so neither
+          * buffer nor shared int64 atomics run on the device. */
          features->shaderBufferInt64Atomics      = false;
          features->shaderSharedInt64Atomics      = false;
-         features->shaderBufferFloat32Atomics    = false;
-         features->shaderBufferFloat32AtomicAdd  = false;
-         features->shaderSharedFloat32Atomics    = false;
-         features->shaderSharedFloat32AtomicAdd  = false;
-         features->shaderImageFloat32Atomics     = false;
-         features->shaderImageFloat32AtomicAdd   = false;
-         features->sparseImageFloat32Atomics     = false;
-         features->sparseImageFloat32AtomicAdd   = false;
-         features->shaderBufferFloat32AtomicMinMax = false;
-         features->shaderSharedFloat32AtomicMinMax = false;
-         features->shaderImageFloat32AtomicMinMax  = false;
-         features->sparseImageFloat32AtomicMinMax  = false;
+         /* 32-bit float atomics are built from the device's integer AMOs. Add,
+          * and min/max meeting a NaN, need a compare-and-swap the device runs as
+          * one AMO; the screen reports whether it can (image_atomic_float_add,
+          * atomic_float_minmax). */
+         if (!pdevice->pscreen->caps.image_atomic_float_add) {
+            features->shaderBufferFloat32AtomicAdd = false;
+            features->shaderSharedFloat32AtomicAdd = false;
+            features->shaderImageFloat32AtomicAdd  = false;
+         }
+         if (!pdevice->pscreen->caps.atomic_float_minmax) {
+            features->shaderBufferFloat32AtomicMinMax = false;
+            features->shaderSharedFloat32AtomicMinMax = false;
+            features->shaderImageFloat32AtomicMinMax  = false;
+         }
+         /* The device's storage-image addressing is linear and a sparse image
+          * is tiled, so no float atomic is offered on a sparse image. */
+         features->sparseImageFloat32Atomics      = false;
+         features->sparseImageFloat32AtomicAdd    = false;
+         features->sparseImageFloat32AtomicMinMax = false;
       }
    }
 }
@@ -1402,11 +1406,12 @@ lvp_physical_device_init(struct lvp_physical_device *device,
          device->vk.supported_extensions.EXT_mesh_shader = false;
          /* No transform feedback or geometry streams on device. */
          device->vk.supported_extensions.EXT_transform_feedback = false;
-         /* The device A extension has 32-bit integer AMOs only: no 64-bit
-          * integer atomics, and no float atomics of any width. */
+         /* No 64-bit integer atomics on the device (lvp_get_features). */
          device->vk.supported_extensions.KHR_shader_atomic_int64 = false;
-         device->vk.supported_extensions.EXT_shader_atomic_float = false;
-         device->vk.supported_extensions.EXT_shader_atomic_float2 = false;
+         /* Every feature _float2 adds that lavapipe offers is a float min/max,
+          * which the screen withholds without a single-AMO compare-and-swap. */
+         if (!device->pscreen->caps.atomic_float_minmax)
+            device->vk.supported_extensions.EXT_shader_atomic_float2 = false;
       }
    }
 

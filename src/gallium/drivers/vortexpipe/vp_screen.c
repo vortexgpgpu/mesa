@@ -1137,6 +1137,7 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vps->has_om     = (isa & VX_ISA_EXT_OM)     != 0;
          vps->has_rtu    = (isa & VX_ISA_EXT_RTU)    != 0;
          const bool zacas = (isa & VX_ISA_EXT_ZACAS) != 0;
+         vps->has_zacas = zacas;
          vp_compile_set_zacas(zacas);
          if (!zacas)
             mesa_logw("vortexpipe: the device has no Zacas; a compare-and-swap run by "
@@ -1231,14 +1232,16 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
     * expanding them to a software BVH walk. */
    ((struct pipe_caps *)&screen->caps)->driver_ray_queries = vps->has_rtu;
 
-   /* shaderFloat64 must match the device (lvp derives it from caps.doubles).
-    * Only advertise doubles when the Vortex FPU has the RISC-V D extension; an
-    * F-only (FLEN=32) build would otherwise inherit llvmpipe's doubles=1 and
-    * run fp64 shaders on a device that cannot execute them (silent wrong
-    * results, e.g. zero_initialize_workgroup_memory.types.f64* returning
-    * garbage). Without D, honestly report no fp64 so such tests are skipped. */
-   if (vps->dev && !(vps->hw_isa_flags & VX_ISA_STD_D))
-      ((struct pipe_caps *)&screen->caps)->doubles = 0;
+   /* A float atomic add, and a float min/max that meets a NaN in memory, are
+    * compare-and-swap retry loops. Without Zacas the toolchain expands each
+    * compare-and-swap into an LR/SC loop after the divergence passes, which the
+    * contending lanes of one warp cannot all get through, so neither is offered.
+    * Exchange, load and store need no compare-and-swap and stay. */
+   if (vps->dev && !vps->has_zacas) {
+      struct pipe_caps *caps = (struct pipe_caps *)&screen->caps;
+      caps->image_atomic_float_add = false;
+      caps->atomic_float_minmax = false;
+   }
 
    vp_dbg("vortexpipe: screen ready (llvmpipe base, Vortex hooks armed)");
    return screen;

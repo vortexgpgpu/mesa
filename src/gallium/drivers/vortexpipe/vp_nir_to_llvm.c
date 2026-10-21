@@ -507,8 +507,8 @@ emit_fcopysign(struct vp_tr *t, LLVMValueRef mag, LLVMValueRef sgn, unsigned bit
  * a rounding pseudo the divergent custom-inserter rejects), but int<->float
  * converts and float selects lower fine. A value with |x| >= 2^24 (f32) / 2^53
  * (f64) is already integral, so the round-trip (which would overflow the integer
- * range) is guarded off and x passes through unchanged. `fa` is a compute float
- * (f32/f64); the result is the same type. */
+ * range) is guarded off and x passes through unchanged; so does a NaN, which no
+ * integer holds. `fa` is a compute float (f32/f64); the result is the same type. */
 static LLVMValueRef
 emit_ftrunc(struct vp_tr *t, LLVMValueRef fa, unsigned bits)
 {
@@ -518,10 +518,10 @@ emit_ftrunc(struct vp_tr *t, LLVMValueRef fa, unsigned bits)
    LLVMValueRef iv   = LLVMBuildFPToSI(t->b, fa, it, "");
    LLVMValueRef rv   = LLVMBuildSIToFP(t->b, iv, ft, "");
    LLVMValueRef ax   = emit_funary_intrin(t, "fabs", fa, bits);
-   LLVMValueRef big  = LLVMBuildFCmp(t->b, LLVMRealOGE, ax,
-                          LLVMConstReal(ft, is64 ? 9007199254740992.0
-                                                 : 16777216.0), "");
-   return emit_fcopysign(t, LLVMBuildSelect(t->b, big, fa, rv, "ftrunc"),
+   LLVMValueRef small = LLVMBuildFCmp(t->b, LLVMRealOLT, ax,
+                           LLVMConstReal(ft, is64 ? 9007199254740992.0
+                                                  : 16777216.0), "");
+   return emit_fcopysign(t, LLVMBuildSelect(t->b, small, rv, fa, "ftrunc"),
                          fa, bits);
 }
 static LLVMValueRef
@@ -2139,12 +2139,139 @@ static void         emit_vx_rt_cb_ret(struct vp_tr *t, LLVMValueRef action);
 static void         emit_vx_rt_continue(struct vp_tr *t, LLVMValueRef action,
                                         LLVMValueRef tval, LLVMValueRef attr);
 
-/* Emit an atomicrmw / cmpxchg at device pointer p, setting the intrinsic's def
- * to the old value. Data sources start at src index `di` (rmw: [di]=value;
- * swap: [di]=compare, [di+1]=new). 32-bit integer only — the lane ABI is 32-bit
- * and the device A-extension AMOs are .w; float/64-bit atomics fail-compile.
- * Shared by the ssbo / global / shared atomic intrinsics, which differ only in
- * how the address p is formed. */
+/* A float add has no AMO: retry a compare-and-swap of the word until no other
+ * writer came between the read and the swap. Each attempt is one amocas, so the
+ * lanes of a warp contending for one word retire at least one per pass. The
+ * compare is bitwise, which a NaN or a signed zero in memory needs. Returns the
+ * word this lane's add replaced. */
+static LLVMValueRef
+emit_atomic_fadd(struct vp_tr *t, LLVMValueRef p, LLVMValueRef v)
+{
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_loop = LLVMAppendBasicBlockInContext(t->ctx, fn, "fadd_cas");
+   LLVMBasicBlockRef bb_done = LLVMAppendBasicBlockInContext(t->ctx, fn, "fadd_done");
+   LLVMValueRef first = LLVMBuildLoad2(t->b, t->i32, p, "fadd_ld");
+   LLVMSetOrdering(first, LLVMAtomicOrderingMonotonic);
+   LLVMSetAlignment(first, 4);
+   LLVMBasicBlockRef bb_pre = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_loop);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_loop);
+   LLVMValueRef cur = LLVMBuildPhi(t->b, t->i32, "fadd_cur");
+   LLVMValueRef sum = LLVMBuildBitCast(t->b, LLVMBuildFAdd(t->b,
+      LLVMBuildBitCast(t->b, cur, t->f32, ""), LLVMBuildBitCast(t->b, v, t->f32, ""), ""),
+      t->i32, "fadd_sum");
+   LLVMValueRef r = LLVMBuildAtomicCmpXchg(t->b, p, cur, sum,
+      LLVMAtomicOrderingSequentiallyConsistent,
+      LLVMAtomicOrderingSequentiallyConsistent, /*singleThread*/ false);
+   LLVMValueRef seen = LLVMBuildExtractValue(t->b, r, 0, "fadd_seen");
+   LLVMBuildCondBr(t->b, LLVMBuildExtractValue(t->b, r, 1, "fadd_ok"), bb_done, bb_loop);
+   LLVMValueRef iv[2] = { first, seen };
+   LLVMBasicBlockRef ib[2] = { bb_pre, bb_loop };
+   LLVMAddIncoming(cur, iv, ib, 2);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_done);
+   return cur;
+}
+
+/* Float min/max as one integer AMO. Ordered as floats, non-negative values sort
+ * like their bit patterns read as signed integers, and negative values (sign bit
+ * set) sort in reverse of their patterns read as unsigned. So a non-negative
+ * operand takes amomax (amomin for min) and a negative one amominu (amomaxu):
+ * either way every memory value orders correctly against it, signed zeros
+ * included (-0 < +0). A NaN operand leaves memory alone, so it is replaced by
+ * the identity of the integer op it would take.
+ *
+ * A NaN already in memory is the one case the integer order gets wrong: the
+ * result must be the operand, but the AMO may keep the NaN. That is visible from
+ * the returned word alone, and only then is the operand stored by a
+ * compare-and-swap loop on the float result; this lane's result is the word the
+ * winning swap replaced. Returns the word this lane's operation replaced. */
+static LLVMValueRef
+emit_atomic_fminmax(struct vp_tr *t, LLVMValueRef p, LLVMValueRef v, bool is_max)
+{
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef fv   = LLVMBuildBitCast(t->b, v, t->f32, "");
+   LLVMValueRef vnan = LLVMBuildFCmp(t->b, LLVMRealUNO, fv, fv, "fmm_vnan");
+   LLVMValueRef vneg = LLVMBuildICmp(t->b, LLVMIntSLT, v, zero, "fmm_vneg");
+
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_pos = LLVMAppendBasicBlockInContext(t->ctx, fn, "fmm_pos");
+   LLVMBasicBlockRef bb_neg = LLVMAppendBasicBlockInContext(t->ctx, fn, "fmm_neg");
+   LLVMBasicBlockRef bb_amo = LLVMAppendBasicBlockInContext(t->ctx, fn, "fmm_amo");
+   LLVMBasicBlockRef bb_cas = LLVMAppendBasicBlockInContext(t->ctx, fn, "fmm_cas");
+   LLVMBasicBlockRef bb_done = LLVMAppendBasicBlockInContext(t->ctx, fn, "fmm_done");
+   LLVMBuildCondBr(t->b, vneg, bb_neg, bb_pos);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_pos);
+   LLVMValueRef opos = LLVMBuildSelect(t->b, vnan,
+      LLVMConstInt(t->i32, is_max ? 0x80000000u : 0x7fffffffu, false), v, "");
+   LLVMValueRef old_pos = LLVMBuildAtomicRMW(t->b,
+      is_max ? LLVMAtomicRMWBinOpMax : LLVMAtomicRMWBinOpMin, p, opos,
+      LLVMAtomicOrderingSequentiallyConsistent, /*singleThread*/ false);
+   /* Whether the AMO stored the operand: it beat the old word in signed order. */
+   LLVMValueRef st_pos = LLVMBuildICmp(t->b, is_max ? LLVMIntSGT : LLVMIntSLT,
+                                       opos, old_pos, "");
+   LLVMBuildBr(t->b, bb_amo);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_neg);
+   LLVMValueRef oneg = LLVMBuildSelect(t->b, vnan,
+      LLVMConstInt(t->i32, is_max ? 0xffffffffu : 0u, false), v, "");
+   LLVMValueRef old_neg = LLVMBuildAtomicRMW(t->b,
+      is_max ? LLVMAtomicRMWBinOpUMin : LLVMAtomicRMWBinOpUMax, p, oneg,
+      LLVMAtomicOrderingSequentiallyConsistent, /*singleThread*/ false);
+   LLVMValueRef st_neg = LLVMBuildICmp(t->b, is_max ? LLVMIntULT : LLVMIntUGT,
+                                       oneg, old_neg, "");
+   LLVMBuildBr(t->b, bb_amo);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_amo);
+   LLVMValueRef old = LLVMBuildPhi(t->b, t->i32, "fmm_old");
+   LLVMValueRef stored = LLVMBuildPhi(t->b, LLVMInt1TypeInContext(t->ctx), "fmm_st");
+   {
+      LLVMValueRef iv[2] = { old_pos, old_neg };
+      LLVMValueRef is[2] = { st_pos, st_neg };
+      LLVMBasicBlockRef ib[2] = { bb_pos, bb_neg };
+      LLVMAddIncoming(old, iv, ib, 2);
+      LLVMAddIncoming(stored, is, ib, 2);
+   }
+   LLVMValueRef fold = LLVMBuildBitCast(t->b, old, t->f32, "");
+   LLVMValueRef onan = LLVMBuildFCmp(t->b, LLVMRealUNO, fold, fold, "fmm_onan");
+   LLVMValueRef need = LLVMBuildAnd(t->b, onan,
+      LLVMBuildAnd(t->b, LLVMBuildNot(t->b, vnan, ""), LLVMBuildNot(t->b, stored, ""), ""),
+      "fmm_need");
+   LLVMBasicBlockRef bb_amo_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildCondBr(t->b, need, bb_cas, bb_done);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_cas);
+   LLVMValueRef cur = LLVMBuildPhi(t->b, t->i32, "fmm_cur");
+   LLVMValueRef want = LLVMBuildBitCast(t->b,
+      emit_fminmax(t, is_max, LLVMBuildBitCast(t->b, cur, t->f32, ""), fv, 32),
+      t->i32, "fmm_want");
+   LLVMValueRef r = LLVMBuildAtomicCmpXchg(t->b, p, cur, want,
+      LLVMAtomicOrderingSequentiallyConsistent,
+      LLVMAtomicOrderingSequentiallyConsistent, /*singleThread*/ false);
+   LLVMValueRef seen = LLVMBuildExtractValue(t->b, r, 0, "fmm_seen");
+   LLVMBuildCondBr(t->b, LLVMBuildExtractValue(t->b, r, 1, ""), bb_done, bb_cas);
+   {
+      LLVMValueRef iv[2] = { old, seen };
+      LLVMBasicBlockRef ib[2] = { bb_amo_end, bb_cas };
+      LLVMAddIncoming(cur, iv, ib, 2);
+   }
+
+   LLVMPositionBuilderAtEnd(t->b, bb_done);
+   LLVMValueRef res = LLVMBuildPhi(t->b, t->i32, "fmm_res");
+   LLVMValueRef iv[2] = { old, cur };
+   LLVMBasicBlockRef ib[2] = { bb_amo_end, bb_cas };
+   LLVMAddIncoming(res, iv, ib, 2);
+   return res;
+}
+
+/* Emit an atomic at device pointer p, setting the intrinsic's def to the old
+ * value. Data sources start at src index `di` (rmw: [di]=value; swap:
+ * [di]=compare, [di+1]=new). 32-bit only: the device AMOs are .w. The integer
+ * ops and exchange map to one AMO each; the float ops are built from AMOs
+ * (emit_atomic_fadd, emit_atomic_fminmax). Shared by the SSBO, global, shared
+ * and image atomic intrinsics, which differ only in how p is formed. */
 static void
 emit_atomic_at(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef p,
                unsigned di, bool is_swap)
@@ -2169,8 +2296,8 @@ emit_atomic_at(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef p,
       ssa_set(t, in->def.index, 0, LLVMBuildExtractValue(t->b, r, 0, "amocas"));
       return;
    }
+   LLVMValueRef v = intr_src(t, in, di);
    LLVMAtomicRMWBinOp op;
-   bool supported = true;
    switch (aop) {
    case nir_atomic_op_iadd: op = LLVMAtomicRMWBinOpAdd;  break;
    case nir_atomic_op_xchg: op = LLVMAtomicRMWBinOpXchg; break;
@@ -2181,15 +2308,20 @@ emit_atomic_at(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef p,
    case nir_atomic_op_imax: op = LLVMAtomicRMWBinOpMax;  break;
    case nir_atomic_op_umin: op = LLVMAtomicRMWBinOpUMin; break;
    case nir_atomic_op_umax: op = LLVMAtomicRMWBinOpUMax; break;
-   default:                 op = LLVMAtomicRMWBinOpAdd;
-                            supported = false;           break;
-   }
-   if (!supported) {
-      mesa_logw("vortexpipe: atomic op %d unsupported (int32 only)", aop);
+   case nir_atomic_op_fadd:
+      ssa_set(t, in->def.index, 0, emit_atomic_fadd(t, p, v));
+      return;
+   case nir_atomic_op_fmin:
+   case nir_atomic_op_fmax:
+      ssa_set(t, in->def.index, 0,
+              emit_atomic_fminmax(t, p, v, aop == nir_atomic_op_fmax));
+      return;
+   default:
+      mesa_logw("vortexpipe: atomic op %d unsupported", aop);
       VP_FAIL(t);
       return;
    }
-   LLVMValueRef r = LLVMBuildAtomicRMW(t->b, op, p, intr_src(t, in, di),
+   LLVMValueRef r = LLVMBuildAtomicRMW(t->b, op, p, v,
       LLVMAtomicOrderingSequentiallyConsistent, /*singleThread*/ false);
    ssa_set(t, in->def.index, 0, r);
 }
@@ -2664,78 +2796,19 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       }
       break;
    }
-   /* SSBO atomics: read-modify-write at the SSBO byte address, lowered onto the
-    * device's RISC-V A-extension. The address is *(desc)+off exactly as
-    * store_ssbo (operand layout: src[0]=descriptor addr, src[1]=byte offset,
-    * src[2]=data; the _swap form adds src[2]=compare, src[3]=new value). The
-    * device dcache is the atomic ordering point.
-    *
-    *   ssbo_atomic      -> atomicrmw  (add/xchg/and/or/xor/{i,u}min/{i,u}max)
-    *                       => amoadd.w / amoswap.w / amoand.w / amoor.w /
-    *                          amoxor.w / amomin[u].w / amomax[u].w
-    *   ssbo_atomic_swap -> cmpxchg    => LR.W/SC.W retry loop
-    *
-    * 32-bit integer only — the lane ABI is 32-bit and the device AMOs are .w.
-    * Float atomics (fadd/fmin/fmax/fcmpxchg) and 64-bit are rejected
-    * (fail-compile) since there is no device AMO for them. */
+   /* SSBO atomics: read-modify-write at the SSBO byte address *(desc)+off,
+    * exactly as store_ssbo forms it (src[0]=descriptor addr, src[1]=byte offset,
+    * src[2]=data; the _swap form has src[2]=compare, src[3]=new value). The
+    * device dcache is the atomic ordering point. */
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap: {
-      if (in->def.bit_size != 32) {
-         mesa_logw("vortexpipe: %u-bit SSBO atomic unsupported (32-bit only)",
-                   in->def.bit_size);
-         VP_FAIL(t);
-         break;
-      }
-      nir_atomic_op aop = nir_intrinsic_atomic_op(in);
       LLVMValueRef base = emit_desc_base(t, in, intr_src(t, in, 0), true, "ssbobase");
       LLVMValueRef off  = LLVMBuildZExt(t->b, intr_src(t, in, 1), t->i64, "");
       /* A suppressed fragment may not touch memory, and an atomic is a write
        * like any other -- steer it to the sink exactly as store_ssbo is. */
       LLVMValueRef addr = emit_store_addr(t, LLVMBuildAdd(t->b, base, off, ""));
       LLVMValueRef p    = LLVMBuildIntToPtr(t->b, addr, t->ptr, "");
-      if (in->intrinsic == nir_intrinsic_ssbo_atomic_swap) {
-         /* compare-and-swap: src[2]=compare, src[3]=new. cmpxchg returns
-          * {oldval, i1 success}; the intrinsic wants the old value. */
-         if (aop != nir_atomic_op_cmpxchg) {
-            mesa_logw("vortexpipe: SSBO atomic_swap op %d unsupported", aop);
-            VP_FAIL(t);
-            break;
-         }
-         LLVMValueRef cmp = intr_src(t, in, 2);
-         LLVMValueRef nv  = intr_src(t, in, 3);
-         LLVMValueRef r = LLVMBuildAtomicCmpXchg(t->b, p, cmp, nv,
-            LLVMAtomicOrderingSequentiallyConsistent,
-            LLVMAtomicOrderingSequentiallyConsistent, /*singleThread*/ false);
-         ssa_set(t, in->def.index, 0,
-                 LLVMBuildExtractValue(t->b, r, 0, "amocas"));
-         break;
-      }
-      LLVMAtomicRMWBinOp op;
-      bool supported = true;
-      switch (aop) {
-      case nir_atomic_op_iadd: op = LLVMAtomicRMWBinOpAdd;  break;
-      case nir_atomic_op_xchg: op = LLVMAtomicRMWBinOpXchg; break;
-      case nir_atomic_op_iand: op = LLVMAtomicRMWBinOpAnd;  break;
-      case nir_atomic_op_ior:  op = LLVMAtomicRMWBinOpOr;   break;
-      case nir_atomic_op_ixor: op = LLVMAtomicRMWBinOpXor;  break;
-      case nir_atomic_op_imin: op = LLVMAtomicRMWBinOpMin;  break;
-      case nir_atomic_op_imax: op = LLVMAtomicRMWBinOpMax;  break;
-      case nir_atomic_op_umin: op = LLVMAtomicRMWBinOpUMin; break;
-      case nir_atomic_op_umax: op = LLVMAtomicRMWBinOpUMax; break;
-      default:                 op = LLVMAtomicRMWBinOpAdd;
-                               supported = false;           break;
-      }
-      if (!supported) {
-         /* float atomics (fadd/fmin/fmax), inc/dec_wrap: no device AMO */
-         mesa_logw("vortexpipe: SSBO atomic op %d unsupported (int32 only)",
-                   aop);
-         VP_FAIL(t);
-         break;
-      }
-      LLVMValueRef val = intr_src(t, in, 2);
-      LLVMValueRef r = LLVMBuildAtomicRMW(t->b, op, p, val,
-         LLVMAtomicOrderingSequentiallyConsistent, /*singleThread*/ false);
-      ssa_set(t, in->def.index, 0, r);
+      emit_atomic_at(t, in, p, 2, in->intrinsic == nir_intrinsic_ssbo_atomic_swap);
       break;
    }
    /* Raw global-address atomics: src[0] is the device address; data follows
@@ -6686,8 +6759,12 @@ fs_scan_io(struct vp_tr *t, struct nir_shader *nir)
                       "this draw runs on llvmpipe", var->data.location);
             VP_FAIL(t); return;
          }
-         if (glsl_type_contains_64bit(var->type)) {
-            mesa_logw("vortexpipe: FS input at location %u is 64-bit; "
+         /* A 64-bit input is flat by Vulkan rule, and a flat input is copied
+          * word for word from the provoking record, which carries a double as
+          * its two halves where the vertex shader stored it. */
+         if (glsl_type_contains_64bit(var->type) &&
+             var->data.interpolation != INTERP_MODE_FLAT) {
+            mesa_logw("vortexpipe: FS input at location %u is 64-bit and not flat; "
                       "this draw runs on llvmpipe", var->data.location);
             VP_FAIL(t); return;
          }

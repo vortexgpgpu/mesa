@@ -86,6 +86,7 @@ struct vp_screen {
                             * Gates the HW RT path (ray-query / trace-ray
                             * lowered to vx_rt_ ops) vs lavapipe's SW BVH
                             * walk. */
+   bool     has_zacas;     /* VX_ISA_EXT_ZACAS: compare-and-swap is one AMO. */
 
    /* Device buffers that outlive the dispatch that first needed them, keyed by
     * the host allocation they mirror. Without this a resource is allocated,
