@@ -279,6 +279,7 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_BLIT]          = "blit",
    [VP_CPU_QUERY_RESULT]  = "query-result",
    [VP_CPU_MESH]          = "mesh-draw",
+   [VP_CPU_LAYERED]       = "layered-side-effects",
 };
 
 /* Counts one llvmpipe execution of `op` under `why`. Under STRICT each reason
@@ -4451,24 +4452,29 @@ vp_delete_rasterizer_state(struct pipe_context *pipe, void *p)
  * hardwired full-fb y-down transform ignores a negative-height (y-flip) or
  * offset/scaled viewport and mirrors / mis-places the triangle, which also
  * flips the signed-area sign the face cull reads. Gallium already reduces the
- * VkViewport to window-space scale/translate here; capture slot 0 (gfx-v1 is
- * single-viewport) and forward it at draw time. */
+ * VkViewport to window-space scale/translate here; every slot is captured and
+ * the draw's table built from them.
+ *
+ * A call from slot 0 binds the whole array (lavapipe rebinds a pipeline's
+ * viewports so), so it also drops the slots past it: a later pipeline with fewer
+ * viewports must not inherit an earlier one's, which an out-of-range
+ * gl_ViewportIndex would otherwise select instead of slot 0. */
 static void
 vp_set_viewport_states(struct pipe_context *pipe, unsigned start_slot,
                        unsigned num_viewports,
                        const struct pipe_viewport_state *vps)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   if (vps && start_slot == 0 && num_viewports >= 1) {
-      vp->vp_scale_x = vps[0].scale[0];
-      vp->vp_trans_x = vps[0].translate[0];
-      vp->vp_scale_y = vps[0].scale[1];
-      vp->vp_trans_y = vps[0].translate[1];
-      vp->vp_scale_z = vps[0].scale[2];
-      vp->vp_trans_z = vps[0].translate[2];
-      vp->vp_valid   = true;
-      vp_dbg("vortexpipe: viewport scale=(%g,%g) translate=(%g,%g)",
-             vp->vp_scale_x, vp->vp_scale_y, vp->vp_trans_x, vp->vp_trans_y);
+   if (start_slot == 0) {
+      vp->vp_count = MIN2(num_viewports, PIPE_MAX_VIEWPORTS);
+      vp->vp_valid &= BITFIELD_MASK(vp->vp_count);
+   }
+   for (unsigned i = 0; vps && i < num_viewports && start_slot + i < PIPE_MAX_VIEWPORTS; i++) {
+      vp->vp_state[start_slot + i] = vps[i];
+      vp->vp_valid |= 1u << (start_slot + i);
+      vp->vp_count = MAX2(vp->vp_count, start_slot + i + 1);
+      vp_dbg("vortexpipe: viewport %u scale=(%g,%g) translate=(%g,%g)", start_slot + i,
+             vps[i].scale[0], vps[i].scale[1], vps[i].translate[0], vps[i].translate[1]);
    }
    vp->lp_set_viewport_states(pipe, start_slot, num_viewports, vps);
 }
@@ -4485,14 +4491,14 @@ vp_set_scissor_states(struct pipe_context *pipe, unsigned start_slot,
                       const struct pipe_scissor_state *scs)
 {
    struct vp_context *vp = vp_reg_get(pipe);
-   if (scs && start_slot == 0 && num_scissors >= 1) {
-      vp->sc_minx  = scs[0].minx;
-      vp->sc_miny  = scs[0].miny;
-      vp->sc_maxx  = scs[0].maxx;
-      vp->sc_maxy  = scs[0].maxy;
-      vp->sc_valid = true;
-      vp_dbg("vortexpipe: scissor [%u,%u)x[%u,%u)",
-             vp->sc_minx, vp->sc_maxx, vp->sc_miny, vp->sc_maxy);
+   /* As for the viewports, a call from slot 0 binds the whole array. */
+   if (start_slot == 0)
+      vp->sc_valid &= BITFIELD_MASK(MIN2(num_scissors, PIPE_MAX_VIEWPORTS));
+   for (unsigned i = 0; scs && i < num_scissors && start_slot + i < PIPE_MAX_VIEWPORTS; i++) {
+      vp->sc_state[start_slot + i] = scs[i];
+      vp->sc_valid |= 1u << (start_slot + i);
+      vp_dbg("vortexpipe: scissor %u [%u,%u)x[%u,%u)", start_slot + i,
+             scs[i].minx, scs[i].maxx, scs[i].miny, scs[i].maxy);
    }
    vp->lp_set_scissor_states(pipe, start_slot, num_scissors, scs);
 }
@@ -4564,10 +4570,38 @@ vp_prim_type(const struct vp_rast_cso *r, enum mesa_prim mode)
 
 /* The draw's rasterizer state as setup and the fragment wrapper take it. A draw
  * without a rasterizer state (the blitter's) clips like Vulkan's default. */
+/* The fragment stage's depth bounds for a viewport mapping onto [zmin, zmax]; an
+ * inverted range runs high to low. The kill bounds carry a few LSBs of slack, so
+ * geometry on a clip plane is not lost to the rounding of the interpolated
+ * plane. A range of one value maps every depth there, which no window-depth test
+ * can clip: setup then interpolates the plane over [0, 1] instead, the clip tests
+ * that, and the clamp moves every fragment to the one depth. */
+static void
+vp_zbounds_make(float zmin, float zmax, bool clip_near, bool clip_far, bool clamp,
+                struct vp_zbounds *b)
+{
+   const int32_t slack = 16;
+   if (zmin == zmax) {
+      b->zkill_lo  = clip_near ? vp_zraw(0.0) - slack : INT32_MIN;
+      b->zkill_hi  = clip_far  ? vp_zraw(1.0) + slack : INT32_MAX;
+      b->zclamp_lo = b->zclamp_hi = vp_zraw(zmin);
+      b->zclampf_lo = b->zclampf_hi = zmin;
+   } else {
+      const double zlo = MIN2(zmin, zmax), zhi = MAX2(zmin, zmax);
+      b->zkill_lo  = clip_near ? vp_zraw(zlo) - slack : INT32_MIN;
+      b->zkill_hi  = clip_far  ? vp_zraw(zhi) + slack : INT32_MAX;
+      b->zclamp_lo = clamp ? vp_zraw(zlo) : INT32_MIN;
+      b->zclamp_hi = clamp ? vp_zraw(zhi) : INT32_MAX;
+      b->zclampf_lo = clamp ? (float)zlo : -INFINITY;
+      b->zclampf_hi = clamp ? (float)zhi : INFINITY;
+   }
+}
+
+/* `zmin`/`zmax` are the depth ranges of the draw's `slots` viewports. */
 static struct vp_rast_state
 vp_rast_state_make(const struct vp_context *vp, uint32_t cull_mode,
-                   float vp_min_z, float vp_max_z, enum mesa_prim mode, float point_size_max,
-                   uint64_t strip_heads)
+                   const float *zmin, const float *zmax, unsigned slots,
+                   enum mesa_prim mode, float point_size_max, uint64_t strip_heads)
 {
    const struct vp_rast_cso *r = vp->cur_rast;
    struct vp_rast_state rs = { 0 };
@@ -4615,27 +4649,19 @@ vp_rast_state_make(const struct vp_context *vp, uint32_t cull_mode,
    rs.near_clip_off = !clip_near;
    rs.provoke     = (r && !r->flatshade_first) ? 2u : 0u;
 
-   /* The depth range the viewport maps onto; an inverted range runs high to low.
-    * The kill bounds carry a few LSBs of slack, so geometry on a clip plane is
-    * not lost to the rounding of the interpolated plane. A range of one value
-    * maps every depth there, which no window-depth test can clip: setup then
-    * interpolates the plane over [0, 1] instead, the clip tests that, and the
-    * clamp moves every fragment to the one depth. */
-   const int32_t slack = 16;
-   if (vp_min_z == vp_max_z) {
-      rs.zkill_lo  = clip_near ? vp_zraw(0.0) - slack : INT32_MIN;
-      rs.zkill_hi  = clip_far  ? vp_zraw(1.0) + slack : INT32_MAX;
-      rs.zclamp_lo = rs.zclamp_hi = vp_zraw(vp_min_z);
-      rs.zclampf_lo = rs.zclampf_hi = vp_min_z;
-   } else {
-      const double zlo = MIN2(vp_min_z, vp_max_z), zhi = MAX2(vp_min_z, vp_max_z);
-      rs.zkill_lo  = clip_near ? vp_zraw(zlo) - slack : INT32_MIN;
-      rs.zkill_hi  = clip_far  ? vp_zraw(zhi) + slack : INT32_MAX;
-      rs.zclamp_lo = clamp ? vp_zraw(zlo) : INT32_MIN;
-      rs.zclamp_hi = clamp ? vp_zraw(zhi) : INT32_MAX;
-      rs.zclampf_lo = clamp ? (float)zlo : -INFINITY;
-      rs.zclampf_hi = clamp ? (float)zhi : INFINITY;
+   /* Each viewport clips and clamps against its own depth range. One table entry
+    * per viewport is uploaded only when the ranges differ; otherwise viewport 0's
+    * bounds are the draw's. */
+   vp_zbounds_make(zmin[0], zmax[0], clip_near, clip_far, clamp, &rs.z);
+   rs.zslots = 0;
+   for (unsigned i = 1; i < slots; i++) {
+      if (zmin[i] != zmin[0] || zmax[i] != zmax[0]) {
+         rs.zslots = slots;
+         break;
+      }
    }
+   for (unsigned i = 0; i < rs.zslots; i++)
+      vp_zbounds_make(zmin[i], zmax[i], clip_near, clip_far, clamp, &rs.zslot[i]);
 
    /* Depth bias, scaled as llvmpipe scales it: a UNORM depth folds its minimum
     * resolvable difference in here, a float depth has setup derive it per
@@ -5435,44 +5461,73 @@ vp_draw_vbo(struct pipe_context *pipe,
                    "compiled for SW texturing — skipping hardware RASTER+OM path");
          gfx_hw = false;
       }
-      /* Viewport transform for the device front end. Gallium already reduced
-       * the app's VkViewport to window-space scale/translate (captured in
-       * set_viewport_states); forward slot 0 so the device setup maps
-       * clip->screen exactly as the app intends. A y-flip (scale_y<0) then
-       * flips the signed-area face-cull sign correctly. Unset => the default
-       * full-framebuffer y-down transform.
+      /* The viewport array for the device front end. Gallium already reduced
+       * each VkViewport to window-space scale/translate (captured in
+       * set_viewport_states); setup maps clip->screen through the slot each
+       * primitive selects by gl_ViewportIndex, so a y-flip (scale_y<0) flips
+       * the signed-area face-cull sign correctly. An unset slot takes the
+       * default full-framebuffer y-down transform. A vertex shader that does
+       * not write gl_ViewportIndex draws through slot 0 alone.
        *
-       * The device now scissors the coverage walk to the viewport's screen rect
-       * (vp_raster_draw derives it from the scale/bias), so offset / partial /
-       * scaled viewports raster only within their rectangle and run on the device
-       * too — no llvmpipe fallback. A full-framebuffer viewport yields the [0,W]x
-       * [0,H] scissor, unchanged. */
-      float vp_sx = 0.5f * (float)vp->fb_width,  vp_tx = 0.5f * (float)vp->fb_width;
-      float vp_sy = 0.5f * (float)vp->fb_height, vp_ty = 0.5f * (float)vp->fb_height;
-      float vp_min_z = 0.0f, vp_max_z = 1.0f;
-      if (vp->vp_valid) {
-         vp_sx = vp->vp_scale_x; vp_tx = vp->vp_trans_x;
-         vp_sy = vp->vp_scale_y; vp_ty = vp->vp_trans_y;
-         /* Gallium reduces minDepth/maxDepth to scale/translate. Under
-          * Vulkan's [0,w] clip z the range is translate..translate+scale; under
-          * the [-w,w] of VK_EXT_depth_clip_control it is translate±scale. */
-         const bool halfz = !vp->cur_rast || vp->cur_rast->clip_halfz;
-         vp_min_z = halfz ? vp->vp_trans_z : vp->vp_trans_z - vp->vp_scale_z;
-         vp_max_z = vp->vp_trans_z + vp->vp_scale_z;
+       * Every primitive is confined to its slot's screen rect intersected with
+       * the slot's scissor (the scissor applies only when the bound rasterizer
+       * state asks for it), so offset / partial / scaled viewports raster only
+       * within their rectangle on the device. */
+      struct vp_viewports vports;
+      memset(&vports, 0, sizeof vports);
+      vports.count = (vs->vs_layout.vpi_off >= 0) ? MAX2(vp->vp_count, 1u) : 1u;
+      const bool sc_on = vp->cur_rast && vp->cur_rast->scissor;
+      /* Gallium reduces minDepth/maxDepth to scale/translate. Under Vulkan's
+       * [0,w] clip z the range is translate..translate+scale; under the [-w,w]
+       * of VK_EXT_depth_clip_control it is translate±scale. */
+      const bool vp_halfz = !vp->cur_rast || vp->cur_rast->clip_halfz;
+      /* Each slot's depth range, which the fragment stage clips and clamps
+       * against. */
+      float slot_zmin[SETUP_MAX_VIEWPORTS], slot_zmax[SETUP_MAX_VIEWPORTS];
+      for (unsigned i = 0; i < vports.count; i++) {
+         struct vp_viewport *v = &vports.vp[i];
+         v->sx = 0.5f * (float)vp->fb_width;  v->tx = 0.5f * (float)vp->fb_width;
+         v->sy = 0.5f * (float)vp->fb_height; v->ty = 0.5f * (float)vp->fb_height;
+         float zmin = 0.0f, zmax = 1.0f;
+         if (vp->vp_valid & (1u << i)) {
+            const struct pipe_viewport_state *ps = &vp->vp_state[i];
+            v->sx = ps->scale[0]; v->tx = ps->translate[0];
+            v->sy = ps->scale[1]; v->ty = ps->translate[1];
+            zmin = vp_halfz ? ps->translate[2] : ps->translate[2] - ps->scale[2];
+            zmax = ps->translate[2] + ps->scale[2];
+         }
+         slot_zmin[i] = zmin;
+         slot_zmax[i] = zmax;
+         /* A range of one value has setup interpolate the plane over [0, 1];
+          * the clamp then puts every fragment at that depth. */
+         v->min_z = zmin == zmax ? 0.0f : zmin;
+         v->max_z = zmin == zmax ? 1.0f : zmax;
+         v->scissor = sc_on && (vp->sc_valid & (1u << i));
+         if (v->scissor) {
+            v->sc.minx = vp->sc_state[i].minx; v->sc.miny = vp->sc_state[i].miny;
+            v->sc.maxx = vp->sc_state[i].maxx; v->sc.maxy = vp->sc_state[i].maxy;
+         }
       }
 
-      /* The scissor is a second rectangle the coverage walk must respect, and
-       * it only applies when the bound rasterizer state asks for it. */
-      struct vp_scissor_rect sc_rect = { vp->sc_minx, vp->sc_miny,
-                                         vp->sc_maxx, vp->sc_maxy };
-      bool sc_used = vp->sc_valid && vp->cur_rast && vp->cur_rast->scissor;
+      /* A vertex shader writing gl_Layer into a layered framebuffer draws once
+       * per layer, each replay rendering the primitives of its own layer: the
+       * resident planes mirror one layer at a time. A multiview pass cannot
+       * write gl_Layer, so the two replays never combine. The vertex shader
+       * runs in every replay, which a shader with side effects must not. */
+      const unsigned fb_layers = (!vp->fb_viewmask && vs->vs_layout.layer_off >= 0)
+                               ? MAX2(util_framebuffer_get_num_layers(&vp->fb_state), 1u) : 1u;
+      vports.layer_max = fb_layers - 1u;
+      const bool layered_ok = fb_layers == 1u ||
+                              !(vs->vs_nir && vs->vs_nir->info.writes_memory);
 
       /* A pass with no attachment at all still rasterizes for the shader's side
        * effects, into the device-only planes vp_fb_ensure gives it. */
       bool hw_path = vin_ok && !sw_raster && gfx_hw && fsv && vp->fb_color_ok &&
-                     vp->fb_width && vp->fb_height;
+                     vp->fb_width && vp->fb_height && layered_ok;
       if (!hw_path) {
-         if (!vin_ok)
+         if (!layered_ok)
+            why = VP_CPU_LAYERED;
+         else if (!vin_ok)
             why = VP_CPU_VERTEX_INPUT;
          else if (!fs)
             why = VP_CPU_NO_FS;
@@ -5573,16 +5628,20 @@ vp_draw_vbo(struct pipe_context *pipe,
                            && vp_fs_zfmt(vp->fb_depth) != VP_FS_Z_FLOAT32
                            && !(fs && fs->fs_writes_memory && !fs->fs_early_tests);
          }
-         const struct vp_rast_state rs = vp_rast_state_make(vp, cull_mode, vp_min_z, vp_max_z,
-                                                            info->mode,
+         const struct vp_rast_state rs = vp_rast_state_make(vp, cull_mode, slot_zmin, slot_zmax,
+                                                            vports.count, info->mode,
                                                             pipe->screen->caps.max_point_size,
                                                             strip_heads);
          vp_dbg("vortexpipe: rast halfz=%d near_clip=%d zkill=[%d,%d] zclamp=[%d,%d] "
-                "bias=%d provoke=%u", rs.halfz, !rs.near_clip_off, rs.zkill_lo, rs.zkill_hi,
-                rs.zclamp_lo, rs.zclamp_hi, rs.depth_bias.enable, rs.provoke);
+                "zslots=%u bias=%d provoke=%u", rs.halfz, !rs.near_clip_off, rs.z.zkill_lo,
+                rs.z.zkill_hi, rs.z.zclamp_lo, rs.z.zclamp_hi, rs.zslots,
+                rs.depth_bias.enable, rs.provoke);
          /* Early-Z tests the plane depth, which a clamp then changes. */
-         if (rs.zclamp_lo != INT32_MIN)
+         if (rs.z.zclamp_lo != INT32_MIN)
             om.earlyz_safe = false;
+         for (unsigned i = 0; i < rs.zslots; i++)
+            if (rs.zslot[i].zclamp_lo != INT32_MIN)
+               om.earlyz_safe = false;
          if (vp->cur_blend) {
             om.blend_const = vp_om_color_order(vp->cur_blend_color,
                                                vp->fb_color_bgra_mask & 1u);
@@ -5672,6 +5731,12 @@ vp_draw_vbo(struct pipe_context *pipe,
          while (vmask && !(vmask & (1u << first_layer))) {
             first_layer++;
          }
+         /* A layered draw starts on the layer already resident and wraps, so
+          * consecutive layered draws do not swap the planes back to layer 0. */
+         if (!vmask && fb_layers > 1u && vp->rcb && vp->rfb_res == vp->fb_color &&
+             vp->rfb_layer >= vp->fb_cbuf_layer[0] &&
+             vp->rfb_layer - vp->fb_cbuf_layer[0] < fb_layers)
+            first_layer = vp->rfb_layer - vp->fb_cbuf_layer[0];
 
          /* Resident colour/depth (cleared/initialised once per pass) + resident
           * texture: the OM renders straight into the device buffers, no per-draw
@@ -5863,16 +5928,18 @@ vp_draw_vbo(struct pipe_context *pipe,
             vp->startup_fs_owner = fs;
             vp->startup_fs_is_compute = false;
             /* One replay per view, with that view as gl_ViewIndex and as the
-             * target layer. Marking the planes dirty before swapping layers is
-             * what carries the finished view back to its own layer: vp_fb_ensure
-             * resolves the current planes whenever the key it is asked for
-             * differs. */
+             * target layer, or per framebuffer layer of a layered draw. Marking
+             * the planes dirty before swapping layers is what carries the
+             * finished one back to its own layer: vp_fb_ensure resolves the
+             * current planes whenever the key it is asked for differs. */
             uint8_t drawn_views = 0;
-            for (unsigned v = first_layer; v < 8u; v++) {
-               if (vmask && !(vmask & (1u << v))) {
+            const unsigned replays = vmask ? 8u : fb_layers;
+            for (unsigned n = 0; n < replays; n++) {
+               const unsigned v = vmask ? first_layer + n : (first_layer + n) % replays;
+               if (vmask && (v >= 8u || !(vmask & (1u << v)))) {
                   continue;
                }
-               if (v != first_layer) {
+               if (n != 0) {
                   vp->rfb_dirty = true;
                   vp->rfb_zdirty |= om.depth_test && om.depth_write;
                   vp->rfb_sdirty |= om.stencil_writemask != 0u;
@@ -5886,6 +5953,7 @@ vp_draw_vbo(struct pipe_context *pipe,
                      break;
                   }
                }
+               vports.layer_sel = vmask ? 0u : v;
                drew = vp_raster_draw(pipe->screen, vp->dev, vp->raster_pool,
                                      vs->vxbin, vs->vxbin_size,
                                      &vs->vx_module, &vs->vx_kernel,
@@ -5903,18 +5971,20 @@ vp_draw_vbo(struct pipe_context *pipe,
                                      info->index_size ? draws[0].index_bias
                                                       : (int32_t)draws[0].start,
                                      fs_sw_tex, fs_sw_om,
-                                     fs_sw_raster,
-                                     vp_sx, vp_tx, vp_sy, vp_ty,
-                                     vp_min_z == vp_max_z ? 0.0f : vp_min_z,
-                                     vp_min_z == vp_max_z ? 1.0f : vp_max_z,
-                                     sc_used ? &sc_rect : NULL,
+                                     fs_sw_raster, &vports,
                                      &fs_consts, &vs_consts,
                                      use_mrt ? &mrt : NULL);
-               if (drew) {
+               /* Each view is a draw of its own; each layer of a layered draw
+                * is a slice of one, which the statistics count once. */
+               if (drew && (vmask || n == 0))
                   vp_count_draw(vp, info, vertices, count, assembled, 1u);
+               if (drew)
                   drawn_views |= vmask ? (uint8_t)(1u << v) : 0u;
-               }
-               if (!drew || !vmask) {
+               if (!drew && !vmask && n != 0)
+                  mesa_loge("vortexpipe: a layered draw failed on the device after "
+                            "%u of %u layers; llvmpipe draws all of them again",
+                            n, replays);
+               if (!drew || replays == 1u) {
                   break;
                }
             }

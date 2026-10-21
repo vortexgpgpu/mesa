@@ -608,6 +608,7 @@ enum vp_cpu_reason {
    VP_CPU_BLIT,            /* blit or resolve outside the device blit */
    VP_CPU_QUERY_RESULT,    /* query result written into a buffer */
    VP_CPU_MESH,            /* mesh/task draw */
+   VP_CPU_LAYERED,         /* gl_Layer from a vertex shader with side effects */
    VP_CPU_REASON_COUNT
 };
 
@@ -900,29 +901,28 @@ struct vp_context {
    unsigned draws_device, draws_cpu;
    unsigned cpu_work[VP_CPU_REASON_COUNT];
    uint32_t cpu_reported;                 /* reasons already logged, by bit */
-   /* Viewport transform (screen = ndc*scale + bias) captured from the app's
-    * bound VkViewport. The device front end otherwise hardwires a full-fb
-    * y-down viewport, so a y-flip (negative-height) or offset/scaled viewport
-    * would mirror / mis-place the screen-space triangle and flip the signed-area
-    * face-cull sense. vp_draw_vbo forwards this to the device setup; only slot 0
-    * is tracked (gfx-v1 is single-viewport). vp_valid is false until the app
-    * sets one, in which case the default full-fb transform is used. */
-   bool  vp_valid;
-   float vp_scale_x, vp_trans_x;
-   float vp_scale_y, vp_trans_y;
-   /* z_window = z_ndc*scale + translate. The depth range it maps onto depends
-    * on the clip-z convention of the draw, so it is derived at draw time. */
-   float vp_scale_z, vp_trans_z;
+   /* Viewport transforms (screen = ndc*scale + bias), one per slot, captured
+    * from the app's bound VkViewports. The device front end otherwise hardwires
+    * a full-fb y-down viewport, so a y-flip (negative-height) or offset/scaled
+    * viewport would mirror / mis-place the screen-space triangle and flip the
+    * signed-area face-cull sense. The draw hands every slot to setup, which
+    * selects one per primitive by gl_ViewportIndex. vp_valid has a bit per slot
+    * the app set; an unset slot takes the default full-fb transform. z_window =
+    * z_ndc*scale + translate, whose depth range depends on the clip-z convention
+    * of the draw, so it is derived at draw time. */
+   uint32_t vp_valid;
+   unsigned vp_count;                       /* slots the app has bound */
+   struct pipe_viewport_state vp_state[PIPE_MAX_VIEWPORTS];
    void  (*lp_set_viewport_states)(struct pipe_context *, unsigned, unsigned,
                                    const struct pipe_viewport_state *);
-   /* Scissor rect captured from the app's bound VkScissor. The device bounds
-    * its coverage walk by the viewport's screen rect, which is not the same
-    * rectangle: Vulkan lets a draw scissor strictly inside its viewport, and
-    * without this that rect never reaches the device and a scissored draw
-    * paints the whole viewport. Only slot 0 is tracked (gfx-v1 is
-    * single-viewport); sc_valid is false until the app sets one. */
-   bool     sc_valid;
-   unsigned sc_minx, sc_miny, sc_maxx, sc_maxy;
+   /* Scissor rects captured from the app's bound VkScissors, one per viewport
+    * slot. The device bounds a primitive's coverage by its viewport's screen
+    * rect, which is not the same rectangle: Vulkan lets a draw scissor strictly
+    * inside its viewport, and without this that rect never reaches the device
+    * and a scissored draw paints the whole viewport. sc_valid has a bit per
+    * slot the app set. */
+   uint32_t sc_valid;
+   struct pipe_scissor_state sc_state[PIPE_MAX_VIEWPORTS];
    void  (*lp_set_scissor_states)(struct pipe_context *, unsigned, unsigned,
                                   const struct pipe_scissor_state *);
    /* Texture + sampler, captured from create_texture_handle.

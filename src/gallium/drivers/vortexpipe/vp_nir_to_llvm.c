@@ -92,30 +92,31 @@
 #define VP_TEX_OUT_SLOT         24
 
 /* vortex::graphics::rast_prim_t layout (sw/common/vx_gfx_abi.h, FIXEDPOINT):
- * vec3e_t edges[3] (36B), then the depth plane rast_attribs_t.z {x,y,z} of fixed24.
+ * the scissor rectangle (8B), vec3e_t edges[3] (36B), then the depth plane
+ * rast_attribs_t.z {x,y,z} of fixed24.
  * The varying planes after it belong to the native path; a vortexpipe draw leaves
  * them unset and interpolates the VS records through rast_vary_t instead. The
  * record pitch itself is VP_RAST_PRIM_STRIDE (vp_nir_to_llvm.h), shared with the
  * DCR writer in vp_raster.cpp. */
-#define VP_RAST_ATTR_Z       36
+#define VP_RAST_ATTR_Z       44
 /* The depth bias the plane includes (SETUP_PRIM_DEPTH_BIAS): rast_attribs_t.r.x,
  * a plane a coverage-only record leaves unused. */
-#define VP_RAST_ATTR_BIAS    48
+#define VP_RAST_ATTR_BIAS    56
 /* A point's window centre and size (SETUP_PRIM_POINT_PLANE): rast_attribs_t.g,
  * three floats. */
-#define VP_RAST_ATTR_POINT   60
+#define VP_RAST_ATTR_POINT   68
 /* A line's stipple-counter plane (SETUP_PRIM_STIPPLE_PLANE): rast_attribs_t.b. */
-#define VP_RAST_ATTR_STIPPLE 72
+#define VP_RAST_ATTR_STIPPLE 80
 /* A smooth line's coverage terms (SETUP_PRIM_SMOOTH_*): rast_attribs_t.a, u, v. */
-#define VP_RAST_ATTR_ACROSS  84
-#define VP_RAST_ATTR_ALONG   96
-#define VP_RAST_ATTR_SMOOTH  108
+#define VP_RAST_ATTR_ACROSS  92
+#define VP_RAST_ATTR_ALONG   104
+#define VP_RAST_ATTR_SMOOTH  116
 /* The depth plane in float (SETUP_PRIM_ZFLOAT_PLANE, _ORIGIN): rast_attribs_t.w0
  * holds the gradients and the depth at the origin w1 holds. */
-#define VP_RAST_ATTR_ZFLOAT  132
-#define VP_RAST_ATTR_ZORIGIN 144
+#define VP_RAST_ATTR_ZFLOAT  140
+#define VP_RAST_ATTR_ZORIGIN 152
 /* The per-primitive winding EdgeEquation flipped away, which is gl_FrontFacing. */
-#define VP_RAST_PRIM_FACING    204
+#define VP_RAST_PRIM_FACING    212
 
 /* VS output record slots, keyed by location so the fragment stage finds an input
  * without knowing the vertex shader: slot 0 is gl_Position, slot 1+k is
@@ -242,6 +243,7 @@ struct vp_tr {
    int            fs_interp_off;
    LLVMValueRef   fs_smask;     /* the pipeline's sample mask (GFX_FS_ARG_SMASK) */
    LLVMValueRef   fs_query;     /* the query counter block's address, 0 = none (GFX_FS_ARG_QUERY) */
+   LLVMValueRef   fs_ztab;      /* per-viewport depth bounds, 0 = none (GFX_FS_ARG_ZTABLE) */
    uint8_t        fs_bgra_mask; /* per-RT: blue-first, not red-first */
    uint8_t        fs_wide_mask; /* per-RT: merged from raw output lanes */
    uint8_t        fs_srgb_mask; /* per-RT: sRGB-encoded before packing */
@@ -321,6 +323,10 @@ struct vp_tr {
    /* gl_PointCoord's input slot, filled from the point primitive's record
     * (SETUP_PRIM_POINT_PLANE); -1 when the shader does not read it. */
    int            fs_pntc_off;
+   /* gl_ViewportIndex's and gl_Layer's input slots, filled from the primitive's
+    * varying record (rast_vary_t::vp_layer); -1 when the shader does not read
+    * them. */
+   int            fs_vpi_off, fs_layer_off;
    /* gl_FrontFacing arrives as an intrinsic, not a variable, so it has no slot
     * of its own. One is reserved past the declared inputs and filled by the
     * wrapper, which is where the primitive record is in scope. */
@@ -6567,10 +6573,15 @@ vs_scan_outputs(struct vp_tr *t, struct nir_shader *nir,
    if (out_vs) {
       out_vs->stride = t->out_stride;
       out_vs->nslots = end;
-      out_vs->psize_off = -1;
+      out_vs->psize_off = out_vs->vpi_off = out_vs->layer_off = -1;
       for (unsigned i = 0; i < t->nvars; i++) {
-         if (t->vars[i].var->data.location == VARYING_SLOT_PSIZ)
+         const unsigned loc = t->vars[i].var->data.location;
+         if (loc == VARYING_SLOT_PSIZ)
             out_vs->psize_off = t->vars[i].out_off;
+         else if (loc == VARYING_SLOT_VIEWPORT)
+            out_vs->vpi_off = t->vars[i].out_off;
+         else if (loc == VARYING_SLOT_LAYER)
+            out_vs->layer_off = t->vars[i].out_off;
       }
       vs_scan_clip_cull(t, nir, out_vs);
    }
@@ -6647,6 +6658,7 @@ fs_scan_io(struct vp_tr *t, struct nir_shader *nir)
    unsigned off = 0;
    t->fs_pos_off = -1;
    t->fs_pntc_off = -1;
+   t->fs_vpi_off = t->fs_layer_off = -1;
    nir_foreach_shader_in_variable(var, nir) {
       if (t->nvars >= VP_MAXV) { VP_FAIL(t); return; }
       /* gl_FragCoord is a system value wearing an input's clothes. It takes a
@@ -6657,6 +6669,10 @@ fs_scan_io(struct vp_tr *t, struct nir_shader *nir)
          t->fs_pos_off = (int)off;
       } else if (var->data.location == VARYING_SLOT_PNTC) {
          t->fs_pntc_off = (int)off;
+      } else if (var->data.location == VARYING_SLOT_VIEWPORT) {
+         t->fs_vpi_off = (int)off;
+      } else if (var->data.location == VARYING_SLOT_LAYER) {
+         t->fs_layer_off = (int)off;
       } else if (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
                  var->data.location == VARYING_SLOT_CLIP_DIST1) {
          clip_elem = 4 * (int)(var->data.location - VARYING_SLOT_CLIP_DIST0) +
@@ -7132,6 +7148,7 @@ emit_fs_draw_args(struct vp_tr *t, LLVMValueRef arg)
    t->fs_rast    = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_RAST));
    t->fs_smask   = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_SMASK));
    t->fs_query   = emit_arg_i32(t, arg, GFX_FS_ARG_QUERY);
+   t->fs_ztab    = emit_arg_i32(t, arg, GFX_FS_ARG_ZTABLE);
    if (t->fs_early_tests)
       t->fs_early_ds = LLVMBuildIntToPtr(t->b, emit_arg_i32(t, arg, GFX_FS_ARG_EARLY_DS),
                                          t->ptr, "early_ds");
@@ -7360,6 +7377,17 @@ emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef vary,
             LLVMBuildFSub(t->b, p, ctr[c], ""), rsize, ""), half, "pntc");
          emit_store_i32(t, addk(t, slot, 4u * c), LLVMBuildBitCast(t->b, v, t->i32, ""));
       }
+   }
+
+   /* gl_ViewportIndex and gl_Layer: the primitive's, as setup resolved them. */
+   if (t->fs_vpi_off >= 0 || t->fs_layer_off >= 0) {
+      LLVMValueRef vl = emit_load_i32(t, addk(t, vary, (unsigned)offsetof(rast_vary_t, vp_layer)));
+      if (t->fs_vpi_off >= 0)
+         emit_store_i32(t, addk(t, in_addr, (unsigned)t->fs_vpi_off),
+                        LLVMBuildAnd(t->b, vl, LLVMConstInt(t->i32, 0xffff, false), "vpindex"));
+      if (t->fs_layer_off >= 0)
+         emit_store_i32(t, addk(t, in_addr, (unsigned)t->fs_layer_off),
+                        LLVMBuildLShr(t->b, vl, LLVMConstInt(t->i32, 16, false), "layer"));
    }
 
    if (t->fs_pos_off >= 0) {
@@ -7812,6 +7840,49 @@ emit_fs_plane_depth(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef pxc, LLVMVa
    return depth_i;
 }
 
+/* The depth bounds of the primitive's viewport (GFX_FS_ARG_ZTABLE, entries of six
+ * words: ZKILL lo/hi, ZCLAMP lo/hi, ZCLAMPF lo/hi) in place of the draw's, when
+ * the draw has a table. The branch is uniform: the table is a draw argument. */
+static void
+emit_fs_viewport_zbounds(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef vary)
+{
+   const bool zf = t->fs_zfmt == VP_FS_Z_FLOAT32;
+   LLVMValueRef *field[6] = { &t->fs_zkill_lo, &t->fs_zkill_hi,
+                              &t->fs_zclamp_lo, &t->fs_zclamp_hi,
+                              &t->fs_zclampf_lo, &t->fs_zclampf_hi };
+   const unsigned n = zf ? 6u : 4u;
+   LLVMBasicBlockRef bb_pre = LLVMGetInsertBlock(t->b);
+   LLVMBasicBlockRef bb_tab = LLVMAppendBasicBlockInContext(t->ctx, fn, "ztab");
+   LLVMBasicBlockRef bb_end = LLVMAppendBasicBlockInContext(t->ctx, fn, "ztab_end");
+   LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntNE, t->fs_ztab,
+                                       LLVMConstNull(LLVMTypeOf(t->fs_ztab)), ""),
+                   bb_tab, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_tab);
+   LLVMValueRef vpi = LLVMBuildAnd(t->b,
+      emit_load_i32(t, addk(t, vary, (unsigned)offsetof(rast_vary_t, vp_layer))),
+      LLVMConstInt(t->i32, 0xffff, false), "zvp");
+   if (t->iptr != t->i32)
+      vpi = LLVMBuildZExt(t->b, vpi, t->iptr, "");
+   LLVMValueRef ent = LLVMBuildAdd(t->b, t->fs_ztab,
+      LLVMBuildMul(t->b, vpi, vp_iptr_const(t, 24u), ""), "zent");
+   LLVMValueRef got[6];
+   for (unsigned k = 0; k < n; k++) {
+      got[k] = emit_load_i32(t, addk(t, ent, 4u * k));
+      if (k >= 4)
+         got[k] = LLVMBuildBitCast(t->b, got[k], t->f32, "");
+   }
+   LLVMBuildBr(t->b, bb_end);
+   LLVMBasicBlockRef bb_tab_end = LLVMGetInsertBlock(t->b);
+   LLVMPositionBuilderAtEnd(t->b, bb_end);
+   for (unsigned k = 0; k < n; k++) {
+      LLVMValueRef phi = LLVMBuildPhi(t->b, LLVMTypeOf(*field[k]), "zbound");
+      LLVMValueRef vals[2] = { *field[k], got[k] };
+      LLVMBasicBlockRef bbs[2] = { bb_pre, bb_tab_end };
+      LLVMAddIncoming(phi, vals, bbs, 2);
+      *field[k] = phi;
+   }
+}
+
 /* Shade ONE pixel — this lane's. STRAIGHT-LINE by design, like the native FS: a
  * lane the primitive misses is a helper invocation, so it runs the shader anyway
  * (its covered neighbours in the quad may shuffle a value out of it for a
@@ -7830,6 +7901,12 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
                  LLVMValueRef pxc, LLVMValueRef pyc, LLVMValueRef cov,
                  LLVMValueRef sample_mask)
 {
+   /* The bounds selected here are this pixel's; the next pixel selects again
+    * from the draw's, restored on the way out. */
+   LLVMValueRef zdraw[6] = { t->fs_zkill_lo, t->fs_zkill_hi, t->fs_zclamp_lo,
+                             t->fs_zclamp_hi, t->fs_zclampf_lo, t->fs_zclampf_hi };
+   emit_fs_viewport_zbounds(t, fn, vary);
+
    /* The primitive's facing (0 = front, 1 = back): selects the two-sided
     * stencil state the merger applies. */
    LLVMValueRef face = LLVMBuildZExt(t->b,
@@ -8300,6 +8377,9 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
       if (ordered_merge)
          emit_vx_frag_order(t, true);
    }
+   t->fs_zkill_lo = zdraw[0];  t->fs_zkill_hi = zdraw[1];
+   t->fs_zclamp_lo = zdraw[2]; t->fs_zclamp_hi = zdraw[3];
+   t->fs_zclampf_lo = zdraw[4]; t->fs_zclampf_hi = zdraw[5];
 }
 
 /* Build kernel_main: the straight-line run-once wrapper that drives the

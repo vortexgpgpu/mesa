@@ -66,11 +66,30 @@ struct vp_fs_consts {
 struct vp_vertex_input;
 
 /* The app's scissor rect, in window space, already intersected with nothing:
- * vp_raster_draw intersects it with the viewport's screen rect. A draw that
- * binds no scissor passes NULL and keeps the viewport rect alone. minx==maxx
- * or miny==maxy is an empty rect and paints nothing. */
+ * vp_raster_draw intersects it with the viewport's screen rect. minx==maxx or
+ * miny==maxy is an empty rect and paints nothing. */
 struct vp_scissor_rect {
    unsigned minx, miny, maxx, maxy;
+};
+
+/* One viewport slot of a draw: its transform (screen = ndc*scale + bias; a
+ * negative sy is the Vulkan y-flip), its depth range, and the scissor that
+ * applies to it when `scissor` is set. */
+struct vp_viewport {
+   float sx, tx, sy, ty;
+   float min_z, max_z;
+   bool  scissor;
+   struct vp_scissor_rect sc;
+};
+
+/* A draw's viewport array, as many slots as its primitives may select by
+ * gl_ViewportIndex (one when the vertex shader does not write it), and the
+ * framebuffer layer a layered draw renders in this replay: a primitive whose
+ * gl_Layer, clamped to layer_max, is not layer_sel is skipped. */
+struct vp_viewports {
+   uint32_t count;
+   struct vp_viewport vp[SETUP_MAX_VIEWPORTS];
+   uint32_t layer_sel, layer_max;
 };
 
 /* Persistent front-end working set: the binning pipeline's resident
@@ -203,6 +222,16 @@ vp_om_depth_texel_bytes(uint32_t depth_format)
    return depth_format == VX_OM_DEPTH_FORMAT_D32FS8 ? 8u : 4u;
 }
 
+/* The fragment stage's depth bounds for one viewport (GFX_FS_ARG_ZKILL, _ZCLAMP,
+ * _ZCLAMPF; one GFX_FS_ARG_ZTABLE entry): raw depth-plane bounds in window z
+ * Q7.24 -- outside zkill a fragment is dropped, and its depth is clamped into
+ * zclamp -- and a float target's clamp in window depth, +-inf when off. */
+struct vp_zbounds {
+   int32_t  zkill_lo, zkill_hi;
+   int32_t  zclamp_lo, zclamp_hi;
+   float    zclampf_lo, zclampf_hi;
+};
+
 /* Rasterizer state for a draw, as setup and the fragment wrapper consume it. */
 struct vp_rast_state {
    uint32_t cull_mode;          /* SETUP_CULL_* (0 = none / two-sided) */
@@ -210,12 +239,11 @@ struct vp_rast_state {
    bool     halfz;              /* clip z in [0,w] (Vulkan), else [-w,w] */
    bool     near_clip_off;      /* the near plane does not clip */
    setup_depth_bias_t depth_bias;
-   /* Raw depth-plane bounds (window z in Q7.24): outside zkill a fragment is
-    * dropped, and its depth is clamped into zclamp. */
-   int32_t  zkill_lo, zkill_hi;
-   int32_t  zclamp_lo, zclamp_hi;
-   /* The depth clamp of a float target, in window depth: +-inf when off. */
-   float    zclampf_lo, zclampf_hi;
+   /* Viewport 0's depth bounds, and every viewport's when the draw's viewports
+    * map different depth ranges (zslots > 0). */
+   struct vp_zbounds z;
+   struct vp_zbounds zslot[SETUP_MAX_VIEWPORTS];
+   uint32_t zslots;
    uint32_t provoke;            /* record a flat input reads: 0 or 2 */
    uint32_t prim_type;          /* SETUP_PRIM_* the draw's vertices make */
    uint32_t line_mode;          /* SETUP_LINE_* */
@@ -322,11 +350,8 @@ void vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev,
  *   view_index    gl_ViewIndex of this draw (the multiview view, else 0).
  *   draw_id       gl_DrawID of this draw within its multi-draw or indirect command.
  *   first_vertex_param  gl_BaseVertex: firstVertex, or vertexOffset when indexed.
- *   vp_sx/tx/sy/ty  viewport transform (screen = ndc*scale + bias) captured
- *                 from the app's VkViewport; a negative vp_sy is the Vulkan
- *                 y-flip. The caller only takes this path for a full-framebuffer
- *                 viewport (offset/partial viewports fall back), so cull and
- *                 orientation match the app's framebuffer winding.
+ *   vps           the viewport array and its scissors; setup selects a slot
+ *                 per primitive and confines it to the slot's rectangle.
  *
  * Returns true on success; false leaves `color` untouched so the
  * caller can fall back. */
@@ -359,9 +384,7 @@ bool vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                     const struct vp_rast_state *rs, uint32_t view_index,
                     uint32_t draw_id, int32_t first_vertex_param,
                     bool sw_tex, bool sw_om, bool sw_raster,
-                    float vp_sx, float vp_tx, float vp_sy, float vp_ty,
-                    float vp_min_z, float vp_max_z,
-                    const struct vp_scissor_rect *scissor,
+                    const struct vp_viewports *vps,
                     const struct vp_fs_consts *fs_consts,
                     const struct vp_fs_consts *vs_consts,
                     const struct vp_mrt_params *mrt);

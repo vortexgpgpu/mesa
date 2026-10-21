@@ -71,15 +71,16 @@ namespace graphics = vortex::graphics;
 /* The depth plane, the depth bias, a point's centre, a line's stipple plane,
  * a smooth line's coverage terms and the float depth plane the fragment wrapper
  * reads (VP_RAST_ATTR_* in vp_nir_to_llvm.c). */
-static_assert(offsetof(vortex::graphics::rast_prim_t, attribs.z) == 36 &&
-              offsetof(vortex::graphics::rast_prim_t, attribs.r) == 48 &&
-              offsetof(vortex::graphics::rast_prim_t, attribs.g) == 60 &&
-              offsetof(vortex::graphics::rast_prim_t, attribs.b) == 72 &&
-              offsetof(vortex::graphics::rast_prim_t, attribs.a) == 84 &&
-              offsetof(vortex::graphics::rast_prim_t, attribs.u) == 96 &&
-              offsetof(vortex::graphics::rast_prim_t, attribs.v) == 108 &&
-              offsetof(vortex::graphics::rast_prim_t, attribs.w0) == 132 &&
-              offsetof(vortex::graphics::rast_prim_t, attribs.w1) == 144,
+static_assert(offsetof(vortex::graphics::rast_prim_t, attribs.z) == 44 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.r) == 56 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.g) == 68 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.b) == 80 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.a) == 92 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.u) == 104 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.v) == 116 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.w0) == 140 &&
+              offsetof(vortex::graphics::rast_prim_t, attribs.w1) == 152 &&
+              offsetof(vortex::graphics::rast_prim_t, facing) == 212,
               "rast_prim_t plane offsets moved");
 static_assert(VP_RAST_PRIM_STRIDE == sizeof(vortex::graphics::rast_prim_t),
               "RASTER primitive stride must be the whole rast_prim_t record");
@@ -190,6 +191,12 @@ struct vp_raster_pool {
    uint64_t    omstate_dev;
    vx_buffer_h early_ds_buf;
    uint64_t    early_ds_dev;
+   /* The draw's viewport array (setup_vp_slot_t[SETUP_MAX_VIEWPORTS]). */
+   vx_buffer_h vptab_buf;
+   uint64_t    vptab_dev;
+   /* Its per-viewport depth bounds (vp_zbounds[SETUP_MAX_VIEWPORTS]). */
+   vx_buffer_h ztab_buf;
+   uint64_t    ztab_dev;
 };
 
 extern "C" struct vp_raster_pool *
@@ -208,6 +215,8 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
    if (pool->texstate_buf) vx_buffer_release(pool->texstate_buf);
    if (pool->omstate_buf)  vx_buffer_release(pool->omstate_buf);
    if (pool->early_ds_buf) vx_buffer_release(pool->early_ds_buf);
+   if (pool->vptab_buf)    vx_buffer_release(pool->vptab_buf);
+   if (pool->ztab_buf)     vx_buffer_release(pool->ztab_buf);
    delete pool;
 }
 
@@ -685,35 +694,34 @@ done:
    return ok;
 }
 
-/* The rect the coverage walk is confined to: the viewport's screen rect
- * (bias +- |scale|, clamped to the framebuffer) intersected with the app's
+/* The rect a viewport slot's primitives are confined to: the viewport's screen
+ * rect (bias +- |scale|, clamped to the framebuffer) intersected with the slot's
  * scissor. It is a second, independent rectangle: a draw may scissor strictly
  * inside its viewport, and every fragment outside the intersection must be
  * discarded. An empty result collapses to a zero-area rect rather than going
- * negative, which the coverage walk reads as "no pixels". */
+ * negative, which the coverage walk reads as "no pixels". Packed as the
+ * primitive record holds it. */
 static void
-vp_raster_scissor_rect(uint32_t width, uint32_t height,
-                       float vp_sx, float vp_tx, float vp_sy, float vp_ty,
-                       const struct vp_scissor_rect *scissor,
-                       int32_t *xmin, int32_t *xmax, int32_t *ymin, int32_t *ymax)
+vp_raster_slot_rect(uint32_t width, uint32_t height, const struct vp_viewport *v,
+                    uint32_t *scissor_x, uint32_t *scissor_y)
 {
-   const float asx = vp_sx < 0 ? -vp_sx : vp_sx, asy = vp_sy < 0 ? -vp_sy : vp_sy;
-   int32_t sxmin = (int32_t)(vp_tx - asx + 0.5f), sxmax = (int32_t)(vp_tx + asx + 0.5f);
-   int32_t symin = (int32_t)(vp_ty - asy + 0.5f), symax = (int32_t)(vp_ty + asy + 0.5f);
+   const float asx = v->sx < 0 ? -v->sx : v->sx, asy = v->sy < 0 ? -v->sy : v->sy;
+   int32_t sxmin = (int32_t)(v->tx - asx + 0.5f), sxmax = (int32_t)(v->tx + asx + 0.5f);
+   int32_t symin = (int32_t)(v->ty - asy + 0.5f), symax = (int32_t)(v->ty + asy + 0.5f);
    sxmin = MAX2(sxmin, 0);
    sxmax = MIN2(sxmax, (int32_t)width);
    symin = MAX2(symin, 0);
    symax = MIN2(symax, (int32_t)height);
-   if (scissor) {
-      sxmin = MAX2(sxmin, (int32_t)scissor->minx);
-      sxmax = MIN2(sxmax, (int32_t)scissor->maxx);
-      symin = MAX2(symin, (int32_t)scissor->miny);
-      symax = MIN2(symax, (int32_t)scissor->maxy);
+   if (v->scissor) {
+      sxmin = MAX2(sxmin, (int32_t)v->sc.minx);
+      sxmax = MIN2(sxmax, (int32_t)v->sc.maxx);
+      symin = MAX2(symin, (int32_t)v->sc.miny);
+      symax = MIN2(symax, (int32_t)v->sc.maxy);
    }
-   *xmin = sxmin;
-   *xmax = MAX2(sxmax, sxmin);
-   *ymin = symin;
-   *ymax = MAX2(symax, symin);
+   sxmin = MIN2(sxmin, (int32_t)width);
+   symin = MIN2(symin, (int32_t)height);
+   *scissor_x = RAST_SCISSOR_PACK(sxmin, MAX2(sxmax, sxmin));
+   *scissor_y = RAST_SCISSOR_PACK(symin, MAX2(symax, symin));
 }
 
 /* The software merger's state for one draw: the same values the fixed-function
@@ -801,9 +809,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                const struct vp_rast_state *rs, uint32_t view_index,
                uint32_t draw_id, int32_t first_vertex_param,
                bool sw_tex, bool sw_om, bool sw_raster,
-               float vp_sx, float vp_tx, float vp_sy, float vp_ty,
-               float vp_min_z, float vp_max_z,
-               const struct vp_scissor_rect *scissor,
+               const struct vp_viewports *vps,
                const struct vp_fs_consts *fs_consts,
                const struct vp_fs_consts *vs_consts,
                const struct vp_mrt_params *mrt)
@@ -1029,12 +1035,37 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       arg.num_bins   = num_bins;
       arg.cull_mode  = rs->cull_mode;
       arg.front_face = rs->front_face;
-      arg.vp_sx = vp_sx; arg.vp_tx = vp_tx;      /* app viewport transform (screen = ndc*scale+bias) */
-      arg.vp_sy = vp_sy; arg.vp_ty = vp_ty;      /* negative vp_sy = Vulkan y-flip */
-      arg.vp_minz = vp_min_z; arg.vp_maxz = vp_max_z;
       /* Vulkan clip z spans [0,w] unless VK_EXT_depth_clip_control asks for
        * [-w,w]; the near plane and the depth map both follow it. */
       arg.vp_halfz    = rs->halfz ? 1u : 0u;
+      /* The viewport array setup selects from per primitive: every slot's
+       * transform and the rectangle its primitives are confined to. */
+      setup_vp_slot_t vptab[SETUP_MAX_VIEWPORTS] = {};
+      const uint32_t vp_count = MAX2(MIN2(vps->count, (uint32_t)SETUP_MAX_VIEWPORTS), 1u);
+      for (uint32_t i = 0; i < vp_count; i++) {
+         const struct vp_viewport *v = &vps->vp[i];
+         setup_viewport_t &sv = vptab[i].vp;
+         sv.sx = v->sx; sv.tx = v->tx;
+         sv.sy = v->sy; sv.ty = v->ty;
+         sv.minz = v->min_z; sv.maxz = v->max_z;
+         sv.halfz = arg.vp_halfz;
+         vp_raster_slot_rect(width, height, v, &vptab[i].scissor_x, &vptab[i].scissor_y);
+      }
+      if (!pool->vptab_buf) {
+         VP_CHECK(vx_buffer_create(dev, sizeof(vptab), 0, &pool->vptab_buf),
+                  "vx_buffer_create(viewports)");
+         VP_CHECK(vx_buffer_address(pool->vptab_buf, &pool->vptab_dev),
+                  "vx_buffer_address(viewports)");
+      }
+      VP_CHECK(vx_enqueue_write(q, pool->vptab_buf, 0, vptab,
+                                vp_count * sizeof(setup_vp_slot_t), 0, NULL, NULL),
+               "vx_enqueue_write(viewports)");
+      arg.vp_table_addr = pool->vptab_dev;
+      arg.vp_count  = vp_count;
+      arg.vpi_off   = vp_count > 1 && layout->vpi_off > 0 ? (uint32_t)layout->vpi_off : 0u;
+      arg.layer_off = layout->layer_off > 0 ? (uint32_t)layout->layer_off : 0u;
+      arg.layer_max = vps->layer_max;
+      arg.layer_sel = vps->layer_sel;
       arg.depth_bias  = rs->depth_bias;
       arg.near_clip_off = rs->near_clip_off ? 1u : 0u;
       arg.cull_dist   = layout->cull_count
@@ -1076,13 +1107,26 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       argblk[GFX_FS_ARG_VSREC]   = vs_out_dev;
       argblk[GFX_FS_ARG_VSTRIDE] = layout->stride;
       argblk[GFX_FS_ARG_VIEW] = view_index;
-      argblk[GFX_FS_ARG_ZKILL]   = GFX_FS_ZPAIR(rs->zkill_lo, rs->zkill_hi);
-      argblk[GFX_FS_ARG_ZCLAMP]  = GFX_FS_ZPAIR(rs->zclamp_lo, rs->zclamp_hi);
+      argblk[GFX_FS_ARG_ZKILL]   = GFX_FS_ZPAIR(rs->z.zkill_lo, rs->z.zkill_hi);
+      argblk[GFX_FS_ARG_ZCLAMP]  = GFX_FS_ZPAIR(rs->z.zclamp_lo, rs->z.zclamp_hi);
       {
          uint32_t lo, hi;
-         memcpy(&lo, &rs->zclampf_lo, 4);
-         memcpy(&hi, &rs->zclampf_hi, 4);
+         memcpy(&lo, &rs->z.zclampf_lo, 4);
+         memcpy(&hi, &rs->z.zclampf_hi, 4);
          argblk[GFX_FS_ARG_ZCLAMPF] = GFX_FS_ZPAIR(lo, hi);
+      }
+      if (rs->zslots) {
+         static_assert(sizeof(struct vp_zbounds) == 24, "GFX_FS_ARG_ZTABLE entry");
+         if (!pool->ztab_buf) {
+            VP_CHECK(vx_buffer_create(dev, sizeof(rs->zslot), 0, &pool->ztab_buf),
+                     "vx_buffer_create(depth bounds)");
+            VP_CHECK(vx_buffer_address(pool->ztab_buf, &pool->ztab_dev),
+                     "vx_buffer_address(depth bounds)");
+         }
+         VP_CHECK(vx_enqueue_write(q, pool->ztab_buf, 0, rs->zslot,
+                                   rs->zslots * sizeof(struct vp_zbounds), 0, NULL, NULL),
+                  "vx_enqueue_write(depth bounds)");
+         argblk[GFX_FS_ARG_ZTABLE] = pool->ztab_dev;
       }
       argblk[GFX_FS_ARG_CLIP]    = layout->clip_present
                                  ? GFX_FS_CLIP_PACK(layout->clip_off, layout->clip_count) : 0u;
@@ -1701,11 +1745,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          argblk[4] = nx_sw;
          argblk[5] = num_tiles_sw;
          argblk[6] = SW_TILE_LOG;
-         int32_t sxmin, sxmax, symin, symax;
-         vp_raster_scissor_rect(width, height, vp_sx, vp_tx, vp_sy, vp_ty, scissor,
-                                &sxmin, &sxmax, &symin, &symax);
-         argblk[7] = ((uint64_t)(uint32_t)sxmax << 32) | (uint32_t)sxmin;
-         argblk[8] = ((uint64_t)(uint32_t)symax << 32) | (uint32_t)symin;
+         /* Every primitive record carries its viewport slot's rectangle, which
+          * the walk intersects with this draw-wide one. */
+         argblk[7] = (uint64_t)width << 32;
+         argblk[8] = (uint64_t)height << 32;
       } else {
          /* Grid-less kick: no host fragment grid. The RASTER fragment work
           * distributor (armed below via VX_DCR_RASTER_FRAG_ENTRY/PARAM) injects
@@ -1760,14 +1803,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       DCRW(VX_DCR_RASTER_TILE_COUNT,  num_bins);
       DCRW(VX_DCR_RASTER_PBUF_ADDR,   (uint32_t)(prim_dev / 64));
       DCRW(VX_DCR_RASTER_PBUF_STRIDE, VP_RAST_PRIM_STRIDE);
-      /* Scissor to the viewport's screen rect so an offset/partial viewport
-       * rasters only within its rectangle (the device applies the vp scale/bias
-       * transform, but the coverage walk must be clamped to the vp rect too). */
-      int32_t sxmin, sxmax, symin, symax;
-      vp_raster_scissor_rect(width, height, vp_sx, vp_tx, vp_sy, vp_ty, scissor,
-                             &sxmin, &sxmax, &symin, &symax);
-      DCRW(VX_DCR_RASTER_SCISSOR_X,   ((uint32_t)sxmax << 16) | (uint32_t)sxmin);
-      DCRW(VX_DCR_RASTER_SCISSOR_Y,   ((uint32_t)symax << 16) | (uint32_t)symin);
+      /* The draw-wide rectangle is the render target: each primitive record
+       * narrows it to its viewport slot's rectangle. */
+      DCRW(VX_DCR_RASTER_SCISSOR_X,   RAST_SCISSOR_PACK(0, width));
+      DCRW(VX_DCR_RASTER_SCISSOR_Y,   RAST_SCISSOR_PACK(0, height));
       /* Arm the fragment work distributor: FS entry PC + device args pointer.
        * The RASTER unit injects a fragment warp per covered quad only
        * when FRAG_ENTRY is non-zero — without this the grid-less FS never runs. */

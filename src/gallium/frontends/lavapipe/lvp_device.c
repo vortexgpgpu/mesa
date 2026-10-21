@@ -797,8 +797,6 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
          features->meshShader                  = false;
          features->meshShaderQueries           = false;
          features->multiviewMeshShader         = false;
-         /* Fixed-function raster: single viewport. */
-         features->multiViewport               = false;
          /* No on-device transform feedback / geometry streams. */
          features->transformFeedback           = false;
          features->geometryStreams             = false;

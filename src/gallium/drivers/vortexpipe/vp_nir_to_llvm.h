@@ -37,6 +37,8 @@ struct vp_vs_layout {
    unsigned clip_off, clip_count;
    unsigned cull_off, cull_count;
    int      psize_off;                  /* gl_PointSize's byte offset, -1 if unwritten */
+   int      vpi_off;                    /* gl_ViewportIndex's byte offset, -1 if unwritten */
+   int      layer_off;                  /* gl_Layer's byte offset, -1 if unwritten */
 };
 
 /* Per-unit software-fallback routing (compile-time). When a unit is
@@ -246,8 +248,9 @@ bool vp_nir_to_llvm_vs(struct nir_shader *nir, char **out_ir,
 #define VP_ARG_VS_VIEW   7
 
 /* Byte pitch of one vortex::graphics::rast_prim_t record in the front end's
- * primitive buffer: vec3e_t edges[3] (36B) + rast_attribs_t {z,r,g,b,a,u,v,rhw,
- * w0..w5} (14 planes x 12B = 168B) + facing (4B) + rhw_scale (4B).
+ * primitive buffer: the scissor rectangle (8B) + vec3e_t edges[3] (36B) +
+ * rast_attribs_t {z,r,g,b,a,u,v,rhw,w0..w5} (14 planes x 12B = 168B) + facing
+ * (4B) + rhw_scale (4B).
  *
  * Three consumers index primitive N by it -- the RASTER unit through the
  * PBUF_STRIDE DCR, and the fragment kernel's hardware- and software-raster
@@ -256,7 +259,7 @@ bool vp_nir_to_llvm_vs(struct nir_shader *nir, char **out_ir,
  * correct and makes every later primitive's edges alias the previous record's
  * tail, which drops it from the render with no diagnostic. vp_raster.cpp
  * static_asserts this against the ABI struct. */
-#define VP_RAST_PRIM_STRIDE 212
+#define VP_RAST_PRIM_STRIDE 220
 
 /* A descriptor a compute kernel reaches through set-0's descriptor
  * buffer (constant-buffer index 1):

@@ -1221,6 +1221,11 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          caps->max_local_size = (unsigned)lmem;
    }
 
+   /* maxViewports: the slots the device front end selects from per primitive
+    * by gl_ViewportIndex (setup_vp_slot_t[SETUP_MAX_VIEWPORTS]). */
+   ((struct pipe_caps *)&screen->caps)->max_viewports =
+      MIN2(screen->caps.max_viewports, SETUP_MAX_VIEWPORTS);
+
    /* Tell the lavapipe frontend to leave Vulkan ray queries intact for
     * vortexpipe to lower (vp_nir_lower_ray_tracing_to_rtu) instead of
     * expanding them to a software BVH walk. */
