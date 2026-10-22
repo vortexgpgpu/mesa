@@ -351,6 +351,16 @@ static bool vp_build_tex_pairs(struct pipe_context *pipe, struct vp_context *vp,
 
 static bool vp_render_cond_skips(struct pipe_context *pipe, struct vp_context *vp);
 
+/* How an operation that honours the render condition proceeds. */
+enum vp_cond {
+   VP_COND_RUN,
+   VP_COND_SKIP,
+   VP_COND_DEVICE,   /* run under the predicate the device evaluates */
+};
+static enum vp_cond vp_render_cond_resolve(struct pipe_context *pipe, struct vp_context *vp,
+                                           struct vp_dev_args *pred);
+static bool vp_dev_args_usable(struct pipe_context *pipe, struct vp_context *vp);
+
 static void
 vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 {
@@ -360,7 +370,8 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    enum vp_cpu_reason why = VP_CPU_DEVICE_ERROR;
 
    /* Conditional rendering gates a dispatch as it does a draw. */
-   if (vp_render_cond_skips(pipe, vp))
+   struct vp_dev_args dargs = { 0 };
+   if (vp_render_cond_resolve(pipe, vp, &dargs) == VP_COND_SKIP)
       return;
 
    /* Vortex's CTA dispatcher executes one workgroup as ONE CTA — the
@@ -424,11 +435,23 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    }
 
    /* Indirect dispatch: the workgroup counts are not in info->grid but in a
-    * device buffer at indirect_offset (three uint32 x/y/z). Read them and
-    * dispatch that grid; a zero count is an empty (no-op) dispatch. Without
-    * this the stale info->grid is dispatched (wrong workgroup count). */
+    * buffer at indirect_offset (three uint32 x/y/z). The command processor
+    * reads them from the buffer's device copy when the launch runs, and skips
+    * a zero count there. Only where the device cannot, or the host must count
+    * the invocations for an open query, are they read here instead. */
    uint32_t ind_grid[3];
-   if (info->indirect) {
+   static const uint32_t dev_grid[3] = { 1, 1, 1 };
+   if (info->indirect && vp_dev_args_usable(pipe, vp)) {
+      const uint8_t *base = NULL;
+      uint32_t size = 0;
+      if (vp_resource_host_range(info->indirect, &base, &size) &&
+          (uint64_t)info->indirect_offset + 3 * sizeof(uint32_t) <= size &&
+          vp_dev_args_stage(pipe->screen, vp->dev, base + info->indirect_offset,
+                            3 * sizeof(uint32_t), &dargs.grid_addr))
+         eff_grid = dev_grid;
+   }
+   if (info->indirect && !dargs.grid_addr) {
+      vp->host_dispatch_reads++;
       struct pipe_transfer *ixfer = NULL;
       const uint32_t *counts = (const uint32_t *)pipe_buffer_map_range(
          pipe, info->indirect, info->indirect_offset,
@@ -527,7 +550,7 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
                                    ssbos, num_ssbos,
                                    eff_grid, eff_block, info->grid_base,
                                    cso->lmem_size,
-                                   vps && vps->has_rtu);
+                                   vps && vps->has_rtu, &dargs);
          for (unsigned s = 0; s < VP_MAX_SSBO; s++)
             if (sxfer[s])
                pipe_buffer_unmap(pipe, sxfer[s]);
@@ -545,7 +568,8 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 
    if (ran_on_vortex) {
       vp->launches_device++;
-      if (!vp->queries_disabled)
+      /* A device-evaluated launch runs only while no query counts it. */
+      if (!vp->queries_disabled && !dargs.grid_addr && !dargs.pred_addr)
          vp->host_qc[GFX_QC_CS_INVOCATIONS] += (uint64_t)block_size *
             eff_grid[0] * eff_grid[1] * eff_grid[2];
       vp_dbg("vortexpipe: launch_grid ran on Vortex");
@@ -5555,6 +5579,7 @@ vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso
                  bool indexed, const struct vp_vertex_input *vin, uint64_t index_dev,
                  const struct vp_rast_state *rs, const struct vp_viewports *vports,
                  unsigned vertices, uint64_t assembled, bool xfb_counts,
+                 const struct vp_dev_args *cond,
                  uint8_t *drawn_views, bool *captured, enum vp_cpu_reason *why)
 {
    *drawn_views = 0;
@@ -5582,7 +5607,7 @@ vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso
                           0, NULL, NULL, rs, vmask ? v : 0u, drawid_offset,
                           info->index_size ? draws[0].index_bias : (int32_t)draws[0].start,
                           false, false, false, vports, NULL, &vs_consts, NULL,
-                          xfb_pending ? &xfbp : NULL);
+                          xfb_pending ? &xfbp : NULL, cond);
       if (ok && xfb_pending) {
          vp_xfb_committed(vp, &xfbp);
          xfb_pending = false;
@@ -5620,9 +5645,10 @@ vp_draw_vbo(struct pipe_context *pipe,
    bool xfb_captured = false;
    struct vp_cso     *fs = vp->cur_fs;
 
-   /* The render condition gates every path here; the llvmpipe fallback would
-    * re-test it harmlessly. */
-   if (vp_render_cond_skips(pipe, vp))
+   /* The render condition gates every path here; the llvmpipe fallback
+    * re-tests it itself, so a device-evaluated condition leaves it correct. */
+   struct vp_dev_args cond = { 0 };
+   if (vp_render_cond_resolve(pipe, vp, &cond) == VP_COND_SKIP)
       return;
 
    /* An indirect draw carries its vertex count, instance count and first
@@ -5936,7 +5962,7 @@ vp_draw_vbo(struct pipe_context *pipe,
             drew = vp_draw_vs_batch(pipe, vp, vs, info, drawid_offset, draws, count, indexed,
                                     vs->vs_layout.needs_vertex_input ? &vin : NULL,
                                     index_dev, &rs, &vports, vertices, assembled,
-                                    xfb_counts, &drawn_views, &xfb_captured, &why);
+                                    xfb_counts, &cond, &drawn_views, &xfb_captured, &why);
             /* Views the device finished are not drawn or counted again. */
             if (!drew && drawn_views)
                lp_views = vp->fb_viewmask & ~drawn_views;
@@ -6443,7 +6469,7 @@ vp_draw_vbo(struct pipe_context *pipe,
                                      fs_sw_raster, &vports,
                                      &fs_consts, &vs_consts,
                                      use_mrt ? &mrt : NULL,
-                                     xfb_pending ? &xfbp : NULL);
+                                     xfb_pending ? &xfbp : NULL, &cond);
                if (drew && xfb_pending) {
                   vp_xfb_committed(vp, &xfbp);
                   xfb_pending = false;
@@ -6632,6 +6658,9 @@ vp_context_destroy(struct pipe_context *pipe)
               p_atomic_read(&vp_xfer.finishes) - b->finishes,
               p_atomic_read(&vp_xfer.plane_syncs) - b->plane_syncs);
    }
+   if (attrib)
+      fprintf(stderr, "vortexpipe-hostread: dispatch=%u cond=%u\n",
+              vp->host_dispatch_reads, vp->host_cond_reads);
    /* Every llvmpipe execution this context made, by reason, in one line. */
    if (attrib || (vp_strict_mode() && vp->cpu_reported)) {
       char line[512];
@@ -6785,11 +6814,13 @@ static bool vp_clear_texture_device(struct pipe_context *pipe, struct vp_context
 static bool vp_clear_rt_device(struct pipe_context *pipe, struct vp_context *vp,
                                struct pipe_surface *dst,
                                const union pipe_color_union *color,
-                               unsigned x, unsigned y, unsigned w, unsigned h);
+                               unsigned x, unsigned y, unsigned w, unsigned h,
+                               const struct vp_dev_args *pred);
 static bool vp_clear_zs_device(struct pipe_context *pipe, struct vp_context *vp,
                                struct pipe_surface *dst, unsigned flags,
                                double depth, unsigned stencil,
-                               unsigned x, unsigned y, unsigned w, unsigned h);
+                               unsigned x, unsigned y, unsigned w, unsigned h,
+                               const struct vp_dev_args *pred);
 static bool vp_render_cond_skips(struct pipe_context *pipe, struct vp_context *vp);
 
 static void
@@ -6815,9 +6846,11 @@ vp_clear_render_target(struct pipe_context *pipe, struct pipe_surface *dst,
 {
    struct vp_context *vp = vp_reg_get(pipe);
    vp_cpu_sync(pipe, vp);
-   if (render_condition_enabled && vp_render_cond_skips(pipe, vp))
+   struct vp_dev_args cond = { 0 };
+   if (render_condition_enabled &&
+       vp_render_cond_resolve(pipe, vp, &cond) == VP_COND_SKIP)
       return;
-   if (!vp_clear_rt_device(pipe, vp, dst, color, dstx, dsty, width, height)) {
+   if (!vp_clear_rt_device(pipe, vp, dst, color, dstx, dsty, width, height, &cond)) {
       if (!vp_cpu_work(vp, "clear_render_target", VP_CPU_CLEAR, true)) {
          vp->lp_clear_render_target(pipe, dst, color, dstx, dsty, width, height,
                                     render_condition_enabled);
@@ -6835,10 +6868,12 @@ vp_clear_depth_stencil(struct pipe_context *pipe, struct pipe_surface *dst,
 {
    struct vp_context *vp = vp_reg_get(pipe);
    vp_cpu_sync(pipe, vp);
-   if (render_condition_enabled && vp_render_cond_skips(pipe, vp))
+   struct vp_dev_args cond = { 0 };
+   if (render_condition_enabled &&
+       vp_render_cond_resolve(pipe, vp, &cond) == VP_COND_SKIP)
       return;
    if (!vp_clear_zs_device(pipe, vp, dst, clear_flags, depth, stencil,
-                           dstx, dsty, width, height)) {
+                           dstx, dsty, width, height, &cond)) {
       if (!vp_cpu_work(vp, "clear_depth_stencil", VP_CPU_CLEAR, true)) {
          vp->lp_clear_depth_stencil(pipe, dst, clear_flags, depth, stencil,
                                     dstx, dsty, width, height,
@@ -7005,10 +7040,48 @@ vp_render_cond_skips(struct pipe_context *pipe, struct vp_context *vp)
    }
    if (!vp->render_cond_buf)
       return false;
+   vp->host_cond_reads++;
    uint32_t pred = 0;
    pipe_buffer_read(pipe, vp->render_cond_buf, vp->render_cond_offset,
                     sizeof(pred), &pred);
    return (pred == 0) != vp->render_cond_cond;
+}
+
+/* Can the command processor evaluate a launch's arguments itself? Not while
+ * the host must know the outcome: an open query counts what a launch does on
+ * the host, and stream output advances host-tracked offsets. */
+static bool
+vp_dev_args_usable(struct pipe_context *pipe, struct vp_context *vp)
+{
+   const struct vp_screen *vps = vp_reg_get(pipe->screen);
+   return vp->dev && vps && vps->cp_indirect &&
+          (vp->queries_disabled || vp->n_open_counting_queries == 0) &&
+          !vp_xfb_active(vp);
+}
+
+/* For an operation that honours the render condition. A predicate in memory
+ * is left to the device where it can evaluate it (VP_COND_DEVICE, *pred set):
+ * the operation's device work carries it, and llvmpipe, should the operation
+ * fall back, tests the condition itself. Otherwise it is decided here. */
+static enum vp_cond
+vp_render_cond_resolve(struct pipe_context *pipe, struct vp_context *vp,
+                       struct vp_dev_args *pred)
+{
+   if (!vp->render_cond_query && !vp->render_cond_buf)
+      return VP_COND_RUN;
+   if (!vp->render_cond_query && vp_dev_args_usable(pipe, vp)) {
+      const uint8_t *base = NULL;
+      uint32_t size = 0;
+      if (vp_resource_host_range(vp->render_cond_buf, &base, &size) &&
+          (uint64_t)vp->render_cond_offset + sizeof(uint32_t) <= size &&
+          vp_dev_args_stage(pipe->screen, vp->dev, base + vp->render_cond_offset,
+                            sizeof(uint32_t), &pred->pred_addr)) {
+         /* Run iff the word is non-zero, or iff it is zero when inverted. */
+         pred->pred_inv = vp->render_cond_cond;
+         return VP_COND_DEVICE;
+      }
+   }
+   return vp_render_cond_skips(pipe, vp) ? VP_COND_SKIP : VP_COND_RUN;
 }
 
 /* Fill a box of one level on the device: every texel takes `value` under
@@ -7019,7 +7092,8 @@ static bool
 vp_fill_box_device(struct pipe_context *pipe, struct vp_context *vp,
                    struct pipe_resource *res, unsigned level,
                    const struct pipe_box *box,
-                   const uint32_t value[4], const uint32_t mask[4])
+                   const uint32_t value[4], const uint32_t mask[4],
+                   const struct vp_dev_args *pred)
 {
    struct vp_copy_geom g;
    const unsigned tb = util_format_get_blocksize(res->format);
@@ -7056,7 +7130,7 @@ vp_fill_box_device(struct pipe_context *pipe, struct vp_context *vp,
       clear_arg_t as = a;
       struct vp_span ds;
       vp_span_of(pipe, g.base + s * g.sample_stride + first, span, &ds);
-      ok = vp_raster_clear(vp->dev, vp->raster_pool, &as, &ds);
+      ok = vp_raster_clear(vp->dev, vp->raster_pool, &as, &ds, pred);
    }
    return ok;
 }
@@ -7072,7 +7146,7 @@ vp_clear_texture_device(struct pipe_context *pipe, struct vp_context *vp,
    uint32_t value[4] = { 0 }, mask[4] = { 0 };
    memcpy(value, data, tb);
    memset(mask, 0xff, tb);
-   return vp_fill_box_device(pipe, vp, res, level, box, value, mask);
+   return vp_fill_box_device(pipe, vp, res, level, box, value, mask, NULL);
 }
 
 static bool
@@ -7097,7 +7171,7 @@ vp_clear_buffer_device(struct pipe_context *pipe, struct vp_context *vp,
    memset(a.mask, 0xff, value_size);
    struct vp_span ds;
    vp_span_of(pipe, g.base + offset, size, &ds);
-   return vp_raster_clear(vp->dev, vp->raster_pool, &a, &ds);
+   return vp_raster_clear(vp->dev, vp->raster_pool, &a, &ds, NULL);
 }
 
 /* The box of its level a surface's rectangle covers, every layer (or 3D slice)
@@ -7113,7 +7187,8 @@ vp_surface_box(const struct pipe_surface *s, unsigned x, unsigned y,
 static bool
 vp_clear_rt_device(struct pipe_context *pipe, struct vp_context *vp,
                    struct pipe_surface *dst, const union pipe_color_union *color,
-                   unsigned x, unsigned y, unsigned w, unsigned h)
+                   unsigned x, unsigned y, unsigned w, unsigned h,
+                   const struct vp_dev_args *pred)
 {
    if (!dst || !dst->texture || !color || !w || !h)
       return false;
@@ -7124,7 +7199,7 @@ vp_clear_rt_device(struct pipe_context *pipe, struct vp_context *vp,
    struct pipe_box b;
    vp_surface_box(dst, x, y, w, h, &b);
    return vp_fill_box_device(pipe, vp, dst->texture, dst->u.tex.level, &b,
-                             uc.ui, mask);
+                             uc.ui, mask, pred);
 }
 
 /* The bits of a depth/stencil texel holding its depth (which == 0) or stencil
@@ -7144,7 +7219,8 @@ static bool
 vp_clear_zs_device(struct pipe_context *pipe, struct vp_context *vp,
                    struct pipe_surface *dst, unsigned flags,
                    double depth, unsigned stencil,
-                   unsigned x, unsigned y, unsigned w, unsigned h)
+                   unsigned x, unsigned y, unsigned w, unsigned h,
+                   const struct vp_dev_args *pred)
 {
    if (!dst || !dst->texture || !w || !h ||
        !util_format_is_depth_or_stencil(dst->format))
@@ -7159,7 +7235,7 @@ vp_clear_zs_device(struct pipe_context *pipe, struct vp_context *vp,
    struct pipe_box b;
    vp_surface_box(dst, x, y, w, h, &b);
    return vp_fill_box_device(pipe, vp, dst->texture, dst->u.tex.level, &b,
-                             value, mask);
+                             value, mask, pred);
 }
 
 static void
@@ -7836,7 +7912,8 @@ vp_clear(struct pipe_context *pipe, unsigned buffers,
    struct vp_context *vp = vp_reg_get(pipe);
    vp_cpu_sync(pipe, vp);
    const struct pipe_framebuffer_state *fb = &vp->fb_state;
-   if (vp_render_cond_skips(pipe, vp))
+   struct vp_dev_args cond = { 0 };
+   if (vp_render_cond_resolve(pipe, vp, &cond) == VP_COND_SKIP)
       return;
 
    unsigned x0 = 0, y0 = 0, x1 = fb->width, y1 = fb->height;
@@ -7851,11 +7928,11 @@ vp_clear(struct pipe_context *pipe, unsigned buffers,
       for (unsigned i = 0; ok && i < fb->nr_cbufs; i++) {
          if ((buffers & (PIPE_CLEAR_COLOR0 << i)) && fb->cbufs[i])
             ok = vp_clear_rt_device(pipe, vp, fb->cbufs[i], color,
-                                    x0, y0, x1 - x0, y1 - y0);
+                                    x0, y0, x1 - x0, y1 - y0, &cond);
       }
       if (ok && (buffers & PIPE_CLEAR_DEPTHSTENCIL) && fb->zsbuf)
          ok = vp_clear_zs_device(pipe, vp, fb->zsbuf, buffers & PIPE_CLEAR_DEPTHSTENCIL,
-                                 depth, stencil, x0, y0, x1 - x0, y1 - y0);
+                                 depth, stencil, x0, y0, x1 - x0, y1 - y0, &cond);
    }
    if (!ok) {
       if (!vp_cpu_work(vp, "clear", VP_CPU_CLEAR, true)) {

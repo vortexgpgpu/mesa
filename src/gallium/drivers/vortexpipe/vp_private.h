@@ -88,6 +88,8 @@ struct vp_screen {
                             * lowered to vx_rt_ ops) vs lavapipe's SW BVH
                             * walk. */
    bool     has_zacas;     /* VX_ISA_EXT_ZACAS: compare-and-swap is one AMO. */
+   bool     cp_indirect;   /* VX_CAPS_CP_INDIRECT: the command processor reads
+                            * launch grids and predicates from device memory. */
 
    /* Device buffers that outlive the dispatch that first needed them, keyed by
     * the host allocation they mirror. Without this a resource is allocated,
@@ -983,6 +985,9 @@ struct vp_context {
     * device ran anything: these separate "ran on Vortex" from "ran on the CPU
     * through the llvmpipe fallback", so a run can be shown to be real offload. */
    unsigned launches_device, launches_cpu;
+   /* Launch arguments the host read itself rather than leaving them to the
+    * command processor: indirect dispatch records and render-condition words. */
+   unsigned host_dispatch_reads, host_cond_reads;
    unsigned draws_device, draws_cpu;
    /* Work was handed to llvmpipe that may not have run yet (vp_cpu_sync). */
    bool lp_pending;

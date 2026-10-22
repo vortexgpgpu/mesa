@@ -1313,6 +1313,9 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vps->has_rtu    = (isa & VX_ISA_EXT_RTU)    != 0;
          const bool zacas = (isa & VX_ISA_EXT_ZACAS) != 0;
          vps->has_zacas = zacas;
+         uint64_t cpi = 0;
+         vps->cp_indirect = vx_device_query(vps->dev, VX_CAPS_CP_INDIRECT, &cpi) == VX_SUCCESS
+                         && cpi != 0;
          vp_compile_set_zacas(zacas);
          if (!zacas)
             mesa_logw("vortexpipe: the device has no Zacas; a compare-and-swap run by "

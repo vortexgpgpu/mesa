@@ -458,10 +458,10 @@ vp_span_release(struct vp_span_stage *st)
 }
 
 /* Launch one of the front end's grid-strided kernels over `n` work items and
- * wait for it. */
+ * wait for it. A `pred` makes the launch conditional on a device word. */
 static bool
 vp_raster_run(vx_device_h dev, vx_queue_h q, vx_kernel_h k, const void *arg, size_t arg_size,
-              uint32_t n, const char *what)
+              uint32_t n, const char *what, const struct vp_dev_args *pred = NULL)
 {
    uint32_t gdim[1] = { 1 }, bdim[1] = { 1 };
    if (vx_device_max_occupancy_grid(dev, 1, &n, gdim, bdim) != VX_SUCCESS) {
@@ -476,6 +476,9 @@ vp_raster_run(vx_device_h dev, vx_queue_h q, vx_kernel_h k, const void *arg, siz
    li.ndim         = 1;
    li.grid_dim[0]  = gdim[0];
    li.block_dim[0] = bdim[0];
+   vx_launch_indirect_t ind;
+   if (vp_dev_args_chain(pred, &ind))
+      li.next = &ind;
    vx_command_t cmd{};
    cmd.type = VX_COMMAND_LAUNCH;
    cmd.data.launch = &li;
@@ -553,7 +556,7 @@ done:
 
 extern "C" bool
 vp_raster_clear(vx_device_h dev, struct vp_raster_pool *pool, clear_arg_t *arg,
-                const struct vp_span *dst)
+                const struct vp_span *dst, const struct vp_dev_args *pred)
 {
    if (!pool || !arg || !dst || !arg->w || !arg->h || !arg->d)
       return false;
@@ -568,8 +571,10 @@ vp_raster_clear(vx_device_h dev, struct vp_raster_pool *pool, clear_arg_t *arg,
    if (!vp_span_bind(dev, q, dst, true, &ds))
       goto done;
    arg->dst_addr = ds.dev;
+   /* Predicated off, the span stores back as it was bound: the clear did not
+    * happen. */
    ok = vp_raster_run(dev, q, pool->k_clear, arg, sizeof(*arg), arg->w * arg->h * arg->d,
-                      "clear") &&
+                      "clear", pred) &&
         vp_span_store(q, dst, &ds) &&
         vp_queue_finish(q) == VX_SUCCESS;
 
@@ -837,7 +842,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                const struct vp_fs_consts *fs_consts,
                const struct vp_fs_consts *vs_consts,
                const struct vp_mrt_params *mrt,
-               const struct vp_xfb_params *xfb)
+               const struct vp_xfb_params *xfb,
+               const struct vp_dev_args *pred)
 {
    const bool vs_only = fs_vxbin == NULL;
    /* A draw targeting >1 colour attachment exports once per attachment, and the
@@ -2079,6 +2085,17 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
             for (uint32_t s = 0; s < NSTAGE; ++s) LAUNCH(&li[p * NSTAGE + s]);
             LAUNCH(&fli);
          }
+      }
+
+      /* A device-evaluated predicate leads the bundle and skips all of it. */
+      vx_launch_info_t guard_li;
+      vx_launch_indirect_t guard_x;
+      if (pred && pred->pred_addr) {
+         vp_dev_args_guard(pred, (uint32_t)cmds.size(), &guard_li, &guard_x);
+         vx_command_t g{};
+         g.type = VX_COMMAND_LAUNCH;
+         g.data.launch = &guard_li;
+         cmds.insert(cmds.begin(), g);
       }
 
       /* Submit the whole draw as ONE device-orchestrated command: the CP

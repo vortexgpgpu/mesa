@@ -20,6 +20,7 @@
 
 #include "vortex2.h"
 
+struct vp_dev_args;
 struct pipe_screen;
 #include "VX_types.h"            /* VX_TEX_LOD_MAX */
 #include "vp_nir_to_llvm.h"      /* struct vp_vs_layout */
@@ -420,7 +421,8 @@ bool vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                     const struct vp_fs_consts *fs_consts,
                     const struct vp_fs_consts *vs_consts,
                     const struct vp_mrt_params *mrt,
-                    const struct vp_xfb_params *xfb);
+                    const struct vp_xfb_params *xfb,
+                    const struct vp_dev_args *pred);
 
 struct vp_span;
 
@@ -460,7 +462,7 @@ bool vp_raster_blit_raw(vx_device_h dev, struct vp_raster_pool *pool,
 /* Fill a box on the device (clear_k): every texel of it takes arg->value under
  * arg->mask. arg->dst_addr is filled here. */
 bool vp_raster_clear(vx_device_h dev, struct vp_raster_pool *pool, clear_arg_t *arg,
-                     const struct vp_span *dst);
+                     const struct vp_span *dst, const struct vp_dev_args *pred);
 
 /* Copy a byte range of every texel of a box between two layouts, on the device
  * (texel_copy_k); arg->src_addr and dst_addr are filled here. */

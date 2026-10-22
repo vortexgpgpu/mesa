@@ -168,6 +168,30 @@ bool vp_desc_sideband_upload(vx_device_h dev, vx_queue_h q, const struct vp_tex_
  *
  * Returns true on success.
  */
+/* Launch arguments the command processor reads from device memory when the
+ * launch reaches it, so the host never waits for them: a grid record of three
+ * uint32 workgroup counts, and a uint32 predicate (run iff non-zero, or iff
+ * zero with pred_inv). Zero addresses are absent. A zero workgroup count skips
+ * the launch on the device. */
+struct vp_dev_args {
+   uint64_t grid_addr;
+   uint64_t pred_addr;
+   bool     pred_inv;
+};
+
+/* Bring the device copy of [host, host+bytes) up to date and return its device
+ * address in *out_addr. False when it has none, or none the command processor
+ * can read (it needs 4-byte alignment). */
+bool vp_dev_args_stage(struct pipe_screen *screen, vx_device_h dev,
+                       const void *host, uint32_t bytes, uint64_t *out_addr);
+
+/* Fill `x` from `a` for chaining on a launch. False when `a` asks for nothing. */
+bool vp_dev_args_chain(const struct vp_dev_args *a, vx_launch_indirect_t *x);
+
+/* A command that guards the `count` commands after it with `a`'s predicate. */
+void vp_dev_args_guard(const struct vp_dev_args *a, uint32_t count,
+                       vx_launch_info_t *li, vx_launch_indirect_t *x);
+
 bool vp_launch(struct pipe_screen *screen, vx_device_h dev,
                const void *vxbin, size_t vxbin_size,
                vx_module_h *module_io, vx_kernel_h *kernel_io,
@@ -176,7 +200,8 @@ bool vp_launch(struct pipe_screen *screen, vx_device_h dev,
                const struct vp_ssbo *ssbos, uint32_t num_ssbos,
                const uint32_t grid[3], const uint32_t block[3],
                const uint32_t grid_base[3],
-               uint32_t lmem_size, bool has_rtu);
+               uint32_t lmem_size, bool has_rtu,
+               const struct vp_dev_args *dargs);
 
 /* The vertex-buffer geometry feeding a VS kernel: the distinct vertex-buffer
  * resources the draw binds, plus the per-attribute layout. Each attribute may

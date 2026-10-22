@@ -1334,6 +1334,61 @@ vp_bda_release(struct vp_bda *b)
 }
 
 bool
+vp_dev_args_stage(struct pipe_screen *screen, vx_device_h dev,
+                  const void *host, uint32_t bytes, uint64_t *out_addr)
+{
+   bool ok = false;
+   vx_queue_h q = NULL;
+   vx_buffer_h buf = NULL;
+   uint32_t off = 0;
+   *out_addr = 0;
+   const uint64_t addr = vp_screen_resident_addr(screen, host, bytes, &buf, &off);
+   if (!addr || (addr & 3u))
+      return false;
+   VP_CHECK(vx_queue_create(dev, NULL, &q), "vx_queue_create(dev args)");
+   if (!vp_screen_resident_upload(screen, q, host, bytes))
+      goto done;
+   VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(dev args)");
+   *out_addr = addr;
+   ok = true;
+done:
+   if (q)
+      vx_queue_release(q);
+   return ok;
+}
+
+bool
+vp_dev_args_chain(const struct vp_dev_args *a, vx_launch_indirect_t *x)
+{
+   if (!a || (!a->grid_addr && !a->pred_addr))
+      return false;
+   memset(x, 0, sizeof(*x));
+   x->struct_size   = sizeof(*x);
+   x->type          = VX_STRUCT_TYPE_LAUNCH_INDIRECT;
+   x->record_addr   = a->grid_addr;
+   x->grid_word[0]  = 0;
+   x->grid_word[1]  = 1;
+   x->grid_word[2]  = 2;
+   x->pred_addr     = a->pred_addr;
+   x->pred_ref      = 0;
+   x->flags         = (a->pred_addr && a->pred_inv) ? VX_INDIRECT_PRED_INVERT : 0u;
+   return true;
+}
+
+void
+vp_dev_args_guard(const struct vp_dev_args *a, uint32_t count,
+                  vx_launch_info_t *li, vx_launch_indirect_t *x)
+{
+   struct vp_dev_args p = { .pred_addr = a->pred_addr, .pred_inv = a->pred_inv };
+   memset(li, 0, sizeof(*li));
+   li->struct_size = sizeof(*li);
+   vp_dev_args_chain(&p, x);
+   x->flags     |= VX_INDIRECT_NO_LAUNCH;
+   x->skip_count = count;
+   li->next = x;
+}
+
+bool
 vp_launch(struct pipe_screen *screen, vx_device_h dev,
           const void *vxbin, size_t vxbin_size,
           vx_module_h *module_io, vx_kernel_h *kernel_io,
@@ -1342,7 +1397,8 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
           const struct vp_ssbo *ssbos, uint32_t num_ssbos,
           const uint32_t grid[3], const uint32_t block[3],
           const uint32_t grid_base[3],
-          uint32_t lmem_size, bool has_rtu)
+          uint32_t lmem_size, bool has_rtu,
+          const struct vp_dev_args *dargs)
 {
    bool ok = false;
    vx_queue_h  q    = NULL;
@@ -1618,8 +1674,9 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       argblk[VP_ARG_SSBO_BASE + slot] = sdev;
    }
 
-   /* dispatch */
-   uint32_t ndim = (grid[2] > 1 || block[2] > 1) ? 3
+   /* dispatch: a device-sourced grid spans all three dimensions */
+   const bool dev_grid = dargs && dargs->grid_addr;
+   uint32_t ndim = (dev_grid || grid[2] > 1 || block[2] > 1) ? 3
                  : (grid[1] > 1 || block[1] > 1) ? 2 : 1;
    vx_launch_info_t li = {
       .struct_size = sizeof(li), .next = NULL,
@@ -1630,6 +1687,9 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       .block_dim = { block[0], block[1], block[2] },
       .lmem_size = lmem_size,
    };
+   vx_launch_indirect_t ind;
+   if (vp_dev_args_chain(dargs, &ind))
+      li.next = &ind;
    VP_CHECK(vx_enqueue_launch(q, &li, 0, NULL, NULL), "vx_enqueue_launch");
 
    /* copy every written buffer back into its host backing */
