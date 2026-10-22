@@ -881,6 +881,58 @@ emit_vx_barrier(struct vp_tr *t)
                             LLVMCreateEnumAttribute(t->ctx, conv, 0));
 }
 
+/* vx_wsync (custom-0, funct3=7): the warp waits until its earlier instructions
+ * retire, so its loads and atomics have completed. */
+static void
+emit_vx_wsync(struct vp_tr *t)
+{
+   char s[40];
+   int n = snprintf(s, sizeof s, ".insn r %u, 7, 0, x0, x0, x0", VP_RISCV_CUSTOM0);
+   LLVMTypeRef fnty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), NULL, 0, false);
+   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, (size_t)n, "", 0,
+                                      /*HasSideEffects*/ true,
+                                      /*IsAlignStack*/ false,
+                                      LLVMInlineAsmDialectATT,
+                                      /*CanThrow*/ false);
+   LLVMBuildCall2(t->b, fnty, ia, NULL, 0, "");
+}
+
+/* A NIR barrier, mapped by what it orders.
+ *
+ * Global memory (buffers, images, device addresses) is reached through the
+ * core's write-through L1, which other cores do not keep coherent, so ordering
+ * it needs the device fence: the RISC-V fence waits for the warp's accesses,
+ * drains the core's stores to the device's coherence point and drops the
+ * L1's lines.
+ * Shared memory is local to the core and needs none of that: a workgroup
+ * execution barrier already waits for the warp's memory accesses, and alone a
+ * shared-memory barrier only has to wait for the warp's own loads and atomics
+ * (an atomic whose result is unused is not scoreboard-tracked).
+ *
+ * A subgroup is one warp, whose active lanes run in lockstep, so a subgroup
+ * execution barrier synchronizes nothing; the workgroup barrier must not
+ * stand in for it, as a warp whose lanes all returned would never arrive. */
+static void
+emit_barrier(struct vp_tr *t, nir_intrinsic_instr *in)
+{
+   const mesa_scope exec_scope = nir_intrinsic_execution_scope(in);
+   const mesa_scope mem_scope  = nir_intrinsic_memory_scope(in);
+   const nir_variable_mode modes = nir_intrinsic_memory_modes(in);
+   const bool cta_exec = exec_scope >= SCOPE_WORKGROUP;
+   bool global_fence = false, local_wait = false;
+   if (mem_scope > SCOPE_INVOCATION) {
+      global_fence = (modes & ~nir_var_mem_shared) != 0;
+      local_wait   = !global_fence && (modes & nir_var_mem_shared) && !cta_exec;
+   }
+   if (global_fence)
+      LLVMBuildFence(t->b, LLVMAtomicOrderingSequentiallyConsistent,
+                     /*singleThread*/ false, "");
+   else if (local_wait)
+      emit_vx_wsync(t);
+   if (cta_exec)
+      emit_vx_barrier(t);
+}
+
 /* The address of input `loc`'s attribute for this invocation, from its
  * attribute-table entry (VP_ATTR_ENTRY_WORDS). An index at or past the entry's
  * limit lies (at least partly) outside its buffer: *oob is set and the address
@@ -3538,19 +3590,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    case nir_intrinsic_load_local_invocation_index:
       ssa_set(t, in->def.index, 0, emit_local_invocation_index(t));
       break;
-   /* workgroup barrier. The memory-scoped form must drain this thread's
-    * outstanding memory ops before proceeding: a shared/global atomic whose
-    * result is discarded is not scoreboard-tracked, so without a fence a later
-    * access to the same location can issue while the atomic is still in flight
-    * (observed: atomicAdd then a barrier then atomicExchange reordering). A real
-    * RISC-V fence maps to the LSU FENCE, which stalls the warp until its pending
-    * requests retire. The execution-scoped form additionally syncs CTA warps. */
    case nir_intrinsic_barrier:
-      if (nir_intrinsic_memory_scope(in) != SCOPE_NONE)
-         LLVMBuildFence(t->b, LLVMAtomicOrderingSequentiallyConsistent,
-                        /*singleThread*/ false, "");
-      if (nir_intrinsic_execution_scope(in) != SCOPE_NONE)
-         emit_vx_barrier(t);
+      emit_barrier(t, in);
       break;
    /* deref load/store: the deref operand is an iptr byte address; each
     * component is a separate scalar load/store, width from bit size. */
