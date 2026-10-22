@@ -3,10 +3,10 @@
 // Single translation unit that materialises the front-end kernel entries
 // (setup_k stages 0-2, binning_k stages 3-8) for vortexpipe to launch in place
 // of the host graphics::Binning(), plus the pass-end multisample resolve, the
-// image blits, the masked texel fill and the texel copy. The logic lives in
-// gfx_frontend_k.h, gfx_resolve_k.h, gfx_blit_k.h, gfx_clear_k.h and
-// gfx_copy_k.h; this file is the compile unit the Vortex kernel toolchain turns
-// into a .vxbin (see Makefile).
+// image blits, the masked texel fill, the texel copy and the TEX unit's texture
+// pack. The logic lives in gfx_frontend_k.h, gfx_resolve_k.h, gfx_blit_k.h,
+// gfx_clear_k.h, gfx_copy_k.h and gfx_tex_pack_k.h; this file is the compile
+// unit the Vortex kernel toolchain turns into a .vxbin (see Makefile).
 // Device-only (pulls vx_spawn2.h via those headers).
 //
 // The resolve and the blit ride in this module rather than ones of their own because
@@ -19,3 +19,4 @@
 #include "gfx_blit_k.h"
 #include "gfx_clear_k.h"
 #include "gfx_copy_k.h"
+#include "gfx_tex_pack_k.h"

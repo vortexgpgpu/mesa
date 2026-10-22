@@ -108,6 +108,8 @@ struct vp_bda {
    struct vp_mem_range *mem;
    vx_buffer_h         *res;
    uint32_t            *off;
+   /* Per range: imported, so a store needs no carrying back. */
+   bool                *shared;
 };
 
 /* Make every mapped device-memory allocation resident, enqueue its upload and
@@ -122,6 +124,10 @@ bool vp_bda_enqueue_readback(vx_queue_h q, struct vp_bda *b);
 /* After that finish: carry every range a shader stored to back to its host
  * mapping, which is what the buffer device address names. */
 bool vp_bda_writeback(vx_queue_h q, struct vp_bda *b);
+
+/* After that finish: mark stale every copy built from a range a shader stored
+ * to, as its stores flagged it in the table. */
+void vp_bda_written(struct pipe_screen *screen, const struct vp_bda *b);
 
 void vp_bda_release(struct vp_bda *b);
 

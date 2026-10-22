@@ -83,13 +83,12 @@ struct vp_viewport {
 };
 
 /* A draw's viewport array, as many slots as its primitives may select by
- * gl_ViewportIndex (one when the vertex shader does not write it), and the
- * framebuffer layer a layered draw renders in this replay: a primitive whose
- * gl_Layer, clamped to layer_max, is not layer_sel is skipped. */
+ * gl_ViewportIndex (one when the vertex shader does not write it), and the last
+ * framebuffer layer, which a primitive's gl_Layer is clamped to. */
 struct vp_viewports {
    uint32_t count;
    struct vp_viewport vp[SETUP_MAX_VIEWPORTS];
-   uint32_t layer_sel, layer_max;
+   uint32_t layer_max;
 };
 
 /* Persistent front-end working set: the binning pipeline's resident
@@ -175,9 +174,20 @@ vp_om_ff_int_writemask(uint32_t f, uint32_t m)
  * state, translated to the Vortex OM encoding (see vp_context.c). */
 struct vp_om_params {
    /* Samples per pixel for the pass. 1 keeps every multisample path out of the
-    * way; above 1 the resident colour and depth planes carry that many samples
-    * per pixel and the merger addresses them contiguously within a row. */
+    * way; above 1 each attachment holds one image per sample, its sample stride
+    * apart. */
    uint32_t samples;
+   /* The colour and depth/stencil attachments as the merger addresses them:
+    * bytes per row, and bytes between sample images. */
+   uint32_t color_pitch, color_sample_stride;
+   uint32_t depth_pitch, depth_sample_stride;
+   /* A layered draw (layers > 1) renders every layer in one pass: bytes
+    * between each attachment's layers for the software merger, and the rows
+    * one layer spans on the fixed-function merger, which sees the layers
+    * stacked as one tall target (GFX_FS_ARG_LAYER_ROWS). */
+   uint32_t layers;
+   uint32_t color_layer_stride, depth_layer_stride;
+   uint32_t layer_rows;
    bool     depth_test;
    uint32_t depth_func;     /* VX_OM_DEPTH_FUNC_* */
    bool     depth_write;
@@ -203,9 +213,9 @@ struct vp_om_params {
    uint32_t color_format;   /* VX_OM_COLOR_FORMAT_* */
    uint32_t color_bpp;      /* bytes per colour texel */
    bool     earlyz_safe;    /* the rasterizer may cull provably-occluded quads */
-   /* The resident depth plane: VX_OM_DEPTH_FORMAT_D24S8 (the packed word every
-    * unorm and stencil format rides), _D32F (ordered float keys) or _D32FS8
-    * (the key, then the stencil word). */
+   /* The depth/stencil attachment's VX_OM_DEPTH_FORMAT_*, stored as the API
+    * defines it: D24S8 (Z24_UNORM_S8_UINT and X8_D24), D16, D32F, D32FS8 or
+    * S8. */
    uint32_t depth_format;
    /* The shader declares early fragment tests: the depth/stencil state above is
     * tested by its wrapper ahead of the shader, not by the merger. */
@@ -213,14 +223,6 @@ struct vp_om_params {
    /* The stencil reference is each fragment's export, not stencil_ref. */
    bool     stencil_export;
 };
-
-/* Bytes of one resident depth/stencil texel: a D32F_S8 texel is the key and
- * then the stencil word; every other plane is one word. */
-static inline uint32_t
-vp_om_depth_texel_bytes(uint32_t depth_format)
-{
-   return depth_format == VX_OM_DEPTH_FORMAT_D32FS8 ? 8u : 4u;
-}
 
 /* The fragment stage's depth bounds for one viewport (GFX_FS_ARG_ZKILL, _ZCLAMP,
  * _ZCLAMPF; one GFX_FS_ARG_ZTABLE entry): raw depth-plane bounds in window z
@@ -267,6 +269,8 @@ struct vp_mrt_params {
    uint32_t num_color;                       /* colour attachments (>1 => MRT) */
    uint64_t color_dev[GFX_OM_MAX_RT];        /* per-attachment device base */
    uint32_t pitch[GFX_OM_MAX_RT];            /* per-attachment row stride (bytes) */
+   uint32_t sample_stride[GFX_OM_MAX_RT];    /* bytes between its sample images */
+   uint32_t layer_stride[GFX_OM_MAX_RT];     /* bytes between its layers */
    uint32_t blend_mode[GFX_OM_MAX_RT];       /* VX_DCR_OM_BLEND_MODE packed word */
    uint32_t blend_func[GFX_OM_MAX_RT];       /* VX_DCR_OM_BLEND_FUNC packed word */
    uint32_t colormask[GFX_OM_MAX_RT];        /* VX_DCR_OM_CBUF_WRITEMASK (RGBA) */
@@ -297,7 +301,8 @@ struct vp_tex_params {
    uint32_t    compare_func;  /* shadow compare op (VX_OM_DEPTH_FUNC_*); 0 => none */
    uint32_t    format;      /* VX_TEX_FORMAT_* (depth formats for shadow); 0 => A8R8G8B8 */
    uint32_t    swizzle;     /* view component map: r|g<<3|b<<6|a<<9 (0..3=RGBA, 4=0, 5=1) */
-   uint32_t    layer_stride; /* bytes per array layer (sampler2DArray); 0 => single 2D */
+   uint32_t    row_pitch[VX_TEX_LOD_MAX + 1];   /* per-LOD bytes between rows (or block rows) */
+   uint32_t    slice_pitch[VX_TEX_LOD_MAX + 1]; /* per-LOD bytes between layers / 3D slices */
    uint32_t    min_lod;     /* sampler LOD clamp lower bound, Q(VX_TEX_LOD_FRAC_BITS) */
    uint32_t    max_lod;     /* sampler LOD clamp upper bound, Q(VX_TEX_LOD_FRAC_BITS) */
    int32_t     lod_bias;    /* sampler LOD bias, signed Q(VX_TEX_LOD_FRAC_BITS) */
@@ -417,49 +422,64 @@ bool vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                     const struct vp_mrt_params *mrt,
                     const struct vp_xfb_params *xfb);
 
-/* Fold a multisample pass's sample-interleaved colour plane into a dense
- * single-sample one, on the device. Runs at pass end, after the last draw. */
+struct vp_span;
+
+/* Fold a multisample image -- one image per sample, `src_sample_stride` bytes
+ * apart -- into the single-sample box `dst`, on the device. */
 bool vp_raster_resolve_msaa(vx_device_h dev, struct vp_raster_pool *pool,
-                            vx_buffer_h src, vx_buffer_h dst,
-                            uint32_t width, uint32_t height,
+                            uint64_t src_dev, uint32_t src_pitch,
+                            uint32_t src_sample_stride, const struct vp_span *dst,
+                            uint32_t dst_pitch, uint32_t width, uint32_t height,
                             uint32_t samples, uint32_t color_format);
 
+/* A byte range of resource memory a device transfer reads or writes. In device
+ * memory -- an imported allocation -- it is `buf` at `off`; otherwise `buf` is
+ * NULL and the transfer stages `host` through a device buffer of its own: in,
+ * and for a destination back out, since the transfer may leave bytes of the
+ * range untouched. */
+struct vp_span {
+   vx_buffer_h buf;
+   uint32_t    off;
+   void       *host;
+   uint32_t    bytes;
+};
+
 /* Blit one source level into a destination box, on the device. `ts` describes
- * the resident source level; `arg` carries the box mapping and destination format
- * (its addresses are filled here). `dst` is the box's staging plane, host-side:
- * its contents go to the device first, so a masked write keeps the channels it
- * does not write, and come back with the result. */
+ * the source level; `arg` carries the box mapping, the destination format and
+ * pitch (its addresses are filled here); `dst` is the box from its first texel. */
 bool vp_raster_blit(vx_device_h dev, struct vp_raster_pool *pool,
                     const gfx_sw_texstate_t *ts, blit_arg_t *arg,
-                    void *dst, uint32_t dst_bytes);
+                    const struct vp_span *dst);
 
-/* Raw nearest blit of one source slice into a destination staging plane, on the
- * device (blit_raw_k). Both host copies are staged in and the plane comes back;
- * arg->src_addr and arg->dst_addr are filled here. */
+/* Raw nearest blit of one source slice into a destination box, on the device
+ * (blit_raw_k); arg->src_addr and arg->dst_addr are filled here. */
 bool vp_raster_blit_raw(vx_device_h dev, struct vp_raster_pool *pool,
-                        blit_raw_arg_t *arg, const void *src, uint32_t src_bytes,
-                        void *dst, uint32_t dst_bytes);
+                        blit_raw_arg_t *arg, const struct vp_span *src,
+                        const struct vp_span *dst);
 
-/* Fill a box of a host staging span on the device (clear_k): the span goes to the
- * device, every texel of the box takes arg->value under arg->mask, and the span
- * comes back. arg->dst_addr is filled here. */
+/* Fill a box on the device (clear_k): every texel of it takes arg->value under
+ * arg->mask. arg->dst_addr is filled here. */
 bool vp_raster_clear(vx_device_h dev, struct vp_raster_pool *pool, clear_arg_t *arg,
-                     void *span, uint32_t span_bytes);
+                     const struct vp_span *dst);
 
-/* Copy a byte range of every texel of a box between two host spans of
- * different texel layouts, on the device (texel_copy_k). Both spans are staged
- * in and the destination comes back; arg->src_addr and dst_addr are filled here. */
+/* Copy a byte range of every texel of a box between two layouts, on the device
+ * (texel_copy_k); arg->src_addr and dst_addr are filled here. */
 bool vp_raster_texel_copy(vx_device_h dev, struct vp_raster_pool *pool,
-                          texel_copy_arg_t *arg, const void *src, uint32_t src_bytes,
-                          void *dst, uint32_t dst_bytes);
+                          texel_copy_arg_t *arg, const struct vp_span *src,
+                          const struct vp_span *dst);
 
-/* A strided copy run by the device's DMA engine. Both host spans are staged in
- * -- the destination too, since the rect leaves the bytes between its rows
- * untouched -- copied on the device, and the destination span read back, so the
- * host bytes stay authoritative. `rect` is relative to the spans: its buffer_*
- * fields describe `dst`, its host_* fields `src`. */
-bool vp_dev_copy_rect(vx_device_h dev, const void *src, uint32_t src_span,
-                      void *dst, uint32_t dst_span, const vx_rect_info_t *rect);
+/* Build the TEX unit's packed A8R8G8B8 copy of a texture on the device
+ * (tex_pack_k): `ts` describes the source where it lives, `arg` the packed chain
+ * at arg->dst_addr (arg->texstate_addr is filled here), `texels` the texels it
+ * holds. Returns once the pack is complete. */
+bool vp_raster_tex_pack(vx_device_h dev, struct vp_raster_pool *pool,
+                        const gfx_sw_texstate_t *ts, tex_pack_arg_t *arg,
+                        uint32_t texels);
+
+/* A strided copy run by the device's DMA engine. `rect` is relative to the
+ * spans: its buffer_* fields describe `dst`, its host_* fields `src`. */
+bool vp_dev_copy_rect(vx_device_h dev, const struct vp_span *src,
+                      const struct vp_span *dst, const vx_rect_info_t *rect);
 
 #ifdef __cplusplus
 }

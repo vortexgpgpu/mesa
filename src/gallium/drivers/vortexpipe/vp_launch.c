@@ -1102,7 +1102,8 @@ vp_bda_begin(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
       b->mem = calloc((size_t)n, sizeof *b->mem);
       b->res = calloc((size_t)n, sizeof *b->res);
       b->off = calloc((size_t)n, sizeof *b->off);
-      if (!b->mem || !b->res || !b->off ||
+      b->shared = calloc((size_t)n, sizeof *b->shared);
+      if (!b->mem || !b->res || !b->off || !b->shared ||
           vp_screen_mem_ranges(screen, b->mem, (unsigned)n) != n) {
          mesa_loge("vortexpipe: launch: device-address table OOM");
          return false;
@@ -1130,6 +1131,7 @@ vp_bda_begin(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
       }
       if (!vp_screen_resident_upload(screen, q, b->mem[k].host, b->mem[k].size))
          goto done;
+      b->shared[k] = vp_screen_resident_shared(screen, b->mem[k].host, b->mem[k].size);
       r[k].host_lo = (uint64_t)(uintptr_t)b->mem[k].host;
       r[k].host_hi = r[k].host_lo + b->mem[k].size;
       r[k].dev_lo  = dev_addr;
@@ -1148,6 +1150,8 @@ done:
 bool
 vp_bda_enqueue_readback(vx_queue_h q, struct vp_bda *b)
 {
+   /* The table's marks say which ranges a shader stored to: a mirrored one
+    * comes home, and copies built from any of them go stale. */
    if (!b->count)
       return true;
    VP_CHECK(vx_enqueue_read(q, b->tab, b->buf, 0, b->bytes, 0, NULL, NULL),
@@ -1157,6 +1161,19 @@ done:
    return false;
 }
 
+void
+vp_bda_written(struct pipe_screen *screen, const struct vp_bda *b)
+{
+   if (!b->count)
+      return;
+   const struct vp_bda_range *r =
+      (const struct vp_bda_range *)(b->tab + sizeof(struct vp_bda_table));
+   for (uint32_t k = 0; k < b->count; k++) {
+      if (r[k].dirty)
+         vp_screen_tex_mirror_stale(screen, b->mem[k].host, b->mem[k].size);
+   }
+}
+
 bool
 vp_bda_writeback(vx_queue_h q, struct vp_bda *b)
 {
@@ -1164,15 +1181,16 @@ vp_bda_writeback(vx_queue_h q, struct vp_bda *b)
       (const struct vp_bda_range *)(b->tab + sizeof(struct vp_bda_table));
    bool any = false;
    for (uint32_t k = 0; k < b->count; k++) {
-      if (!r[k].dirty)
+      if (b->shared[k] || !r[k].dirty)
          continue;
       VP_CHECK(vx_enqueue_read(q, (void *)(uintptr_t)b->mem[k].host, b->res[k],
                                b->off[k], b->mem[k].size, 0, NULL, NULL),
                "vx_enqueue_read(device-address range)");
+      VP_XFER_ADD(down_bytes, b->mem[k].size);
       any = true;
    }
    if (any)
-      VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(bda)");
+      VP_CHECK(vp_queue_finish(q), "vx_queue_finish(bda)");
    return true;
 done:
    return false;
@@ -1311,6 +1329,7 @@ vp_bda_release(struct vp_bda *b)
    free(b->mem);
    free(b->res);
    free(b->off);
+   free(b->shared);
    memset(b, 0, sizeof(*b));
 }
 
@@ -1343,6 +1362,10 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
    vx_buffer_h res[VP_MAX_DESCS]      = { 0 };  /* borrowed resident buffer    */
    uint32_t    res_off[VP_MAX_DESCS]  = { 0 };  /* range's offset within it    */
    void       *res_host[VP_MAX_DESCS] = { 0 };  /* its host backing            */
+   /* Every range the kernel may store to, imported or not: copies built from
+    * those bytes go stale with the dispatch. */
+   const void *wr_host[VP_MAX_DESCS] = { 0 };
+   uint32_t    wr_bytes[VP_MAX_DESCS] = { 0 };
    uint32_t    res_bytes[VP_MAX_DESCS]= { 0 };
    vx_buffer_h sres[VP_MAX_SSBO]      = { 0 };  /* per-slot raw-SSBO device buffer */
    vx_buffer_h sbt_res[VP_MAX_SSBO * 4] = { 0 }; /* relocated SBT shader-record buffers */
@@ -1425,11 +1448,11 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       }
 
       if (descs[i].kind == VP_DESC_IMAGE) {
-         /* Storage image: copy the host backing to device memory and rewrite
-          * lp_jit_image.base, mirroring the buffer path. Upload + readback is
-          * the correct full-duplex treatment for an accumulation image, which
-          * is both read and written each frame; an image the shader only loads
-          * is uploaded and released without the readback. */
+         /* Storage image: rewrite lp_jit_image.base to the image's device
+          * address, as the buffer path does -- the image itself when its
+          * allocation is imported, else its resident copy, brought up to date
+          * first and, when the shader may store to it, read back after the
+          * dispatch. */
          uint64_t host_base = 0;
          memcpy(&host_base, slot + VP_JIT_IMG_BASE, sizeof host_base);
          uint32_t isize = vp_desc_image_bytes(slot);
@@ -1447,6 +1470,10 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
             goto done;
          memcpy(slot + VP_JIT_IMG_BASE, &dev_addr, sizeof dev_addr);
          if (descs[i].writable) {
+            wr_host[i]  = img_upload;
+            wr_bytes[i] = isize;
+         }
+         if (descs[i].writable && !vp_screen_resident_shared(screen, img_upload, isize)) {
             res_host[i]  = (void *)(uintptr_t)host_base;
             res_bytes[i] = isize;
          }
@@ -1473,10 +1500,16 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       if (!vp_screen_resident_upload(screen, q, (const void *)(uintptr_t)host_ptr, size))
          goto done;
       memcpy(slot + VP_JIT_BUF_PTR, &dev_addr, sizeof dev_addr);
+      if (descs[i].writable) {
+         wr_host[i]  = (const void *)(uintptr_t)host_ptr;
+         wr_bytes[i] = size;
+      }
       /* Only a descriptor the shader stores to needs its device copy brought
        * back. A UBO cannot be written at all, and an SSBO this shader only
-       * loads returns exactly the bytes that were just uploaded. */
-      if (descs[i].writable) {
+       * loads returns exactly the bytes that were just uploaded; an imported
+       * one has no separate copy. */
+      if (descs[i].writable &&
+          !vp_screen_resident_shared(screen, (const void *)(uintptr_t)host_ptr, size)) {
          res_host[i]  = (void *)(uintptr_t)host_ptr;
          res_bytes[i] = size;
       }
@@ -1605,14 +1638,20 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
          continue;
       VP_CHECK(vx_enqueue_read(q, res_host[i], res[i], res_off[i], res_bytes[i],
                                0, NULL, NULL), "vx_enqueue_read(resource)");
+      VP_XFER_ADD(down_bytes, res_bytes[i]);
    }
    if (!vp_bda_enqueue_readback(q, &bda))
       goto done;
-   VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish");
+   VP_CHECK(vp_queue_finish(q), "vx_queue_finish");
 
    /* Carry back every device-address range the kernel stored to. */
    if (!vp_bda_writeback(q, &bda))
       goto done;
+   for (uint32_t i = 0; i < num_descs; i++) {
+      if (wr_host[i])
+         vp_screen_tex_mirror_stale(screen, wr_host[i], wr_bytes[i]);
+   }
+   vp_bda_written(screen, &bda);
 
    ok = true;
 
@@ -1833,7 +1872,7 @@ vp_launch_vs(struct pipe_screen *screen, vx_device_h dev,
       .lmem_size = 0,
    };
    VP_CHECK(vx_enqueue_launch(q, &li, 0, NULL, NULL), "vx_enqueue_launch");
-   VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish");
+   VP_CHECK(vp_queue_finish(q), "vx_queue_finish");
 
    /* leave the transformed vertices resident; the caller consumes them
     * on-device (setup_k) or reads them back only on the fallback path. */
@@ -1865,7 +1904,8 @@ vp_buffer_readback(vx_device_h dev, vx_buffer_h buf, void *host, uint32_t bytes)
    VP_CHECK(vx_queue_create(dev, &qi, &q), "vx_queue_create");
    VP_CHECK(vx_enqueue_read(q, host, buf, 0, bytes, 0, NULL, NULL),
             "vx_enqueue_read");
-   VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish");
+   VP_CHECK(vp_queue_finish(q), "vx_queue_finish");
+   VP_XFER_ADD(down_bytes, bytes);
    ok = true;
 done:
    if (q) vx_queue_release(q);

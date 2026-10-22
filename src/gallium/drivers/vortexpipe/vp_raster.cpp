@@ -138,7 +138,8 @@ vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev, const struct vp_tex_pa
    ts->format = tex->format ? tex->format : VX_TEX_FORMAT_A8R8G8B8;
    ts->compare_func = tex->compare_func;
    ts->swizzle = tex->swizzle;
-   ts->layer_stride = tex->layer_stride;
+   memcpy(ts->row_pitch, tex->row_pitch, sizeof ts->row_pitch);
+   memcpy(ts->slice_pitch, tex->slice_pitch, sizeof ts->slice_pitch);
    ts->samples  = tex->samples;
    ts->sample_stride = tex->sample_stride;
    ts->min_lod  = tex->min_lod;
@@ -190,7 +191,8 @@ struct vp_raster_pool {
    uint32_t    cap_T;
    /* The device's shared front end (vp_frontend_get); borrowed, not owned. */
    vx_module_h fe_module;
-   vx_kernel_h k_setup, k_binning, k_resolve, k_blit, k_blit_raw, k_clear, k_texel_copy;
+   vx_kernel_h k_setup, k_binning, k_resolve, k_blit, k_blit_raw, k_clear, k_texel_copy,
+               k_tex_pack;
    /* SW sampler / output-merger: small resident descriptors the FS reads
     * (tex via arg[1], om via arg[2]) when the unit is routed to software;
     * created once, rewritten per draw. */
@@ -240,11 +242,11 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
  * eviction: it stays resident until the device goes away. */
 enum vp_frontend_kernel {
    VP_FE_SETUP, VP_FE_BINNING, VP_FE_RESOLVE, VP_FE_BLIT, VP_FE_BLIT_RAW, VP_FE_CLEAR,
-   VP_FE_TEXEL_COPY, VP_FE_COUNT,
+   VP_FE_TEXEL_COPY, VP_FE_TEX_PACK, VP_FE_COUNT,
 };
 static const char *const vp_frontend_kernels[VP_FE_COUNT] = {
    "setup_k", "binning_k", "msaa_resolve_k", "blit_k", "blit_raw_k", "clear_k",
-   "texel_copy_k",
+   "texel_copy_k", "tex_pack_k",
 };
 struct vp_frontend {
    vx_device_h dev;
@@ -329,6 +331,7 @@ vp_pool_module(vx_device_h dev, struct vp_raster_pool *pool)
    pool->k_blit_raw   = f.k[VP_FE_BLIT_RAW];
    pool->k_clear      = f.k[VP_FE_CLEAR];
    pool->k_texel_copy = f.k[VP_FE_TEXEL_COPY];
+   pool->k_tex_pack   = f.k[VP_FE_TEX_PACK];
    pool->fe_module    = f.module;
    return true;
 }
@@ -401,57 +404,118 @@ vp_pool_ensure(vx_device_h dev, struct vp_raster_pool *pool,
    return true;
 }
 
+/* A span's device address for one transfer on `q`. Device memory is used where
+ * it is; host memory goes through a device buffer of its own, loaded first when
+ * `load` asks for it. */
+struct vp_span_stage {
+   vx_buffer_h buf;
+   uint64_t    dev;
+};
+
+static bool
+vp_span_bind(vx_device_h dev, vx_queue_h q, const struct vp_span *s, bool load,
+             struct vp_span_stage *st)
+{
+   st->buf = NULL;
+   st->dev = 0;
+   if (s->buf) {
+      if (vx_buffer_address(s->buf, &st->dev) != VX_SUCCESS)
+         return false;
+      st->dev += s->off;
+      return true;
+   }
+   if (!s->host || !s->bytes ||
+       vx_buffer_create(dev, s->bytes, 0, &st->buf) != VX_SUCCESS ||
+       vx_buffer_address(st->buf, &st->dev) != VX_SUCCESS)
+      return false;
+   if (load) {
+      if (vx_enqueue_write(q, st->buf, 0, s->host, s->bytes, 0, NULL, NULL) != VX_SUCCESS)
+         return false;
+      VP_XFER_ADD(up_bytes, s->bytes);
+   }
+   return true;
+}
+
+/* Bring a staged destination back to its host memory, on `q` ahead of the
+ * finish. Nothing to do for one in device memory. */
+static bool
+vp_span_store(vx_queue_h q, const struct vp_span *s, const struct vp_span_stage *st)
+{
+   if (!st->buf)
+      return true;
+   if (vx_enqueue_read(q, s->host, st->buf, 0, s->bytes, 0, NULL, NULL) != VX_SUCCESS)
+      return false;
+   VP_XFER_ADD(down_bytes, s->bytes);
+   return true;
+}
+
+static void
+vp_span_release(struct vp_span_stage *st)
+{
+   if (st->buf)
+      vx_buffer_release(st->buf);
+   st->buf = NULL;
+}
+
+/* Launch one of the front end's grid-strided kernels over `n` work items and
+ * wait for it. */
+static bool
+vp_raster_run(vx_device_h dev, vx_queue_h q, vx_kernel_h k, const void *arg, size_t arg_size,
+              uint32_t n, const char *what)
+{
+   uint32_t gdim[1] = { 1 }, bdim[1] = { 1 };
+   if (vx_device_max_occupancy_grid(dev, 1, &n, gdim, bdim) != VX_SUCCESS) {
+      mesa_loge("vortexpipe: raster: vx_device_max_occupancy_grid(%s) failed", what);
+      return false;
+   }
+   vx_launch_info_t li{};
+   li.struct_size  = sizeof(li);
+   li.kernel       = k;
+   li.args_host    = arg;
+   li.args_size    = arg_size;
+   li.ndim         = 1;
+   li.grid_dim[0]  = gdim[0];
+   li.block_dim[0] = bdim[0];
+   vx_command_t cmd{};
+   cmd.type = VX_COMMAND_LAUNCH;
+   cmd.data.launch = &li;
+   if (vx_enqueue_draw(q, &cmd, 1, 0, NULL, NULL) != VX_SUCCESS) {
+      mesa_loge("vortexpipe: raster: vx_enqueue_draw(%s) failed", what);
+      return false;
+   }
+   return true;
+}
+
 extern "C" bool
 vp_raster_blit(vx_device_h dev, struct vp_raster_pool *pool,
-               const gfx_sw_texstate_t *ts, blit_arg_t *arg,
-               void *dst, uint32_t dst_bytes)
+               const gfx_sw_texstate_t *ts, blit_arg_t *arg, const struct vp_span *dst)
 {
-   if (!pool || !ts || !arg || !dst || !dst_bytes || !arg->dst_w || !arg->dst_h)
+   if (!pool || !ts || !arg || !dst || !arg->dst_w || !arg->dst_h)
       return false;
    if (!vp_pool_module(dev, pool))
       return false;
 
    vx_queue_h q = NULL;
-   vx_buffer_h tsbuf = NULL, dstbuf = NULL;
+   vx_buffer_h tsbuf = NULL;
+   struct vp_span_stage ds = {};
    bool ok = false;
-   uint64_t ts_dev = 0, dst_dev = 0;
+   uint64_t ts_dev = 0;
 
    VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(blit)");
    VP_CHECK(vx_buffer_create(dev, sizeof(*ts), VX_MEM_READ, &tsbuf), "vx_buffer_create(blit ts)");
    VP_CHECK(vx_buffer_address(tsbuf, &ts_dev), "vx_buffer_address(blit ts)");
-   VP_CHECK(vx_buffer_create(dev, dst_bytes, 0, &dstbuf), "vx_buffer_create(blit dst)");
-   VP_CHECK(vx_buffer_address(dstbuf, &dst_dev), "vx_buffer_address(blit dst)");
    VP_CHECK(vx_enqueue_write(q, tsbuf, 0, ts, sizeof(*ts), 0, NULL, NULL),
             "vx_enqueue_write(blit ts)");
-   VP_CHECK(vx_enqueue_write(q, dstbuf, 0, dst, dst_bytes, 0, NULL, NULL),
-            "vx_enqueue_write(blit dst)");
-
-   {
-      arg->texstate_addr = ts_dev;
-      arg->dst_addr      = dst_dev;
-      uint32_t n = arg->dst_w * arg->dst_h, gdim[1] = { 1 }, bdim[1] = { 1 };
-      VP_CHECK(vx_device_max_occupancy_grid(dev, 1, &n, gdim, bdim),
-               "vx_device_max_occupancy_grid(blit)");
-
-      vx_launch_info_t li{};
-      li.struct_size = sizeof(li);
-      li.kernel      = pool->k_blit;
-      li.args_host   = arg;
-      li.args_size   = sizeof(*arg);
-      li.ndim        = 1;
-      li.grid_dim[0]  = gdim[0];
-      li.block_dim[0] = bdim[0];
-
-      vx_command_t cmd{};
-      cmd.type = VX_COMMAND_LAUNCH;
-      cmd.data.launch = &li;
-      VP_CHECK(vx_enqueue_draw(q, &cmd, 1, 0, NULL, NULL), "vx_enqueue_draw(blit)");
-      VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(blit)");
-   }
-   ok = vp_buffer_readback(dev, dstbuf, dst, dst_bytes);
+   if (!vp_span_bind(dev, q, dst, true, &ds))
+      goto done;
+   arg->texstate_addr = ts_dev;
+   arg->dst_addr      = ds.dev;
+   ok = vp_raster_run(dev, q, pool->k_blit, arg, sizeof(*arg), arg->dst_w * arg->dst_h, "blit") &&
+        vp_span_store(q, dst, &ds) &&
+        vp_queue_finish(q) == VX_SUCCESS;
 
 done:
-   if (dstbuf) vx_buffer_release(dstbuf);
+   vp_span_release(&ds);
    if (tsbuf) vx_buffer_release(tsbuf);
    if (q) vx_queue_release(q);
    return ok;
@@ -459,250 +523,196 @@ done:
 
 extern "C" bool
 vp_raster_blit_raw(vx_device_h dev, struct vp_raster_pool *pool, blit_raw_arg_t *arg,
-                   const void *src, uint32_t src_bytes, void *dst, uint32_t dst_bytes)
+                   const struct vp_span *src, const struct vp_span *dst)
 {
-   if (!pool || !arg || !src || !dst || !src_bytes || !dst_bytes ||
-       !arg->dst_w || !arg->dst_h)
+   if (!pool || !arg || !src || !dst || !arg->dst_w || !arg->dst_h)
       return false;
    if (!vp_pool_module(dev, pool))
       return false;
 
    vx_queue_h q = NULL;
-   vx_buffer_h sbuf = NULL, dbuf = NULL;
+   struct vp_span_stage ss = {}, ds = {};
    bool ok = false;
-   uint64_t src_dev = 0, dst_dev = 0;
 
    VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(blit raw)");
-   VP_CHECK(vx_buffer_create(dev, src_bytes, VX_MEM_READ, &sbuf), "vx_buffer_create(blit raw src)");
-   VP_CHECK(vx_buffer_address(sbuf, &src_dev), "vx_buffer_address(blit raw src)");
-   VP_CHECK(vx_buffer_create(dev, dst_bytes, 0, &dbuf), "vx_buffer_create(blit raw dst)");
-   VP_CHECK(vx_buffer_address(dbuf, &dst_dev), "vx_buffer_address(blit raw dst)");
-   VP_CHECK(vx_enqueue_write(q, sbuf, 0, src, src_bytes, 0, NULL, NULL),
-            "vx_enqueue_write(blit raw src)");
-   VP_CHECK(vx_enqueue_write(q, dbuf, 0, dst, dst_bytes, 0, NULL, NULL),
-            "vx_enqueue_write(blit raw dst)");
-   {
-      arg->src_addr = src_dev;
-      arg->dst_addr = dst_dev;
-      uint32_t n = arg->dst_w * arg->dst_h, gdim[1] = { 1 }, bdim[1] = { 1 };
-      VP_CHECK(vx_device_max_occupancy_grid(dev, 1, &n, gdim, bdim),
-               "vx_device_max_occupancy_grid(blit raw)");
-
-      vx_launch_info_t li{};
-      li.struct_size = sizeof(li);
-      li.kernel      = pool->k_blit_raw;
-      li.args_host   = arg;
-      li.args_size   = sizeof(*arg);
-      li.ndim        = 1;
-      li.grid_dim[0]  = gdim[0];
-      li.block_dim[0] = bdim[0];
-
-      vx_command_t cmd{};
-      cmd.type = VX_COMMAND_LAUNCH;
-      cmd.data.launch = &li;
-      VP_CHECK(vx_enqueue_draw(q, &cmd, 1, 0, NULL, NULL), "vx_enqueue_draw(blit raw)");
-      VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(blit raw)");
-   }
-   ok = vp_buffer_readback(dev, dbuf, dst, dst_bytes);
+   if (!vp_span_bind(dev, q, src, true, &ss) || !vp_span_bind(dev, q, dst, true, &ds))
+      goto done;
+   arg->src_addr = ss.dev;
+   arg->dst_addr = ds.dev;
+   ok = vp_raster_run(dev, q, pool->k_blit_raw, arg, sizeof(*arg), arg->dst_w * arg->dst_h,
+                      "blit raw") &&
+        vp_span_store(q, dst, &ds) &&
+        vp_queue_finish(q) == VX_SUCCESS;
 
 done:
-   if (dbuf) vx_buffer_release(dbuf);
-   if (sbuf) vx_buffer_release(sbuf);
+   vp_span_release(&ds);
+   vp_span_release(&ss);
    if (q) vx_queue_release(q);
    return ok;
 }
 
 extern "C" bool
 vp_raster_clear(vx_device_h dev, struct vp_raster_pool *pool, clear_arg_t *arg,
-                void *span, uint32_t span_bytes)
+                const struct vp_span *dst)
 {
-   if (!pool || !arg || !span || !span_bytes || !arg->w || !arg->h || !arg->d)
+   if (!pool || !arg || !dst || !arg->w || !arg->h || !arg->d)
       return false;
    if (!vp_pool_module(dev, pool))
       return false;
 
    vx_queue_h q = NULL;
-   vx_buffer_h buf = NULL;
+   struct vp_span_stage ds = {};
    bool ok = false;
-   uint64_t dev_addr = 0;
 
    VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(clear)");
-   VP_CHECK(vx_buffer_create(dev, span_bytes, 0, &buf), "vx_buffer_create(clear)");
-   VP_CHECK(vx_buffer_address(buf, &dev_addr), "vx_buffer_address(clear)");
-   VP_CHECK(vx_enqueue_write(q, buf, 0, span, span_bytes, 0, NULL, NULL),
-            "vx_enqueue_write(clear)");
-   {
-      arg->dst_addr = dev_addr;
-      uint32_t n = arg->w * arg->h * arg->d, gdim[1] = { 1 }, bdim[1] = { 1 };
-      VP_CHECK(vx_device_max_occupancy_grid(dev, 1, &n, gdim, bdim),
-               "vx_device_max_occupancy_grid(clear)");
-
-      vx_launch_info_t li{};
-      li.struct_size = sizeof(li);
-      li.kernel      = pool->k_clear;
-      li.args_host   = arg;
-      li.args_size   = sizeof(*arg);
-      li.ndim        = 1;
-      li.grid_dim[0]  = gdim[0];
-      li.block_dim[0] = bdim[0];
-
-      vx_command_t cmd{};
-      cmd.type = VX_COMMAND_LAUNCH;
-      cmd.data.launch = &li;
-      VP_CHECK(vx_enqueue_draw(q, &cmd, 1, 0, NULL, NULL), "vx_enqueue_draw(clear)");
-      VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(clear)");
-   }
-   ok = vp_buffer_readback(dev, buf, span, span_bytes);
+   if (!vp_span_bind(dev, q, dst, true, &ds))
+      goto done;
+   arg->dst_addr = ds.dev;
+   ok = vp_raster_run(dev, q, pool->k_clear, arg, sizeof(*arg), arg->w * arg->h * arg->d,
+                      "clear") &&
+        vp_span_store(q, dst, &ds) &&
+        vp_queue_finish(q) == VX_SUCCESS;
 
 done:
-   if (buf) vx_buffer_release(buf);
+   vp_span_release(&ds);
    if (q) vx_queue_release(q);
    return ok;
 }
 
 extern "C" bool
 vp_raster_texel_copy(vx_device_h dev, struct vp_raster_pool *pool, texel_copy_arg_t *arg,
-                     const void *src, uint32_t src_bytes, void *dst, uint32_t dst_bytes)
+                     const struct vp_span *src, const struct vp_span *dst)
 {
-   if (!pool || !arg || !src || !dst || !src_bytes || !dst_bytes ||
-       !arg->w || !arg->h || !arg->d)
+   if (!pool || !arg || !src || !dst || !arg->w || !arg->h || !arg->d)
       return false;
    if (!vp_pool_module(dev, pool))
       return false;
 
    vx_queue_h q = NULL;
-   vx_buffer_h sbuf = NULL, dbuf = NULL;
+   struct vp_span_stage ss = {}, ds = {};
    bool ok = false;
-   uint64_t src_dev = 0, dst_dev = 0;
 
    VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(texel copy)");
-   VP_CHECK(vx_buffer_create(dev, src_bytes, VX_MEM_READ, &sbuf), "vx_buffer_create(texel copy src)");
-   VP_CHECK(vx_buffer_address(sbuf, &src_dev), "vx_buffer_address(texel copy src)");
-   VP_CHECK(vx_buffer_create(dev, dst_bytes, 0, &dbuf), "vx_buffer_create(texel copy dst)");
-   VP_CHECK(vx_buffer_address(dbuf, &dst_dev), "vx_buffer_address(texel copy dst)");
-   VP_CHECK(vx_enqueue_write(q, sbuf, 0, src, src_bytes, 0, NULL, NULL),
-            "vx_enqueue_write(texel copy src)");
-   VP_CHECK(vx_enqueue_write(q, dbuf, 0, dst, dst_bytes, 0, NULL, NULL),
-            "vx_enqueue_write(texel copy dst)");
-   {
-      arg->src_addr = src_dev;
-      arg->dst_addr = dst_dev;
-      uint32_t n = arg->w * arg->h * arg->d, gdim[1] = { 1 }, bdim[1] = { 1 };
-      VP_CHECK(vx_device_max_occupancy_grid(dev, 1, &n, gdim, bdim),
-               "vx_device_max_occupancy_grid(texel copy)");
-
-      vx_launch_info_t li{};
-      li.struct_size = sizeof(li);
-      li.kernel      = pool->k_texel_copy;
-      li.args_host   = arg;
-      li.args_size   = sizeof(*arg);
-      li.ndim        = 1;
-      li.grid_dim[0]  = gdim[0];
-      li.block_dim[0] = bdim[0];
-
-      vx_command_t cmd{};
-      cmd.type = VX_COMMAND_LAUNCH;
-      cmd.data.launch = &li;
-      VP_CHECK(vx_enqueue_draw(q, &cmd, 1, 0, NULL, NULL), "vx_enqueue_draw(texel copy)");
-      VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(texel copy)");
-   }
-   ok = vp_buffer_readback(dev, dbuf, dst, dst_bytes);
+   if (!vp_span_bind(dev, q, src, true, &ss) || !vp_span_bind(dev, q, dst, true, &ds))
+      goto done;
+   arg->src_addr = ss.dev;
+   arg->dst_addr = ds.dev;
+   ok = vp_raster_run(dev, q, pool->k_texel_copy, arg, sizeof(*arg), arg->w * arg->h * arg->d,
+                      "texel copy") &&
+        vp_span_store(q, dst, &ds) &&
+        vp_queue_finish(q) == VX_SUCCESS;
 
 done:
-   if (dbuf) vx_buffer_release(dbuf);
-   if (sbuf) vx_buffer_release(sbuf);
+   vp_span_release(&ds);
+   vp_span_release(&ss);
    if (q) vx_queue_release(q);
    return ok;
 }
 
 extern "C" bool
-vp_dev_copy_rect(vx_device_h dev, const void *src, uint32_t src_span,
-                 void *dst, uint32_t dst_span, const vx_rect_info_t *rect)
+vp_dev_copy_rect(vx_device_h dev, const struct vp_span *src, const struct vp_span *dst,
+                 const vx_rect_info_t *rect)
 {
-   if (!dev || !src || !dst || !src_span || !dst_span || !rect)
+   if (!dev || !src || !dst || !rect)
       return false;
 
    vx_queue_h q = NULL;
-   vx_buffer_h sbuf = NULL, dbuf = NULL;
+   struct vp_span_stage ss = {}, ds = {};
    bool ok = false;
 
    VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(copy)");
-   VP_CHECK(vx_buffer_create(dev, src_span, VX_MEM_READ, &sbuf), "vx_buffer_create(copy src)");
-   VP_CHECK(vx_buffer_create(dev, dst_span, 0, &dbuf), "vx_buffer_create(copy dst)");
-   VP_CHECK(vx_enqueue_write(q, sbuf, 0, src, src_span, 0, NULL, NULL),
-            "vx_enqueue_write(copy src)");
-   VP_CHECK(vx_enqueue_write(q, dbuf, 0, dst, dst_span, 0, NULL, NULL),
-            "vx_enqueue_write(copy dst)");
-   VP_CHECK(vx_enqueue_copy_rect(q, dbuf, sbuf, rect, 0, NULL, NULL),
-            "vx_enqueue_copy_rect");
-   VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(copy)");
-   ok = vp_buffer_readback(dev, dbuf, dst, dst_span);
+   if (!vp_span_bind(dev, q, src, true, &ss) || !vp_span_bind(dev, q, dst, true, &ds))
+      goto done;
+   {
+      /* The rect addresses each side from its buffer's start, so a span inside a
+       * larger buffer moves its origin by its offset. */
+      vx_rect_info_t r = *rect;
+      r.buffer_origin[0] += ds.buf ? 0 : dst->off;
+      r.host_origin[0]   += ss.buf ? 0 : src->off;
+      ok = vx_enqueue_copy_rect(q, ds.buf ? ds.buf : dst->buf, ss.buf ? ss.buf : src->buf, &r,
+                                0, NULL, NULL) == VX_SUCCESS &&
+           vp_span_store(q, dst, &ds) &&
+           vp_queue_finish(q) == VX_SUCCESS;
+   }
 
 done:
-   if (dbuf) vx_buffer_release(dbuf);
-   if (sbuf) vx_buffer_release(sbuf);
+   vp_span_release(&ds);
+   vp_span_release(&ss);
    if (q) vx_queue_release(q);
    return ok;
 }
 
-/* Fold a multisample pass's colour plane down to one texel per pixel, on the
- * device. `src` is the sample-interleaved plane every draw of the pass merged
- * into; `dst` receives the dense single-sample result the host copy reads.
- *
- * Launched as its own submission rather than folded into a draw: it has to run
- * after the last draw of the pass, and a pass may end without one. */
+/* Fold a multisample image down to one texel per pixel, on the device: `src_dev`
+ * is sample 0's image, the others following it `src_sample_stride` bytes apart;
+ * `dst` receives the single-sample result. */
 extern "C" bool
 vp_raster_resolve_msaa(vx_device_h dev, struct vp_raster_pool *pool,
-                       vx_buffer_h src, vx_buffer_h dst,
+                       uint64_t src_dev, uint32_t src_pitch, uint32_t src_sample_stride,
+                       const struct vp_span *dst, uint32_t dst_pitch,
                        uint32_t width, uint32_t height,
                        uint32_t samples, uint32_t color_format)
 {
-   if (!pool || !src || !dst || samples <= 1 || !width || !height)
+   if (!pool || !src_dev || !dst || samples <= 1 || !width || !height)
       return false;
    if (!vp_pool_module(dev, pool))
       return false;
 
    vx_queue_h q = NULL;
+   struct vp_span_stage ds = {};
    bool ok = false;
-   uint64_t src_dev = 0, dst_dev = 0;
 
    VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(resolve)");
-   VP_CHECK(vx_buffer_address(src, &src_dev), "vx_buffer_address(resolve src)");
-   VP_CHECK(vx_buffer_address(dst, &dst_dev), "vx_buffer_address(resolve dst)");
-
+   if (!vp_span_bind(dev, q, dst, true, &ds))
+      goto done;
    {
       resolve_arg_t rarg{};
-      rarg.src_addr     = src_dev;
-      rarg.dst_addr     = dst_dev;
-      rarg.width        = width;
-      rarg.height       = height;
-      rarg.samples      = samples;
-      rarg.color_format = color_format;
-
-      /* One thread per pixel, spread over whatever the device offers; the
-       * kernel is grid-strided, so the geometry only has to be non-empty. */
-      uint32_t n = width * height, gdim[1] = { 1 }, bdim[1] = { 1 };
-      VP_CHECK(vx_device_max_occupancy_grid(dev, 1, &n, gdim, bdim),
-               "vx_device_max_occupancy_grid(resolve)");
-
-      vx_launch_info_t li{};
-      li.struct_size = sizeof(li);
-      li.kernel      = pool->k_resolve;
-      li.args_host   = &rarg;
-      li.args_size   = sizeof(rarg);
-      li.ndim        = 1;
-      li.grid_dim[0]  = gdim[0];
-      li.block_dim[0] = bdim[0];
-
-      vx_command_t cmd{};
-      cmd.type = VX_COMMAND_LAUNCH;
-      cmd.data.launch = &li;
-      VP_CHECK(vx_enqueue_draw(q, &cmd, 1, 0, NULL, NULL), "vx_enqueue_draw(resolve)");
-      VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(resolve)");
-      ok = true;
+      rarg.src_addr          = src_dev;
+      rarg.dst_addr          = ds.dev;
+      rarg.width             = width;
+      rarg.height            = height;
+      rarg.samples           = samples;
+      rarg.color_format      = color_format;
+      rarg.src_pitch         = src_pitch;
+      rarg.src_sample_stride = src_sample_stride;
+      rarg.dst_pitch         = dst_pitch;
+      ok = vp_raster_run(dev, q, pool->k_resolve, &rarg, sizeof(rarg), width * height,
+                         "resolve") &&
+           vp_span_store(q, dst, &ds) &&
+           vp_queue_finish(q) == VX_SUCCESS;
    }
 
 done:
+   vp_span_release(&ds);
+   if (q) vx_queue_release(q);
+   return ok;
+}
+
+extern "C" bool
+vp_raster_tex_pack(vx_device_h dev, struct vp_raster_pool *pool,
+                   const gfx_sw_texstate_t *ts, tex_pack_arg_t *arg, uint32_t texels)
+{
+   if (!pool || !ts || !arg || !texels)
+      return false;
+   if (!vp_pool_module(dev, pool))
+      return false;
+
+   vx_queue_h q = NULL;
+   vx_buffer_h tsbuf = NULL;
+   bool ok = false;
+   uint64_t ts_dev = 0;
+
+   VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(tex pack)");
+   VP_CHECK(vx_buffer_create(dev, sizeof(*ts), VX_MEM_READ, &tsbuf),
+            "vx_buffer_create(tex pack ts)");
+   VP_CHECK(vx_buffer_address(tsbuf, &ts_dev), "vx_buffer_address(tex pack ts)");
+   VP_CHECK(vx_enqueue_write(q, tsbuf, 0, ts, sizeof(*ts), 0, NULL, NULL),
+            "vx_enqueue_write(tex pack ts)");
+   arg->texstate_addr = ts_dev;
+   ok = vp_raster_run(dev, q, pool->k_tex_pack, arg, sizeof(*arg), texels, "tex pack") &&
+        vp_queue_finish(q) == VX_SUCCESS;
+
+done:
+   if (tsbuf) vx_buffer_release(tsbuf);
    if (q) vx_queue_release(q);
    return ok;
 }
@@ -742,7 +752,7 @@ vp_raster_slot_rect(uint32_t width, uint32_t height, const struct vp_viewport *v
  * flags derived as gfx_sw::resolve_om_state does. */
 static void
 vp_omstate_fill(gfx_sw_omstate_t *st, const struct vp_om_params *om,
-                uint64_t color_dev, uint64_t depth_dev, uint32_t width)
+                uint64_t color_dev, uint64_t depth_dev)
 {
    st->depth_func      = om->depth_test ? om->depth_func
                                         : (uint32_t)VX_OM_DEPTH_FUNC_ALWAYS;
@@ -771,11 +781,12 @@ vp_omstate_fill(gfx_sw_omstate_t *st, const struct vp_om_params *om,
    st->logic_op       = om->logic_op;
    st->zbuf_base      = depth_dev;
    st->cbuf_base      = color_dev;
-   /* The merger addresses a pixel's samples contiguously within its row,
-    * so the pitch it reads is the multisample row stride, not the pixel
-    * row width. At one sample the two are the same. */
-   st->zbuf_pitch     = width * vp_om_depth_texel_bytes(om->depth_format) * om->samples;
-   st->cbuf_pitch     = width * om->color_bpp * om->samples;
+   st->zbuf_pitch     = om->depth_pitch;
+   st->cbuf_pitch     = om->color_pitch;
+   st->zbuf_sample_stride = om->depth_sample_stride;
+   st->cbuf_sample_stride = om->color_sample_stride;
+   st->zbuf_layer_stride = om->depth_layer_stride;
+   st->cbuf_layer_stride = om->color_layer_stride;
    st->color_format   = om->color_format;
    st->cbuf_writemask4 = om->colormask;
    /* resolve_om_state (host-side derivation, mirrors gfx_sw.h) */
@@ -958,6 +969,14 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       uint32_t    size;
    } wb[2 * VP_MAX_DESCS + 4];
    uint32_t n_wb = 0;
+   /* Every range either stage may store to, imported or not, and the four
+    * transform-feedback ranges: copies built from those bytes go stale with
+    * the draw. */
+   struct {
+      uint64_t host;
+      uint32_t size;
+   } wr[2 * VP_MAX_DESCS + 4];
+   uint32_t n_wr = 0;
 
    /* Acceleration structures the shaders reach, brought across on first use and
     * released once the queue has drained. Both stages share the one context, so
@@ -1090,7 +1109,6 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       arg.vpi_off   = vp_count > 1 && layout->vpi_off > 0 ? (uint32_t)layout->vpi_off : 0u;
       arg.layer_off = layout->layer_off > 0 ? (uint32_t)layout->layer_off : 0u;
       arg.layer_max = vps->layer_max;
-      arg.layer_sel = vps->layer_sel;
       arg.depth_bias  = rs->depth_bias;
       arg.near_clip_off = rs->near_clip_off ? 1u : 0u;
       arg.cull_dist   = layout->cull_count
@@ -1165,14 +1183,18 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * an 8-byte {colour, depth} record; a draw whose colour is masked off
        * (a depth prepass, a shadow map, no fragment shader) exports a one-word
        * depth record instead, half the aperture traffic. vp_log2u rounds up. */
+      /* A layered draw's layers stack below each other on the merger. */
       const uint32_t ap_xbits = vp_log2u(width);
-      const uint32_t ap_ybits = vp_log2u(height);
+      const uint32_t ap_ybits = vp_log2u(om->layers > 1
+                                         ? (om->layers - 1u) * om->layer_rows + height
+                                         : height);
       const bool     depth_only = !sw_om && !mrt_active && (om->colormask & 0xfu) == 0u;
       const uint32_t ap_shift = depth_only ? 2u : 3u;
       if (depth_only)
          vp_dbg("vortexpipe: OM takes depth-only records (colour masked off)");
       argblk[GFX_FS_ARG_APERTURE] =
          GFX_FS_APERTURE_PACK(ap_xbits, ap_ybits, ap_shift);
+      argblk[GFX_FS_ARG_LAYER_ROWS] = om->layer_rows;
 
       /* Buffer device addresses: one translation table for the draw, shared by
        * both stages so a store from one is what the other reads. Resolved
@@ -1300,7 +1322,13 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                                                  (const void *)(uintptr_t)img_host, isize))
                      goto done;
                   memcpy(slot + VP_JIT_IMG_BASE, &idev, sizeof idev);
-                  if (fs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb)) {
+                  if (fs_consts->descs[d].writable && n_wr < ARRAY_SIZE(wr)) {
+                     wr[n_wr].host = img_host;
+                     wr[n_wr].size = isize;
+                     n_wr++;
+                  }
+                  if (fs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb) &&
+                      !vp_screen_resident_shared(screen, (const void *)(uintptr_t)img_host, isize)) {
                      wb[n_wb].buf  = fs_res_bufs[d];
                      wb[n_wb].host = img_host;
                      wb[n_wb].off  = ires_off;
@@ -1340,7 +1368,13 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                if (!vp_screen_resident_upload(screen, q, (const void *)(uintptr_t)host_ptr, rsz))
                   goto done;
                memcpy(fs_desc_stage[i] + off + VP_JIT_BUF_PTR, &res_dev, sizeof res_dev);
-               if (fs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb)) {
+               if (fs_consts->descs[d].writable && n_wr < ARRAY_SIZE(wr)) {
+                  wr[n_wr].host = host_ptr;
+                  wr[n_wr].size = rsz;
+                  n_wr++;
+               }
+               if (fs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb) &&
+                   !vp_screen_resident_shared(screen, (const void *)(uintptr_t)host_ptr, rsz)) {
                   wb[n_wb].buf  = fs_res_bufs[d];
                   wb[n_wb].host = host_ptr;
                   wb[n_wb].off  = res_off;
@@ -1405,7 +1439,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * fragment via gfx_om_fragment_sw over the LSU using arg[2]. */
       gfx_sw_omstate_t omstate{}, early_ds{};
       if (sw_om) {
-         vp_omstate_fill(&omstate, om, color_dev, depth_dev, width);
+         vp_omstate_fill(&omstate, om, color_dev, depth_dev);
          if (!pool->omstate_buf) {
             VP_CHECK(vx_buffer_create(dev, sizeof(gfx_sw_omstate_t), 0,
                                       &pool->omstate_buf), "vx_buffer_create(omstate)");
@@ -1418,7 +1452,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          argblk[2] = pool->omstate_dev;
       }
       if (om_ds) {
-         vp_omstate_fill(&early_ds, om_ds, color_dev, depth_dev, width);
+         vp_omstate_fill(&early_ds, om_ds, color_dev, depth_dev);
          if (!pool->early_ds_buf) {
             VP_CHECK(vx_buffer_create(dev, sizeof(gfx_sw_omstate_t), 0,
                                       &pool->early_ds_buf), "vx_buffer_create(early_ds)");
@@ -1446,6 +1480,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          for (uint32_t k = 0; k < nrt; ++k) {
             rt[k].cbuf_base      = mrt->color_dev[k];
             rt[k].cbuf_pitch     = mrt->pitch[k];
+            rt[k].cbuf_sample_stride = mrt->sample_stride[k];
+            rt[k].cbuf_layer_stride = mrt->layer_stride[k];
             rt[k].blend_mode_rgb = mrt->blend_mode[k] & 0xffff;
             rt[k].blend_mode_a   = mrt->blend_mode[k] >> 16;
             rt[k].blend_src_rgb  =  mrt->blend_func[k]        & 0xff;
@@ -1642,7 +1678,13 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                                                  (const void *)(uintptr_t)img_host, isize))
                      goto done;
                   memcpy(slot + VP_JIT_IMG_BASE, &idev, sizeof idev);
-                  if (vs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb)) {
+                  if (vs_consts->descs[d].writable && n_wr < ARRAY_SIZE(wr)) {
+                     wr[n_wr].host = img_host;
+                     wr[n_wr].size = isize;
+                     n_wr++;
+                  }
+                  if (vs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb) &&
+                      !vp_screen_resident_shared(screen, (const void *)(uintptr_t)img_host, isize)) {
                      wb[n_wb].buf  = vs_res_bufs[d];
                      wb[n_wb].host = img_host;
                      wb[n_wb].off  = ires_off;
@@ -1676,7 +1718,13 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                if (!vp_screen_resident_upload(screen, q, (const void *)(uintptr_t)host_ptr, rsz))
                   goto done;
                memcpy(vs_desc_stage[i] + off + VP_JIT_BUF_PTR, &res_dev, sizeof res_dev);
-               if (vs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb)) {
+               if (vs_consts->descs[d].writable && n_wr < ARRAY_SIZE(wr)) {
+                  wr[n_wr].host = host_ptr;
+                  wr[n_wr].size = rsz;
+                  n_wr++;
+               }
+               if (vs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb) &&
+                   !vp_screen_resident_shared(screen, (const void *)(uintptr_t)host_ptr, rsz)) {
                   wb[n_wb].buf  = vs_res_bufs[d];
                   wb[n_wb].host = host_ptr;
                   wb[n_wb].off  = res_off;
@@ -1712,8 +1760,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       vs_argblk[VP_ARG_DESC] = vs_desc_dev;
 
       /* Transform feedback: each captured range is resident like a storage
-       * buffer -- uploaded where the host changed it, so bytes the capture
-       * skips keep their contents -- and comes home with the draw. The filled
+       * buffer -- written in place when its allocation is imported, else
+       * uploaded where the host changed it, so bytes the capture skips keep
+       * their contents, and brought home with the draw. The filled
        * sizes stay on the device; a value the host relayed since the last
        * device draw is written into the half this draw reads, ahead of it. */
       if (xfb && xfb->mask) {
@@ -1736,11 +1785,18 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                goto done;
             xfb_draw.base[b] = rdev;
             xfb_draw.size[b] = xfb->size[b];
-            wb[n_wb].buf  = rbuf;
-            wb[n_wb].host = (uint64_t)(uintptr_t)xfb->host[b];
-            wb[n_wb].off  = roff;
-            wb[n_wb].size = xfb->size[b];
-            n_wb++;
+            /* An imported range is the host memory itself: nothing to bring
+             * home, but copies built from its bytes go stale. */
+            if (!vp_screen_resident_shared(screen, xfb->host[b], xfb->size[b])) {
+               wb[n_wb].buf  = rbuf;
+               wb[n_wb].host = (uint64_t)(uintptr_t)xfb->host[b];
+               wb[n_wb].off  = roff;
+               wb[n_wb].size = xfb->size[b];
+               n_wb++;
+            }
+            wr[n_wr].host = (uint64_t)(uintptr_t)xfb->host[b];
+            wr[n_wr].size = xfb->size[b];
+            n_wr++;
          }
          xfb_draw.off_rd = state_dev + 16u * xfb->parity;
          xfb_draw.off_wr = state_dev + 16u * (xfb->parity ^ 1u);
@@ -1928,7 +1984,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
             DCRW(VX_DCR_OM_RT_SELECT,     k);
             DCRW(VX_DCR_OM_CBUF_ADDR,     (uint32_t)((mrt_active ? mrt->color_dev[k]
                                                                  : color_dev) / 64));
-            DCRW(VX_DCR_OM_CBUF_PITCH,    mrt_active ? mrt->pitch[k] : width * om->color_bpp);
+            DCRW(VX_DCR_OM_CBUF_PITCH,    mrt_active ? mrt->pitch[k] : om->color_pitch);
             const uint32_t cfmt = mrt_active ? mrt->color_format[k] : om->color_format;
             uint32_t cmask = mrt_active ? mrt->colormask[k] : om->colormask;
             uint32_t bmode = mrt_active ? mrt->blend_mode[k] : om->blend_mode;
@@ -1956,7 +2012,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          }
          DCRW(VX_DCR_OM_RT_SELECT,        0);
          DCRW(VX_DCR_OM_ZBUF_ADDR,        (uint32_t)(depth_dev / 64));
-         DCRW(VX_DCR_OM_ZBUF_PITCH,       width * vp_om_depth_texel_bytes(om->depth_format));
+         DCRW(VX_DCR_OM_ZBUF_PITCH,       om->depth_pitch);
          DCRW(VX_DCR_OM_DEPTH_FUNC,       om->depth_test ? om->depth_func : VX_OM_DEPTH_FUNC_ALWAYS);
          DCRW(VX_DCR_OM_DEPTH_WRITEMASK,  (om->depth_test && om->depth_write) ? 1u : 0u);
          DCRW(VX_DCR_OM_DEPTH_FORMAT,     om->depth_format);
@@ -2008,7 +2064,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
              * in every level's offset, which the unit adds after the layer. */
             const uint32_t base_rem = (uint32_t)(tex_dev[s] & 63u);
             DCRW(VX_DCR_TEX_ADDR,         (uint32_t)(tex_dev[s] / 64));
-            DCRW(VX_DCR_TEX_LAYER_STRIDE, ts->layer_stride);
+            DCRW(VX_DCR_TEX_LAYER_STRIDE, ts->slice_pitch[0]);
             /* Per-LOD mip byte offsets: the TEX unit indexes mipoff[selected lod]
              * (VX_tex_core) to reach that level's texels within the resident base. */
             for (uint32_t j = 0; j <= (uint32_t)VX_TEX_LOD_MAX; ++j)
@@ -2031,13 +2087,15 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       VP_CHECK(vx_enqueue_draw(q, cmds.data(), (uint32_t)cmds.size(),
                                0, NULL, NULL), "vx_enqueue_draw");
 
-      /* Bring every written descriptor home. Enqueued after the draw and before
-       * the finish so the copy rides the same submission, and so a later draw
-       * uploading the same resource starts from the bytes this one produced. */
+      /* Bring every written mirrored range home (an imported one is the host
+       * memory already). Enqueued after the draw and before the finish so the
+       * copy rides the same submission, and so a later draw uploading the same
+       * resource starts from the bytes this one produced. */
       for (uint32_t i = 0; i < n_wb; i++) {
          VP_CHECK(vx_enqueue_read(q, (void *)(uintptr_t)wb[i].host, wb[i].buf,
                                   wb[i].off, wb[i].size, 0, NULL, NULL),
                   "vx_enqueue_read(desc)");
+         VP_XFER_ADD(down_bytes, wb[i].size);
       }
       if (!vp_bda_enqueue_readback(q, &bda))
          goto done;
@@ -2045,9 +2103,12 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       /* The render lands in the resident colour buffer (color_dev); the caller
        * syncs it back to the framebuffer resource at present / pass end. No
        * per-draw colour readback. */
-      VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish");
+      VP_CHECK(vp_queue_finish(q), "vx_queue_finish");
       if (!vp_bda_writeback(q, &bda))
          goto done;
+      for (uint32_t i = 0; i < n_wr; i++)
+         vp_screen_tex_mirror_stale(screen, (const void *)(uintptr_t)wr[i].host, wr[i].size);
+      vp_bda_written(screen, &bda);
       ok = true;
    }
 

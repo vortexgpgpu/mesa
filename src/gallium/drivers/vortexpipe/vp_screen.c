@@ -15,6 +15,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "vp_public.h"
@@ -27,6 +28,8 @@
 #include "gallivm/lp_bld_nir.h"
 #include "util/u_memory.h"
 #include "util/log.h"
+
+struct vp_xfer_stats vp_xfer;
 
 /* ---- resource residency -------------------------------------------------- *
  * A device buffer per host allocation, living as long as the resource does
@@ -94,6 +97,8 @@ vp_resident_evict_range(struct vp_screen *vps, const uint8_t *base, uint32_t siz
 static void
 vp_resident_mark(struct vp_resident *e, const uint8_t *base, uint32_t size, bool dirty)
 {
+   if (e->alias)
+      return;
    const uint8_t *lo = MAX2(base, e->host_base);
    const uint8_t *hi = MIN2(base + size, e->host_base + e->size);
    if (lo >= hi)
@@ -217,12 +222,14 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
     * whole allocation, which no other entry can overlap. */
    const uint8_t *lo = p;
    const uint8_t *hi = p + bytes;
+   bool in_alloc = false;
    simple_mtx_lock(&vps->mem_lock);
    for (unsigned i = 0; i < vps->n_mem; i++) {
       const struct vp_mem_alloc *m = &vps->mem[i];
       if (m->host && m->size <= UINT32_MAX && lo >= m->host && hi <= m->host + m->size) {
          lo = m->host;
          hi = m->host + m->size;
+         in_alloc = true;
          break;
       }
    }
@@ -262,25 +269,54 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
    }
 
    uint32_t span = (uint32_t)(hi - lo);
-   const uint32_t words = DIV_ROUND_UP(DIV_ROUND_UP(span, VP_RESIDENT_PAGE), 32u);
-   uint32_t *dirty = malloc(words * sizeof *dirty);
    vx_buffer_h buf = NULL;
    uint64_t addr = 0;
-   if (!dirty || vx_buffer_create(vps->dev, span, 0, &buf) != VX_SUCCESS ||
-       vx_buffer_address(buf, &addr) != VX_SUCCESS) {
-      if (buf) {
-         vx_buffer_release(buf);
+   uint32_t *dirty = NULL;
+
+   /* An allocation's pages are the device's own when the backend can import
+    * them: llvmpipe maps each one page aligned, over whole pages. Anything
+    * else -- a host range outside any allocation, or a backend without the
+    * import -- is mirrored. */
+   bool alias = false;
+   if (in_alloc && p_atomic_read(&vps->import_host) &&
+       ((uintptr_t)lo % VP_RESIDENT_PAGE) == 0) {
+      buf = (vx_buffer_h)lo;
+      vx_result_t r = vx_buffer_create(vps->dev, span,
+                                       VX_MEM_READ_WRITE | VX_MEM_IMPORT_HOST, &buf);
+      if (r == VX_SUCCESS) {
+         alias = true;
+      } else {
+         if (r == VX_ERR_NOT_SUPPORTED) {
+            p_atomic_set(&vps->import_host, false);
+            mesa_logw("vortexpipe: the device cannot import host memory; "
+                      "allocations are mirrored");
+         }
+         buf = NULL;
       }
+   }
+   if (!alias) {
+      const uint32_t words = DIV_ROUND_UP(DIV_ROUND_UP(span, VP_RESIDENT_PAGE), 32u);
+      dirty = malloc(words * sizeof *dirty);
+      if (!dirty || vx_buffer_create(vps->dev, span, 0, &buf) != VX_SUCCESS) {
+         free(dirty);
+         simple_mtx_unlock(&vps->resident_lock);
+         return 0;
+      }
+      memset(dirty, 0xff, words * sizeof *dirty);   /* never written: holds nothing */
+   }
+   if (vx_buffer_address(buf, &addr) != VX_SUCCESS) {
+      vx_buffer_release(buf);
       free(dirty);
       simple_mtx_unlock(&vps->resident_lock);
       return 0;
    }
-   memset(dirty, 0xff, words * sizeof *dirty);   /* never written: holds nothing */
 
    vps->resident[vps->n_resident++] = (struct vp_resident){
-      .host_base = lo, .size = span, .buf = buf, .dev_addr = addr, .dirty = dirty,
+      .host_base = lo, .size = span, .buf = buf, .dev_addr = addr, .alias = alias,
+      .dirty = dirty,
    };
-   vp_dbg("vortexpipe: resident alloc %u bytes (%u live)", span, vps->n_resident);
+   vp_dbg("vortexpipe: resident %s %u bytes (%u live)", alias ? "import" : "alloc",
+          span, vps->n_resident);
    simple_mtx_unlock(&vps->resident_lock);
    *out_buf = buf;
    *out_off = (uint32_t)(p - lo);
@@ -291,6 +327,52 @@ static inline bool
 vp_resident_page_dirty(const struct vp_resident *e, uint32_t page)
 {
    return e->dirty[page / 32] & (1u << (page % 32));
+}
+
+bool
+vp_screen_resident_sync(struct pipe_screen *screen, const void *host, uint32_t bytes)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   const uint8_t *p = host;
+   bool stale = false;
+   simple_mtx_lock(&vps->resident_lock);
+   for (unsigned i = 0; !stale && i < vps->n_resident; i++) {
+      const struct vp_resident *e = &vps->resident[i];
+      const uint8_t *lo = MAX2(p, e->host_base);
+      const uint8_t *hi = MIN2(p + bytes, e->host_base + e->size);
+      if (lo >= hi || e->alias)
+         continue;
+      const uint32_t first = (uint32_t)(lo - e->host_base) / VP_RESIDENT_PAGE;
+      const uint32_t last = (uint32_t)(hi - e->host_base - 1) / VP_RESIDENT_PAGE;
+      for (uint32_t pg = first; !stale && pg <= last; pg++)
+         stale = vp_resident_page_dirty(e, pg);
+   }
+   simple_mtx_unlock(&vps->resident_lock);
+   if (!stale)
+      return true;
+   vx_queue_h q = NULL;
+   bool ok = vx_queue_create(vps->dev, NULL, &q) == VX_SUCCESS &&
+             vp_screen_resident_upload(screen, q, host, bytes) &&
+             vp_queue_finish(q) == VX_SUCCESS;
+   if (q)
+      vx_queue_release(q);
+   return ok;
+}
+
+void
+vp_screen_tex_mirror_stale(struct pipe_screen *screen, const void *host, uint32_t bytes)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   const uint8_t *p = host;
+   if (!vps)
+      return;
+   simple_mtx_lock(&vps->resident_lock);
+   for (unsigned i = 0; i < vps->n_tex_mirror; i++) {
+      struct vp_tex_mirror *m = &vps->tex_mirror[i];
+      if (m->host_base < p + bytes && p < m->host_base + m->size)
+         m->dirty = true;
+   }
+   simple_mtx_unlock(&vps->resident_lock);
 }
 
 bool
@@ -306,7 +388,7 @@ vp_screen_resident_upload(struct pipe_screen *screen, vx_queue_h q,
       struct vp_resident *e = &vps->resident[i];
       const uint8_t *lo = MAX2(p, e->host_base);
       const uint8_t *hi = MIN2(p + bytes, e->host_base + e->size);
-      if (lo >= hi)
+      if (lo >= hi || e->alias)
          continue;
       const uint32_t first = (uint32_t)(lo - e->host_base) / VP_RESIDENT_PAGE;
       const uint32_t last = (uint32_t)(hi - e->host_base - 1) / VP_RESIDENT_PAGE;
@@ -325,6 +407,7 @@ vp_screen_resident_upload(struct pipe_screen *screen, vx_queue_h q,
                                0, NULL, NULL) == VX_SUCCESS;
          if (ok) {
             vp_resident_mark(e, e->host_base + off, size, false);
+            VP_XFER_ADD(up_bytes, size);
             sent += size;
          }
          pg = end + 1;
@@ -336,6 +419,31 @@ vp_screen_resident_upload(struct pipe_screen *screen, vx_queue_h q,
    else if (!sent)
       vp_dbg("vortexpipe: resident upload skipped, %u bytes clean", bytes);
    return ok;
+}
+
+bool
+vp_screen_imports(struct pipe_screen *screen)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   return vps && p_atomic_read(&vps->import_host);
+}
+
+bool
+vp_screen_resident_shared(struct pipe_screen *screen, const void *host, uint32_t bytes)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   const uint8_t *p = host;
+   bool shared = false;
+   simple_mtx_lock(&vps->resident_lock);
+   for (unsigned i = 0; i < vps->n_resident; i++) {
+      const struct vp_resident *e = &vps->resident[i];
+      if (p >= e->host_base && p + bytes <= e->host_base + e->size) {
+         shared = e->alias;
+         break;
+      }
+   }
+   simple_mtx_unlock(&vps->resident_lock);
+   return shared;
 }
 
 bool
@@ -426,7 +534,52 @@ vp_resource_destroy(struct pipe_screen *screen, struct pipe_resource *pres)
       }
       simple_mtx_unlock(&vps->resident_lock);
    }
+   struct pipe_memory_allocation *pmem = NULL;
+   if (vps->owned_mem) {
+      simple_mtx_lock(&vps->resident_lock);
+      struct hash_entry *owned = _mesa_hash_table_search(vps->owned_mem, pres);
+      if (owned) {
+         pmem = owned->data;
+         _mesa_hash_table_remove(vps->owned_mem, owned);
+      }
+      simple_mtx_unlock(&vps->resident_lock);
+   }
    vps->lp_resource_destroy(screen, pres);
+   if (pmem)
+      screen->free_memory(screen, pmem);
+}
+
+/* A resource created without application memory -- a multisample render
+ * surface lavapipe makes for itself, a blit temporary -- would otherwise live
+ * in llvmpipe's private heap, outside any allocation the device can import,
+ * and stay a mirror. It is given an allocation of its own instead, made and
+ * mapped through the same entry points as the application's memory. Display
+ * targets and sparse resources keep llvmpipe's own storage. */
+static struct pipe_resource *
+vp_resource_create(struct pipe_screen *screen, const struct pipe_resource *templ)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   const unsigned foreign = PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED;
+   if (!p_atomic_read(&vps->import_host) || !vps->owned_mem || (templ->bind & foreign) ||
+       (templ->flags & PIPE_RESOURCE_FLAG_SPARSE) || !screen->resource_create_unbacked)
+      return vps->lp_resource_create(screen, templ);
+
+   uint64_t size = 0;
+   struct pipe_resource *pres = screen->resource_create_unbacked(screen, templ, &size);
+   if (!pres)
+      return vps->lp_resource_create(screen, templ);
+   struct pipe_memory_allocation *pmem = size ? screen->allocate_memory(screen, size) : NULL;
+   if (!pmem || !screen->map_memory(screen, pmem) ||
+       !screen->resource_bind_backing(screen, pres, pmem, 0, 0, 0)) {
+      if (pmem)
+         screen->free_memory(screen, pmem);
+      vps->lp_resource_destroy(screen, pres);
+      return vps->lp_resource_create(screen, templ);
+   }
+   simple_mtx_lock(&vps->resident_lock);
+   _mesa_hash_table_insert(vps->owned_mem, pres, pmem);
+   simple_mtx_unlock(&vps->resident_lock);
+   return pres;
 }
 
 /* ---- device memory registry ---------------------------------------------- */
@@ -564,6 +717,21 @@ vp_screen_host_mapped(struct pipe_screen *screen, const void *host)
    return hit;
 }
 
+bool
+vp_screen_range_mapped(struct pipe_screen *screen, const void *host, uint64_t bytes)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   const uint8_t *p = host;
+   bool hit = false;
+   simple_mtx_lock(&vps->mem_lock);
+   for (unsigned i = 0; i < vps->n_mem && !hit; i++) {
+      const struct vp_mem_alloc *m = &vps->mem[i];
+      hit = m->host && p >= m->host && p + bytes <= m->host + m->size;
+   }
+   simple_mtx_unlock(&vps->mem_lock);
+   return hit;
+}
+
 int
 vp_screen_mem_ranges(struct pipe_screen *screen, struct vp_mem_range *out, unsigned cap)
 {
@@ -600,14 +768,9 @@ vp_screen_destroy(struct pipe_screen *screen)
     * alive, and each of those would otherwise re-enter vp_resource_destroy
     * after vps has been freed. */
    screen->resource_destroy = vps->lp_resource_destroy;
-   screen->allocate_memory    = vps->lp_allocate_memory;
-   screen->allocate_memory_fd = vps->lp_allocate_memory_fd;
-   screen->import_memory_fd   = vps->lp_import_memory_fd;
-   screen->free_memory        = vps->lp_free_memory;
-   screen->free_memory_fd     = vps->lp_free_memory_fd;
-   screen->map_memory         = vps->lp_map_memory;
-   screen->unmap_memory       = vps->lp_unmap_memory;
-   free(vps->mem);
+   screen->resource_create  = vps->lp_resource_create;
+   /* The device copies and imports go first: an import aliases host pages
+    * that freeing the memory below unmaps. */
    for (unsigned i = 0; i < vps->n_resident; i++) {
       vx_buffer_release(vps->resident[i].buf);
       free(vps->resident[i].dirty);
@@ -617,6 +780,21 @@ vp_screen_destroy(struct pipe_screen *screen)
       vx_buffer_release(vps->tex_mirror[i].buf);
    }
    free(vps->tex_mirror);
+   /* llvmpipe never frees the storage of a resource bound to memory, so the
+    * allocations behind the ones still alive can go before it tears them down. */
+   if (vps->owned_mem) {
+      hash_table_foreach(vps->owned_mem, e)
+         vps->lp_free_memory(screen, e->data);
+      _mesa_hash_table_destroy(vps->owned_mem, NULL);
+   }
+   screen->allocate_memory    = vps->lp_allocate_memory;
+   screen->allocate_memory_fd = vps->lp_allocate_memory_fd;
+   screen->import_memory_fd   = vps->lp_import_memory_fd;
+   screen->free_memory        = vps->lp_free_memory;
+   screen->free_memory_fd     = vps->lp_free_memory_fd;
+   screen->map_memory         = vps->lp_map_memory;
+   screen->unmap_memory       = vps->lp_unmap_memory;
+   free(vps->mem);
    simple_mtx_destroy(&vps->resident_lock);
 
    if (vps->dev) {
@@ -764,32 +942,32 @@ vp_screen_take_dev_nir(struct pipe_screen *screen, struct nir_shader *finalized)
  * a 16-bit colour attachment through while refusing a float texture that works.
  * They are kept apart deliberately. */
 
-/* Textures the sampler path carries: the fixed-function formats, everything the
- * host decodes to A8R8G8B8 on upload, the float formats that upload verbatim and
- * sample through the float texel path, and the depth formats.
+/* Textures the sampler path carries: every format the software sampler decodes
+ * as stored (vp_vx_image_format), which it reads in place. The TEX unit reads
+ * the 8-bit colour formats from an A8R8G8B8 copy the device packs.
  *
- * sRGB uploads its stored codes and the SW sampler converts them to linear in
+ * sRGB keeps its stored codes and the SW sampler converts them to linear in
  * float ahead of filtering, the precision Vulkan requires. */
 static bool
 vp_format_sampled(enum pipe_format format)
 {
    switch (format) {
-   /* 32-bit colour, decoded to the sampler's A8R8G8B8 source format */
+   /* 32-bit colour, which the TEX unit samples from an A8R8G8B8 pack */
    case PIPE_FORMAT_B8G8R8A8_UNORM:
    case PIPE_FORMAT_B8G8R8X8_UNORM:
    case PIPE_FORMAT_R8G8B8A8_UNORM:
    case PIPE_FORMAT_R8G8B8X8_UNORM:
-   /* packed and narrow colour, likewise host-decoded */
+   /* packed and narrow colour, likewise */
    case PIPE_FORMAT_B5G6R5_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_R8_UNORM:
    case PIPE_FORMAT_R8G8_UNORM:
-   /* sRGB, linearised by the SW sampler (VX_TEX_FORMAT_SRGB8/SRGB8A8) */
+   /* sRGB, linearised by the SW sampler */
    case PIPE_FORMAT_R8G8B8A8_SRGB:
    case PIPE_FORMAT_B8G8R8A8_SRGB:
    case PIPE_FORMAT_R8G8B8X8_SRGB:
    case PIPE_FORMAT_B8G8R8X8_SRGB:
-   /* 4-bit channels, host-decoded to A8R8G8B8 without loss */
+   /* 4-bit channels, packed to A8R8G8B8 without loss */
    case PIPE_FORMAT_A4R4G4B4_UNORM:
    /* integer and wider normalized formats, decoded field by field by the SW
     * sampler (vp_vx_tex_format) */
@@ -822,7 +1000,7 @@ vp_format_sampled(enum pipe_format format)
    case PIPE_FORMAT_R16_SNORM:
    case PIPE_FORMAT_R16G16_SNORM:
    case PIPE_FORMAT_R16G16B16A16_SNORM:
-   /* float, uploaded verbatim and sampled as floats (vp_vx_tex_format) */
+   /* float, sampled as floats */
    case PIPE_FORMAT_R16_FLOAT:
    case PIPE_FORMAT_R16G16_FLOAT:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
@@ -831,7 +1009,7 @@ vp_format_sampled(enum pipe_format format)
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
    case PIPE_FORMAT_R11G11B10_FLOAT:
    case PIPE_FORMAT_R9G9B9E5_FLOAT:
-   /* more field layouts, uploaded verbatim and decoded by the SW sampler */
+   /* more field layouts, decoded by the SW sampler */
    case PIPE_FORMAT_R5G6B5_UNORM:
    case PIPE_FORMAT_A1B5G5R5_UNORM:
    case PIPE_FORMAT_A1R5G5B5_UNORM:
@@ -867,12 +1045,11 @@ vp_format_sampled(enum pipe_format format)
    case PIPE_FORMAT_BPTC_RGB_FLOAT:
    case PIPE_FORMAT_BPTC_RGBA_UNORM:
    case PIPE_FORMAT_BPTC_SRGBA:
-   /* depth, including the packed formats whose depth aspect converts to D32F,
-    * and stencil, sampled as an 8-bit unsigned integer */
+   /* depth, the packed formats' depth aspect read in place, and stencil,
+    * sampled as an 8-bit unsigned integer */
    case PIPE_FORMAT_Z16_UNORM:
    case PIPE_FORMAT_Z32_FLOAT:
    case PIPE_FORMAT_Z24_UNORM_S8_UINT:
-   case PIPE_FORMAT_S8_UINT_Z24_UNORM:
    case PIPE_FORMAT_Z24X8_UNORM:
    case PIPE_FORMAT_S8_UINT:
    case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
@@ -975,16 +1152,14 @@ vp_format_render_target(enum pipe_format format)
    }
 }
 
-/* Depth/stencil attachments the output merger tests and writes. The unorm and
- * stencil formats are resident as the packed D24S8 word, a format without one
- * of the two aspects having that aspect's test turned off for the pass; the
- * float ones as ordered keys (VX_DCR_OM_DEPTH_FORMAT). */
+/* Depth/stencil attachments the output merger tests and writes, each stored as
+ * the API defines it (VX_DCR_OM_DEPTH_FORMAT); a format without one of the two
+ * aspects has that aspect's test turned off for the pass. */
 static bool
 vp_format_depth_stencil(enum pipe_format format)
 {
    switch (format) {
    case PIPE_FORMAT_Z24_UNORM_S8_UINT:
-   case PIPE_FORMAT_S8_UINT_Z24_UNORM:
    case PIPE_FORMAT_Z16_UNORM:
    case PIPE_FORMAT_Z32_FLOAT:
    case PIPE_FORMAT_Z24X8_UNORM:
@@ -1162,6 +1337,7 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
    vps->lp_finalize_nir        = screen->finalize_nir;
    vps->lp_is_format_supported = screen->is_format_supported;
    vps->lp_resource_destroy    = screen->resource_destroy;
+   vps->lp_resource_create     = screen->resource_create;
    vps->lp_allocate_memory     = screen->allocate_memory;
    vps->lp_allocate_memory_fd  = screen->allocate_memory_fd;
    vps->lp_import_memory_fd    = screen->import_memory_fd;
@@ -1178,6 +1354,13 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
    screen->finalize_nir        = vp_finalize_nir;
    screen->is_format_supported = vp_screen_is_format_supported;
    screen->resource_destroy    = vp_resource_destroy;
+   screen->resource_create     = vp_resource_create;
+   /* Imported allocations: see vp_screen_resident_addr. Owned memory needs
+    * the allocation hooks and the backing entry points llvmpipe provides. */
+   vps->import_host = vps->dev && !getenv("VORTEXPIPE_NO_IMPORT");
+   if (vps->import_host && vps->lp_allocate_memory && vps->lp_map_memory &&
+       vps->lp_free_memory && screen->resource_bind_backing)
+      vps->owned_mem = _mesa_pointer_hash_table_create(NULL);
    if (vps->lp_allocate_memory)    screen->allocate_memory    = vp_allocate_memory;
    if (vps->lp_allocate_memory_fd) screen->allocate_memory_fd = vp_allocate_memory_fd;
    if (vps->lp_import_memory_fd)   screen->import_memory_fd   = vp_import_memory_fd;

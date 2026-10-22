@@ -20,6 +20,7 @@
 
 #include "util/hash_table.h"
 #include "util/simple_mtx.h"
+#include "util/u_atomic.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_context.h"
 #include "pipe/p_state.h"      /* struct pipe_vertex_buffer (stored by value) */
@@ -103,14 +104,24 @@ struct vp_screen {
    unsigned            n_resident;
    unsigned            resident_cap;
    simple_mtx_t        resident_lock;
-   /* Sampled textures' device mirrors, under the same lock and the same
-    * invalidation as `resident`: a texture is not a verbatim copy of its host
-    * bytes (the sampler wants a tight, possibly decoded mip chain), so it cannot
-    * share that table, but it goes stale through exactly the same writes. */
+   /* Mapped allocations are imported into the device address space rather
+    * than mirrored (VX_MEM_IMPORT_HOST). Cleared when the backend cannot
+    * import, or by VORTEXPIPE_NO_IMPORT, which leaves every entry a mirror.
+    * Cleared under resident_lock and read without it, so accessed atomically. */
+   bool                import_host;
+   /* Resources created without application memory that this screen backed
+    * with an allocation of its own, so that they can be imported too. */
+   struct hash_table  *owned_mem;
+   /* Sampled textures' packed copies (struct vp_tex_mirror), under the same
+    * lock as `resident`: a pack is not a verbatim copy of its host bytes, so it
+    * cannot share that table, but it goes stale through the same host writes
+    * and through every device write to its bytes. */
    struct vp_tex_mirror *tex_mirror;
    unsigned              n_tex_mirror;
    unsigned              tex_mirror_cap;
    void (*lp_resource_destroy)(struct pipe_screen *, struct pipe_resource *);
+   struct pipe_resource *(*lp_resource_create)(struct pipe_screen *,
+                                               const struct pipe_resource *);
    /* The device memory lavapipe allocates (VkDeviceMemory) and where it is
     * mapped: the ranges a buffer device address can point into. A device
     * shader dereferencing one reaches it through the translation table
@@ -130,6 +141,27 @@ struct vp_screen {
    void (*lp_unmap_memory)(struct pipe_screen *, struct pipe_memory_allocation *);
 };
 
+/* What keeping the device's view of resource memory costs the host, counted
+ * over the process: resource bytes copied to and from the device, bytes
+ * converted texel by texel on the host, synchronous queue drains, and render
+ * target planes loaded or stored. Reported on the VORTEXPIPE_ATTRIB line. */
+struct vp_xfer_stats {
+   uint64_t up_bytes;
+   uint64_t down_bytes;
+   uint64_t conv_bytes;
+   uint64_t finishes;
+   uint64_t plane_syncs;
+};
+extern struct vp_xfer_stats vp_xfer;
+#define VP_XFER_ADD(field, n) p_atomic_add(&vp_xfer.field, (uint64_t)(n))
+
+static inline vx_result_t
+vp_queue_finish(vx_queue_h q)
+{
+   VP_XFER_ADD(finishes, 1);
+   return vx_queue_finish(q, VX_TIMEOUT_INFINITE);
+}
+
 /* Dirt is tracked in pages of this many bytes, so a request uploads only the
  * part of an entry it reaches that the host has changed. */
 #define VP_RESIDENT_PAGE 4096u
@@ -142,6 +174,10 @@ struct vp_resident {
    uint32_t       size;
    vx_buffer_h    buf;
    uint64_t       dev_addr;
+   /* The buffer is the host allocation itself, imported into the device
+    * address space: there is one copy, so nothing is ever uploaded or read
+    * back, and `dirty` is unused. */
+   bool           alias;
    /* One bit per VP_RESIDENT_PAGE: the host bytes have changed since that
     * page of the device copy was last written. Starts all set and is cleared
     * only by an upload, so every path that has not been taught to invalidate
@@ -149,10 +185,11 @@ struct vp_resident {
    uint32_t      *dirty;
 };
 
-/* One sampled texture's device copy: the whole mip chain (and every layer),
- * converted to the layout the sampler addresses. Keyed on the resource and the
- * VX format it was converted to; `host_base`/`size` is the resource's host range,
- * which is what the write hooks invalidate. */
+/* A device copy of a sampled texture, the whole mip chain (and every layer) in a
+ * packed layout: the TEX unit's pack, which the device builds from the texture
+ * where it lives, or a sparse texture's host upload. Keyed on the resource and
+ * the VX format it holds; `host_base`/`size` is the resource's host range, which
+ * host writes and device writes mark stale. */
 struct vp_tex_mirror {
    struct pipe_resource *res;
    uint32_t              vx_format;
@@ -165,10 +202,6 @@ struct vp_tex_mirror {
    uint64_t              dev_addr;
    uint32_t              mip_off[VX_TEX_LOD_MAX + 1];
    uint32_t              layer_stride;
-   /* A multisample image: its samples, and the bytes between their planes, each
-    * plane holding every layer. */
-   uint32_t              samples;
-   uint32_t              sample_stride;
    /* A sparse resource's page residency bitmap follows its texels in `buf`, at
     * res_off bytes (0 = none); see gfx_sw_texstate_t for the other fields. */
    uint32_t              res_off;
@@ -229,6 +262,9 @@ int vp_screen_mem_ranges(struct pipe_screen *screen, struct vp_mem_range *out,
 /* Does `host` lie in a mapped device-memory allocation? */
 bool vp_screen_host_mapped(struct pipe_screen *screen, const void *host);
 
+/* Does all of [host, host+bytes) lie in one mapped device-memory allocation? */
+bool vp_screen_range_mapped(struct pipe_screen *screen, const void *host, uint64_t bytes);
+
 /* The device copy of the host range [host, host+bytes): its resident buffer
  * (borrowed from the screen) and the range's offset in it. A range inside a
  * mapped device-memory allocation resolves to that whole allocation's entry, so
@@ -238,11 +274,30 @@ uint64_t vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
                                  uint32_t bytes, vx_buffer_h *out_buf,
                                  uint32_t *out_off);
 
+/* Whether mapped allocations are imported into the device address space. */
+bool vp_screen_imports(struct pipe_screen *screen);
+
+/* Whether the device copy of [host, host+bytes) is the host memory itself, so
+ * a device write needs no read-back. */
+bool vp_screen_resident_shared(struct pipe_screen *screen, const void *host,
+                               uint32_t bytes);
+
 /* Enqueue on `q` the upload of every page of [host, host+bytes) the host has
  * changed since its device copy was written, and record those pages clean. The
  * host bytes are read when the queue runs them. */
 bool vp_screen_resident_upload(struct pipe_screen *screen, vx_queue_h q,
                                const void *host, uint32_t bytes);
+
+/* vp_screen_resident_upload on a queue of its own, run to completion: the device
+ * copy of [host, host+bytes) holds the host's bytes on return. Nothing moves
+ * when no page of the range is stale. */
+bool vp_screen_resident_sync(struct pipe_screen *screen, const void *host,
+                             uint32_t bytes);
+
+/* The device wrote [host, host+bytes) where it lives: every texture copy built
+ * from those bytes is out of date. The range's own device copy is not. */
+void vp_screen_tex_mirror_stale(struct pipe_screen *screen, const void *host,
+                                uint32_t bytes);
 
 
 /* Mark every resident range overlapping [host, host+bytes) as needing a fresh
@@ -616,7 +671,6 @@ enum vp_cpu_reason {
    VP_CPU_BLIT,            /* blit or resolve outside the device blit */
    VP_CPU_QUERY_RESULT,    /* query result written into a buffer */
    VP_CPU_MESH,            /* mesh/task draw */
-   VP_CPU_LAYERED,         /* gl_Layer from a vertex shader with side effects */
    VP_CPU_XFB,             /* transform feedback the device cannot capture */
    VP_CPU_SPARSE,          /* sparse storage image the device cannot address,
                             * or whose residency a sparse load asks for */
@@ -861,12 +915,13 @@ struct vp_context {
     * from fb_color_bpp because the flush back to the resource runs as part of
     * binding the *next* framebuffer, when fb_color_bpp already describes it. */
    unsigned              rfb_bpp;
-   /* The level and layer of RT0 and of the depth/stencil attachment the resident
-    * planes mirror. Part of their key, so a multiview pass moving to the next
-    * view resolves the current one back to its own layer before loading the
-    * next. */
+   /* The level and first layer of RT0 and of the depth/stencil attachment the
+    * resident planes mirror. Part of their key. */
    unsigned              rfb_level, rfb_layer;
    unsigned              rfb_zlevel, rfb_zlayer;
+   /* The layers, from rfb_layer (and rfb_zlayer, rmrt_layer[k]), every plane
+    * holds: all of a layered pass's, or up to a multiview pass' last view. */
+   unsigned              rfb_layers;
    bool                  rfb_dirty;
    /* The depth/stencil resource rzb mirrors, and which of its aspects a draw of
     * the pass wrote, so the pass end carries those back and leaves the other
@@ -929,6 +984,10 @@ struct vp_context {
     * through the llvmpipe fallback", so a run can be shown to be real offload. */
    unsigned launches_device, launches_cpu;
    unsigned draws_device, draws_cpu;
+   /* Work was handed to llvmpipe that may not have run yet (vp_cpu_sync). */
+   bool lp_pending;
+   /* vp_xfer when the context was created; the report is the difference. */
+   struct vp_xfer_stats xfer_base;
    unsigned cpu_work[VP_CPU_REASON_COUNT];
    uint32_t cpu_reported;                 /* reasons already logged, by bit */
    /* Viewport transforms (screen = ndc*scale + bias), one per slot, captured

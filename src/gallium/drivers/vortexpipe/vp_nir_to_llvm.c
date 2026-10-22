@@ -245,7 +245,10 @@ struct vp_tr {
    bool           is_fs;
    unsigned       fs_samples;   /* samples per pixel; 1 = single-sample */
    LLVMValueRef   depth_scr;    /* FS wrappers: i32[4] slot of per-sample depth words */
-   unsigned       fs_ms_flags;  /* VP_FS_MS_* coverage modifiers */
+   unsigned       fs_ms_flags;  /* VP_FS_MS_* coverage modifiers, VP_FS_LAYERED */
+   /* A layered draw's rows per layer on the fixed-function merger
+    * (GFX_FS_ARG_LAYER_ROWS); NULL for a variant built for one layer. */
+   LLVMValueRef   fs_layer_rows;
    int            fs_smask_off; /* gl_SampleMask's output slot; -1 if unwritten */
    LLVMValueRef   fs_sample_id; /* the sample a sample-rate invocation shades; NULL = 0 */
    /* Byte offset in the input record of what interpolateAt* re-interpolates from
@@ -5468,7 +5471,7 @@ emit_tex_array(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x, LLVMValueRef
 
 /* samplerCube: gfx_tex_sample_cube_sw(&texstate[0], sc, tc, rc, lod) -- pick the
  * face from the major axis of the (sc,tc,rc) direction, project, and sample; the
- * six faces are slices of the resident descriptor (layer_stride apart). Unpack the
+ * six faces are slices of the resident descriptor (slice_pitch apart). Unpack the
  * A8R8G8B8 texel to the def's vec4. */
 static void
 emit_tex_cube(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMValueRef tc,
@@ -8354,6 +8357,22 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          LLVMConstInt(t->i32, 0, false), ""),
       t->i32, "face");
 
+   /* The row this fragment merges into. A layered draw sends it to its
+    * primitive's layer: the software merger takes the layer above the row
+    * (om_row_offset), the fixed-function one the layer's rows stacked below the
+    * earlier layers'. Everything else about the fragment -- gl_FragCoord, its
+    * varyings, its depth -- stays in the layer's own coordinates. */
+   LLVMValueRef py_sw = pyc, py_ff = pyc;
+   if (t->fs_layer_rows) {
+      LLVMValueRef layer = LLVMBuildLShr(t->b,
+         emit_load_i32(t, addk(t, vary, (unsigned)offsetof(rast_vary_t, vp_layer))),
+         LLVMConstInt(t->i32, 16, false), "draw_layer");
+      py_sw = LLVMBuildOr(t->b, pyc,
+         LLVMBuildShl(t->b, layer, LLVMConstInt(t->i32, 16, false), ""), "py_layer");
+      py_ff = LLVMBuildAdd(t->b, pyc,
+         LLVMBuildMul(t->b, layer, t->fs_layer_rows, ""), "py_stacked");
+   }
+
    {
       emit_fs_fill_varyings(t, prim, vary, in_addr, pxc, pyc, sample_mask);
 
@@ -8431,7 +8450,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
             emit_store_i32(t, addk(t, LLVMBuildPtrToInt(t->b, t->depth_scr, t->iptr, ""), k * 4),
                            depth_s[k]);
          LLVMValueRef a[7] = { t->fs_early_ds, LLVMConstInt(t->i32, t->fs_samples, false),
-                               mask, pxc, pyc, face, t->depth_scr };
+                               mask, pxc, py_sw, face, t->depth_scr };
          LLVMValueRef passed = LLVMBuildCall2(t->b, fty, efn, a, 7, "early_pass");
          if (sample_mask)
             sample_mask = passed;
@@ -8625,7 +8644,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          LLVMValueRef a[12] = { omstate_ptr, num_color > 1 ? mrt_ptr : LLVMConstNull(t->ptr),
                                 LLVMConstInt(t->i32, num_color, false),
                                 LLVMConstInt(t->i32, t->fs_samples, false),
-                                mask_live, pxc, pyc, face,
+                                mask_live, pxc, py_sw, face,
                                 LLVMBuildIntToPtr(t->b, mrt_colors_addr, t->ptr, "lanes"),
                                 t->depth_scr, sref, LLVMConstInt(t->i32, dual, false) };
          passed = LLVMBuildCall2(t->b, fty, ofn, a, 12, "passed");
@@ -8656,7 +8675,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_dual_sw");
          if (!ofn)
             ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_dual_sw", fty);
-         LLVMValueRef a[8] = { omstate_ptr, cov, pxc, pyc, face, lanes_ptr,
+         LLVMValueRef a[8] = { omstate_ptr, cov, pxc, py_sw, face, lanes_ptr,
                                depth_i, sref };
          passed = LLVMBuildCall2(t->b, fty, ofn, a, 8, "passed");
       } else if (t->fs_wide_mask) {
@@ -8686,7 +8705,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
                ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_mrt_wide_sw", fty);
             LLVMValueRef a[10] = { omstate_ptr, mrt_ptr,
                                    LLVMConstInt(t->i32, num_color, false),
-                                   cov, pxc, pyc, face, lanes_ptr, depth_i, sref };
+                                   cov, pxc, py_sw, face, lanes_ptr, depth_i, sref };
             passed = LLVMBuildCall2(t->b, fty, ofn, a, 10, "passed");
          } else {
             LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32,
@@ -8696,7 +8715,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
             LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_wide_sw");
             if (!ofn)
                ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_wide_sw", fty);
-            LLVMValueRef a[8] = { omstate_ptr, cov, pxc, pyc, face, lanes_ptr,
+            LLVMValueRef a[8] = { omstate_ptr, cov, pxc, py_sw, face, lanes_ptr,
                                   depth_i, sref };
             passed = LLVMBuildCall2(t->b, fty, ofn, a, 8, "passed");
          }
@@ -8719,7 +8738,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
                                                      t->ptr, "colors");
          LLVMValueRef a[10] = { omstate_ptr, mrt_ptr,
                                 LLVMConstInt(t->i32, num_color, false),
-                                cov, pxc, pyc, face, colors_ptr, depth_i, sref };
+                                cov, pxc, py_sw, face, colors_ptr, depth_i, sref };
          passed = LLVMBuildCall2(t->b, fty, ofn, a, 10, "passed");
       } else if (t->sw_om) {
          /* SW output-merger: merge this pixel via gfx_om_fragment_sw(
@@ -8733,7 +8752,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_sw");
          if (!ofn)
             ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_sw", fty);
-         LLVMValueRef a[8] = { omstate_ptr, cov, pxc, pyc, face, rgba, depth_i, sref };
+         LLVMValueRef a[8] = { omstate_ptr, cov, pxc, py_sw, face, rgba, depth_i, sref };
          passed = LLVMBuildCall2(t->b, fty, ofn, a, 8, "passed");
       } else {
          /* FF output-merger: export this pixel as a store into the OM aperture,
@@ -8758,7 +8777,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
 
          LLVMPositionBuilderAtEnd(t->b, bb_do);
          LLVMValueRef om_addr = emit_om_aperture_addr(t, t->om_ap_xbits, t->om_ap_shift,
-                                                      pxc, pyc);
+                                                      pxc, py_ff);
          if (num_color == 1) {
             /* A draw with its colour masked off takes one-word depth records
              * (record shift 2): the face moves into the address, above y, and
@@ -8769,7 +8788,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
             /* A D32F pair carries the face above y the same way, since its
              * depth fills the word. */
             LLVMValueRef fy = LLVMBuildOr(t->b,
-               LLVMBuildShl(t->b, face, t->om_ap_ybits, ""), pyc, "face_y");
+               LLVMBuildShl(t->b, face, t->om_ap_ybits, ""), py_ff, "face_y");
             LLVMBuildCondBr(t->b,
                LLVMBuildICmp(t->b, LLVMIntEQ, t->om_ap_shift,
                              LLVMConstInt(t->i32, 2, false), "depth_only"),
@@ -8794,7 +8813,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
                   LLVMValueRef meta = LLVMBuildOr(t->b, face,
                      LLVMConstInt(t->i32, rt << 1, false), "");
                   LLVMValueRef fy = LLVMBuildOr(t->b,
-                     LLVMBuildShl(t->b, meta, t->om_ap_ybits, ""), pyc, "rt_face_y");
+                     LLVMBuildShl(t->b, meta, t->om_ap_ybits, ""), py_ff, "rt_face_y");
                   emit_vx_om_export(t, emit_om_aperture_addr(t, t->om_ap_xbits,
                                                              t->om_ap_shift, pxc, fy),
                                     rgba_rt[rt], depth_i, false);
@@ -8848,6 +8867,8 @@ emit_fs_wrapper(struct vp_tr *t, LLVMValueRef fs_main, LLVMTypeRef fs_main_ty)
    t->fs_vsrec_base = emit_arg_i32(t, arg, GFX_FS_ARG_VSREC);
    t->fs_vstride    = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_VSTRIDE));
    t->view_index = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_VIEW));
+   t->fs_layer_rows = (t->fs_ms_flags & VP_FS_LAYERED)
+      ? emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_LAYER_ROWS)) : NULL;
    /* arg[1] is the resident gfx_sw_texstate_t[] device address (host-filled for
     * any textured draw). The SW sampler reads the whole descriptor; the HW-tex FS
     * reads only logdim from it to compute the mip LOD. Untextured draws leave
@@ -9000,6 +9021,8 @@ emit_fs_wrapper_sw_raster(struct vp_tr *t, LLVMValueRef fs_main,
    t->fs_vsrec_base = emit_arg_i32(t, arg, GFX_FS_ARG_VSREC);
    t->fs_vstride    = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_VSTRIDE));
    t->view_index = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_VIEW));
+   t->fs_layer_rows = (t->fs_ms_flags & VP_FS_LAYERED)
+      ? emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_LAYER_ROWS)) : NULL;
    /* arg[1] = resident texstate for any textured draw (HW-tex reads logdim from
     * it for the mip LOD, SW sampler reads all of it); zero + unused if untextured. */
    LLVMValueRef texstate_ptr = LLVMBuildIntToPtr(t->b,

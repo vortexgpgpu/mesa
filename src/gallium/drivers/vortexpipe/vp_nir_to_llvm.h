@@ -91,6 +91,9 @@ enum vp_fs_ms_flags {
    /* One invocation per covered sample (sample shading), each shading its own
     * sample's position and coverage bit. */
    VP_FS_MS_SAMPLE_RATE = 1u << 2,
+   /* Not a coverage modifier: a layered draw, each fragment merged into the
+    * framebuffer layer its primitive selects (GFX_FS_ARG_LAYER_ROWS). */
+   VP_FS_LAYERED = 1u << 3,
 };
 
 bool vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
