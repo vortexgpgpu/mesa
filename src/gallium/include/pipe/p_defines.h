@@ -823,6 +823,12 @@ struct pipe_caps {
     * traces ray-tracing pipelines. Defaults to 0: the frontend lowers
     * everything itself. */
    uint32_t driver_ray_query_stages;
+   /* Graphics-stage invocations reach memory through caches that only memory
+    * barriers keep coherent (e.g. vortexpipe's per-core L1s). When set, the
+    * lavapipe frontend keeps the memory barriers of vertex and fragment
+    * shaders, as it does for compute, instead of dropping every barrier
+    * outside compute. Defaults false. */
+   bool graphics_memory_barriers;
    bool npot_textures;
    bool anisotropic_filter;
    bool occlusion_query;

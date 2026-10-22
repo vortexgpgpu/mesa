@@ -136,30 +136,43 @@ shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
       *align = comp_size;
 }
 
+enum lvp_barrier_keep {
+   LVP_KEEP_NO_BARRIERS,
+   LVP_KEEP_COMPUTE_BARRIERS,
+   LVP_KEEP_MEMORY_BARRIERS,
+};
+
 static bool
 remove_barriers_impl(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    if (intr->intrinsic != nir_intrinsic_barrier)
       return false;
-   if (data) {
-      if (nir_intrinsic_execution_scope(intr) != SCOPE_NONE)
+   const enum lvp_barrier_keep keep = (enum lvp_barrier_keep)(uintptr_t)data;
+   const mesa_scope mem_scope = nir_intrinsic_memory_scope(intr);
+   const bool shared_scope = mem_scope == SCOPE_WORKGROUP ||
+                             mem_scope == SCOPE_DEVICE ||
+                             mem_scope == SCOPE_QUEUE_FAMILY;
+   if (keep == LVP_KEEP_COMPUTE_BARRIERS) {
+      if (nir_intrinsic_execution_scope(intr) != SCOPE_NONE || shared_scope)
          return false;
-
-      if (nir_intrinsic_memory_scope(intr) == SCOPE_WORKGROUP ||
-          nir_intrinsic_memory_scope(intr) == SCOPE_DEVICE ||
-          nir_intrinsic_memory_scope(intr) == SCOPE_QUEUE_FAMILY)
+   } else if (keep == LVP_KEEP_MEMORY_BARRIERS && shared_scope) {
+      /* A graphics invocation has no workgroup to wait for: keep only the
+       * memory ordering. */
+      if (nir_intrinsic_execution_scope(intr) == SCOPE_NONE)
          return false;
+      nir_intrinsic_set_execution_scope(intr, SCOPE_NONE);
+      return true;
    }
    nir_instr_remove(&intr->instr);
    return true;
 }
 
 static bool
-remove_barriers(nir_shader *nir, bool is_compute)
+remove_barriers(nir_shader *nir, enum lvp_barrier_keep keep)
 {
    return nir_shader_intrinsics_pass(nir, remove_barriers_impl,
                                      nir_metadata_dominance,
-                                     (void*)is_compute);
+                                     (void*)(uintptr_t)keep);
 }
 
 static bool
@@ -349,8 +362,15 @@ static void
 lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_pipeline_layout *layout,
                  struct vk_pipeline_robustness_state *robustness)
 {
-   if (nir->info.stage != MESA_SHADER_TESS_CTRL)
-      NIR_PASS_V(nir, remove_barriers, nir->info.stage == MESA_SHADER_COMPUTE || nir->info.stage == MESA_SHADER_MESH || nir->info.stage == MESA_SHADER_TASK);
+   if (nir->info.stage != MESA_SHADER_TESS_CTRL) {
+      enum lvp_barrier_keep keep = LVP_KEEP_NO_BARRIERS;
+      if (nir->info.stage == MESA_SHADER_COMPUTE || nir->info.stage == MESA_SHADER_MESH ||
+          nir->info.stage == MESA_SHADER_TASK)
+         keep = LVP_KEEP_COMPUTE_BARRIERS;
+      else if (pdevice->pscreen->caps.graphics_memory_barriers)
+         keep = LVP_KEEP_MEMORY_BARRIERS;
+      NIR_PASS_V(nir, remove_barriers, keep);
+   }
 
    const struct nir_lower_sysvals_to_varyings_options sysvals_to_varyings = {
       .frag_coord = true,

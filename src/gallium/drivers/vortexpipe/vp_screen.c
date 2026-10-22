@@ -1479,6 +1479,11 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          BITFIELD_BIT(MESA_SHADER_MISS) | BITFIELD_BIT(MESA_SHADER_INTERSECTION) |
          BITFIELD_BIT(MESA_SHADER_CALLABLE);
 
+   /* Vertex and fragment invocations run on the device's cores, whose L1s
+    * other cores do not keep coherent: their memory barriers must reach the
+    * device fence. */
+   ((struct pipe_caps *)&screen->caps)->graphics_memory_barriers = vps->dev != NULL;
+
    /* A float atomic add, and a float min/max that meets a NaN in memory, are
     * compare-and-swap retry loops. Without Zacas the toolchain expands each
     * compare-and-swap into an LR/SC loop after the divergence passes, which the
