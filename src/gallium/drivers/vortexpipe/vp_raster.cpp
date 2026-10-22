@@ -766,8 +766,8 @@ vp_raster_texel_copy(vx_device_h dev, struct vp_raster_pool *pool, texel_copy_ar
       goto done;
    arg->src_addr = ss.dev;
    arg->dst_addr = ds.dev;
-   ok = vp_raster_run(dev, q, pool->k_texel_copy, arg, sizeof(*arg), arg->w * arg->h * arg->d,
-                      "texel copy") &&
+   ok = vp_raster_run(dev, q, pool->k_texel_copy, arg, sizeof(*arg),
+                      DIV_ROUND_UP(arg->w, TEXEL_COPY_RUN) * arg->h * arg->d, "texel copy") &&
         vp_span_store(q, dst, &ds) &&
         vp_queue_finish(q) == VX_SUCCESS;
 

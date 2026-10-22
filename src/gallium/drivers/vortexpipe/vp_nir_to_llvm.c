@@ -4752,8 +4752,7 @@ emit_image_texel_off(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc
    }
    LLVMValueRef one = LLVMConstInt(t->i32, 1, false);
    if (vp_desc_indexed(in) >= 0 || dim == GLSL_SAMPLER_DIM_BUF ||
-       dim == GLSL_SAMPLER_DIM_SUBPASS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS ||
-       dim == GLSL_SAMPLER_DIM_MS) {
+       dim == GLSL_SAMPLER_DIM_SUBPASS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
       if (resident)
          *resident = one;
       return off;
@@ -4772,6 +4771,12 @@ emit_image_texel_off(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc
    LLVMPositionBuilderAtEnd(t->b, bb_sp);
    LLVMValueRef shape = img_desc_u32(t, desc, res_off + offsetof(gfx_sparse_t, shape));
    LLVMValueRef toff = emit_sparse_off(t, in, desc, shape, c[0], c[1], c[2]);
+   /* A sample's tiled image is sample_stride past sample 0's; a typeless access
+    * has already moved its base there. */
+   if (bpp && dim == GLSL_SAMPLER_DIM_MS)
+      toff = LLVMBuildAdd(t->b, toff, LLVMBuildMul(t->b,
+         LLVMBuildIntCast2(t->b, ssa_get(t, in->src[2].ssa->index, 0), t->i32, false, ""),
+         img_desc_u32(t, desc, offsetof(struct lp_jit_image, sample_stride)), ""), "");
    LLVMValueRef bit = one;
    if (resident) {
       LLVMValueRef boff = LLVMBuildAdd(t->b,

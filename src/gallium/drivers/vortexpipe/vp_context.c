@@ -1851,11 +1851,19 @@ vp_create_texture_handle(struct pipe_context *pipe,
              vp->cur_tex->width0, vp->cur_tex->height0, vp->cur_tex_first_level,
              vp->cur_tex_swizzle);
       struct pipe_resource *res = view->texture;
+      /* A map of a sparse texture is a staging copy llvmpipe detiles into, at
+       * a new address every time; its reservation is the storage. */
+      const uint8_t *sparse_base = NULL;
+      uint32_t sparse_size = 0;
+      const bool sparse = (res->flags & PIPE_RESOURCE_FLAG_SPARSE) &&
+                          vp_resource_host_range(res, &sparse_base, &sparse_size);
       struct pipe_transfer *xfer = NULL;
-      const void *base = pipe_texture_map(pipe, res, 0, 0, PIPE_MAP_READ,
-                                          0, 0, res->width0, res->height0, &xfer);
+      const void *base = sparse ? sparse_base
+                                : pipe_texture_map(pipe, res, 0, 0, PIPE_MAP_READ,
+                                                   0, 0, res->width0, res->height0, &xfer);
       if (base) {
-         pipe_texture_unmap(pipe, xfer);
+         if (xfer)
+            pipe_texture_unmap(pipe, xfer);
          struct vp_tex_view nv = {
             .base = base, .res = res, .target = view->target,
             .layers = vp->cur_tex_layers,
@@ -7182,10 +7190,11 @@ vp_copy_geom_of(struct pipe_context *pipe, struct pipe_resource *res,
       g->wb = util_format_get_nblocksx(res->format, u_minify(res->width0, level));
       g->hb = util_format_get_nblocksy(res->format, u_minify(res->height0, level));
       if (!vp_sparse_level_linear(shape, g->wb, g->hb, g->row_pitch)) {
+         /* Each sample's image is a mip chain of its own, sample_stride long. */
+         const uint64_t end = level < res->last_level ? lpr->mip_offsets[level + 1]
+                            : g->samples > 1 ? g->sample_stride : lpr->size_required;
          g->shape = shape;
-         g->level_bytes = (level < res->last_level ? lpr->mip_offsets[level + 1]
-                                                   : lpr->size_required) -
-                          lpr->mip_offsets[level];
+         g->level_bytes = end - lpr->mip_offsets[level];
       }
    }
    return true;
@@ -7266,15 +7275,16 @@ vp_slice_side(struct pipe_context *pipe, const struct vp_copy_geom *g, unsigned 
    return true;
 }
 
-/* A copy between resources of one block size where a side is tiled: one
- * thread per block through texel_copy_k, each side addressed by its layout. */
+/* A copy between resources of one block size where a side is tiled: runs of
+ * blocks through texel_copy_k, each side addressed by its layout, sample
+ * plane by sample plane (a single-sample source fills every sample). */
 static bool
 vp_copy_region_tiled(struct pipe_context *pipe, struct vp_context *vp,
                      const struct vp_copy_geom *sg, unsigned sx, unsigned sy, unsigned sz,
                      const struct vp_copy_geom *dg, unsigned dx, unsigned dy, unsigned dz,
                      unsigned bpp, unsigned wb, unsigned hb, unsigned d)
 {
-   if (!vp->raster_pool || bpp > 16 || sg->samples > 1 || dg->samples > 1 ||
+   if (!vp->raster_pool || bpp > 16 ||
        sg->slice_pitch > UINT32_MAX || dg->slice_pitch > UINT32_MAX)
       return false;
    texel_copy_arg_t a;
@@ -7289,12 +7299,18 @@ vp_copy_region_tiled(struct pipe_context *pipe, struct vp_context *vp,
    a.src_slice = (uint32_t)sg->slice_pitch;
    a.dst_row = dg->row_pitch;
    a.dst_slice = (uint32_t)dg->slice_pitch;
-   struct vp_span ss, ds;
    const uint64_t row_bytes = (uint64_t)wb * bpp;
-   if (!vp_copy_side(pipe, sg, bpp, sx, sy, sz, row_bytes, hb, d, &ss, &a.src_tiles) ||
-       !vp_copy_side(pipe, dg, bpp, dx, dy, dz, row_bytes, hb, d, &ds, &a.dst_tiles))
-      return false;
-   return vp_raster_texel_copy(vp->dev, vp->raster_pool, &a, &ss, &ds);
+   bool ok = true;
+   for (unsigned s = 0; ok && s < dg->samples; s++) {
+      struct vp_copy_geom sp = *sg, dp = *dg;
+      sp.base += sg->samples > 1 ? s * sg->sample_stride : 0;
+      dp.base += s * dg->sample_stride;
+      struct vp_span ss, ds;
+      ok = vp_copy_side(pipe, &sp, bpp, sx, sy, sz, row_bytes, hb, d, &ss, &a.src_tiles) &&
+           vp_copy_side(pipe, &dp, bpp, dx, dy, dz, row_bytes, hb, d, &ds, &a.dst_tiles) &&
+           vp_raster_texel_copy(vp->dev, vp->raster_pool, &a, &ss, &ds);
+   }
+   return ok;
 }
 
 /* True while `res` has a device-resident copy of a render pass ahead of it. */
@@ -7487,12 +7503,18 @@ vp_fill_box_device(struct pipe_context *pipe, struct vp_context *vp,
    a.slice_pitch = (uint32_t)g.slice_pitch;
    memcpy(a.value, value, sizeof a.value);
    memcpy(a.mask, mask, sizeof a.mask);
-   if (g.shape) {
-      struct vp_span ds;
-      return vp_copy_side(pipe, &g, tb, x, y, z, (uint64_t)w * tb, h, d, &ds, &a.dst_tiles) &&
-             vp_raster_clear(vp->dev, vp->raster_pool, &a, &ds);
-   }
    bool ok = true;
+   if (g.shape) {
+      for (unsigned s = 0; ok && s < g.samples; s++) {
+         struct vp_copy_geom gs = g;
+         gs.base += s * g.sample_stride;
+         struct vp_span ds;
+         clear_arg_t as = a;
+         ok = vp_copy_side(pipe, &gs, tb, x, y, z, (uint64_t)w * tb, h, d, &ds, &as.dst_tiles) &&
+              vp_raster_clear(vp->dev, vp->raster_pool, &as, &ds);
+      }
+      return ok;
+   }
    for (unsigned s = 0; ok && s < g.samples; s++) {
       clear_arg_t as = a;
       struct vp_span ds;

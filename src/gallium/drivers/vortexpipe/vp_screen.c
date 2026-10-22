@@ -698,7 +698,10 @@ vp_sparse_tile_shape(enum pipe_format fmt, enum pipe_texture_target target, unsi
    default:
       break;
    }
-   if (samples > 1)
+   /* A multisample image keeps a whole tiled image per sample, sample_stride
+    * apart, in the block shape of its sample count. */
+   samples = MAX2(samples, 1u);
+   if (samples > 1 && dims != 2)
       return VP_SPARSE_UNADDRESSABLE;
    const uint32_t bpp = util_format_get_blocksize(fmt);
    /* A 1D tile -- llvmpipe tiles every target not listed above that way,
@@ -707,9 +710,9 @@ vp_sparse_tile_shape(enum pipe_format fmt, enum pipe_texture_target target, unsi
     * the same way. */
    if (dims == 1)
       return bpp && bpp <= 16 ? GFX_SPARSE_SHAPE(15, 0, 0, bpp) : VP_SPARSE_UNADDRESSABLE;
-   const uint32_t tw = util_format_get_tilesize(fmt, dims, 1, 0);
-   const uint32_t th = util_format_get_tilesize(fmt, dims, 1, 1);
-   const uint32_t td = util_format_get_tilesize(fmt, dims, 1, 2);
+   const uint32_t tw = util_format_get_tilesize(fmt, dims, samples, 0);
+   const uint32_t th = util_format_get_tilesize(fmt, dims, samples, 1);
+   const uint32_t td = util_format_get_tilesize(fmt, dims, samples, 2);
    if (!bpp || bpp > 16 || !util_is_power_of_two_nonzero(tw) ||
        !util_is_power_of_two_nonzero(th) || !util_is_power_of_two_nonzero(td) ||
        util_logbase2(tw) > 15 || util_logbase2(th) > 15 || util_logbase2(td) > 15)
