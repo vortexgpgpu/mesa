@@ -1587,11 +1587,15 @@ llvmpipe_resource_bind_backing(struct pipe_screen *pscreen,
    if ((lpr->base.flags & PIPE_RESOURCE_FLAG_SPARSE) && offset < lpr->size_required) {
 #if DETECT_OS_LINUX
       struct llvmpipe_memory_allocation *mem = (struct llvmpipe_memory_allocation *)pmem;
+      /* An opaque bind may span many 64 KiB tiles; each one changes residency. */
+      const uint64_t first_tile = offset / (64 * 1024);
+      const uint64_t end_tile = DIV_ROUND_UP(MIN2(offset + size, lpr->size_required), 64 * 1024);
       if (mem) {
          if (llvmpipe_resource_is_texture(&lpr->base)) {
             mmap((char *)lpr->tex_data + offset, size, PROT_READ|PROT_WRITE,
                  MAP_SHARED|MAP_FIXED, mem->fd, mem->offset + fd_offset);
-            BITSET_SET(lpr->residency, offset / (64 * 1024));
+            for (uint64_t t = first_tile; t < end_tile; t++)
+               BITSET_SET(lpr->residency, t);
          } else {
             mmap((char *)lpr->data + offset, size, PROT_READ|PROT_WRITE,
                  MAP_SHARED|MAP_FIXED, mem->fd, mem->offset + fd_offset);
@@ -1600,7 +1604,8 @@ llvmpipe_resource_bind_backing(struct pipe_screen *pscreen,
          if (llvmpipe_resource_is_texture(&lpr->base)) {
             mmap((char *)lpr->tex_data + offset, size, PROT_READ|PROT_WRITE,
                  MAP_SHARED|MAP_FIXED|MAP_ANONYMOUS, -1, 0);
-            BITSET_CLEAR(lpr->residency, offset / (64 * 1024));
+            for (uint64_t t = first_tile; t < end_tile; t++)
+               BITSET_CLEAR(lpr->residency, t);
          } else {
             mmap((char *)lpr->data + offset, size, PROT_READ|PROT_WRITE,
                  MAP_SHARED|MAP_FIXED|MAP_ANONYMOUS, -1, 0);

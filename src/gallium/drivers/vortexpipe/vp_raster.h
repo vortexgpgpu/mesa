@@ -189,6 +189,10 @@ struct vp_om_params {
    uint32_t layers;
    uint32_t color_layer_stride, depth_layer_stride;
    uint32_t layer_rows;
+   /* A sparse attachment stored in tiles, which only the software merger
+    * addresses: its tile shape (0 for rows) and width in blocks. */
+   uint32_t color_tiles, color_tiles_w;
+   uint32_t depth_tiles, depth_tiles_w;
    bool     depth_test;
    uint32_t depth_func;     /* VX_OM_DEPTH_FUNC_* */
    bool     depth_write;
@@ -272,6 +276,8 @@ struct vp_mrt_params {
    uint32_t pitch[GFX_OM_MAX_RT];            /* per-attachment row stride (bytes) */
    uint32_t sample_stride[GFX_OM_MAX_RT];    /* bytes between its sample images */
    uint32_t layer_stride[GFX_OM_MAX_RT];     /* bytes between its layers */
+   uint32_t tiles[GFX_OM_MAX_RT];            /* a tiled sparse attachment's shape */
+   uint32_t tiles_w[GFX_OM_MAX_RT];          /* ... and width in blocks */
    uint32_t blend_mode[GFX_OM_MAX_RT];       /* VX_DCR_OM_BLEND_MODE packed word */
    uint32_t blend_func[GFX_OM_MAX_RT];       /* VX_DCR_OM_BLEND_FUNC packed word */
    uint32_t colormask[GFX_OM_MAX_RT];        /* VX_DCR_OM_CBUF_WRITEMASK (RGBA) */
@@ -319,11 +325,9 @@ struct vp_tex_params {
    uint32_t    sample_stride; /* bytes between its sample planes */
    uint32_t    border_t[4]; /* border colour R,G,B,A: float bits, or integers */
    uint32_t    levels;      /* mip levels the view exposes */
-   /* Sparse page residency (see gfx_sw_texstate_t); residency 0 = fully resident. */
-   uint64_t    residency;
-   uint32_t    res_page;
-   uint32_t    res_layer_bits;
-   uint32_t    res_level[VX_TEX_LOD_MAX + 1];
+   /* A sparse texture's residency, origin and tiles (gfx_sw_texstate_t::sparse);
+    * bitmap 0 for any other. */
+   gfx_sparse_t sparse;
 };
 
 /* Transform feedback for a capturing draw: the buffers the vertex kernel

@@ -147,6 +147,30 @@ struct vp_screen {
    void (*lp_free_memory_fd)(struct pipe_screen *, struct pipe_memory_allocation *);
    void *(*lp_map_memory)(struct pipe_screen *, struct pipe_memory_allocation *);
    void (*lp_unmap_memory)(struct pipe_screen *, struct pipe_memory_allocation *);
+   /* Sparse resources (struct vp_sparse_res), under mem_lock: their reserved
+    * ranges are device memory in place, like an allocation. */
+   struct vp_sparse_res *sparse;
+   unsigned              n_sparse;
+   unsigned              sparse_cap;
+   struct pipe_resource *(*lp_resource_create_unbacked)(struct pipe_screen *,
+                                                        const struct pipe_resource *,
+                                                        uint64_t *);
+   bool (*lp_resource_bind_backing)(struct pipe_screen *, struct pipe_resource *,
+                                    struct pipe_memory_allocation *, uint64_t fd_offset,
+                                    uint64_t size, uint64_t offset);
+};
+
+/* A sparse resource: llvmpipe's reservation of its whole virtual range, whose
+ * pages each bind remaps to the bound memory, and for a texture the residency
+ * the device reads, in llvmpipe's format (one bit per 64 KiB of the range).
+ * The device reaches both through the same imports as an allocation, so a bind
+ * is visible to the next device operation without any device work. */
+struct vp_sparse_res {
+   const struct pipe_resource *res;
+   const uint8_t              *host;
+   uint32_t                    size;
+   uint32_t                   *bitmap;        /* page aligned; NULL for a buffer */
+   uint32_t                    bitmap_bytes;  /* whole pages */
 };
 
 /* What keeping the device's view of resource memory costs the host, counted
@@ -195,7 +219,7 @@ struct vp_resident {
 
 /* A device copy of a sampled texture, the whole mip chain (and every layer) in a
  * packed layout: the TEX unit's pack, which the device builds from the texture
- * where it lives, or a sparse texture's host upload. Keyed on the resource and
+ * where it lives, or the host upload of one outside device-visible memory. Keyed on the resource and
  * the VX format it holds; `host_base`/`size` is the resource's host range, which
  * host writes and device writes mark stale. */
 struct vp_tex_mirror {
@@ -210,12 +234,6 @@ struct vp_tex_mirror {
    uint64_t              dev_addr;
    uint32_t              mip_off[VX_TEX_LOD_MAX + 1];
    uint32_t              layer_stride;
-   /* A sparse resource's page residency bitmap follows its texels in `buf`, at
-    * res_off bytes (0 = none); see gfx_sw_texstate_t for the other fields. */
-   uint32_t              res_off;
-   uint32_t              res_page;
-   uint32_t              res_layer_bits;
-   uint32_t              res_level[VX_TEX_LOD_MAX + 1];
    bool                  dirty;
 };
 
@@ -262,8 +280,9 @@ struct vp_mem_range {
    uint32_t       size;
 };
 
-/* Snapshot of the mapped device-memory ranges, sorted by host address. Returns
- * the count, or -1 when `cap` is too small; NULL `out` asks for the count. */
+/* Snapshot of the mapped device-memory ranges and sparse buffers' reservations,
+ * sorted by host address. Returns the count, or -1 when `cap` is too small; NULL
+ * `out` asks for the count. */
 int vp_screen_mem_ranges(struct pipe_screen *screen, struct vp_mem_range *out,
                          unsigned cap);
 
@@ -272,6 +291,9 @@ bool vp_screen_host_mapped(struct pipe_screen *screen, const void *host);
 
 /* Does all of [host, host+bytes) lie in one mapped device-memory allocation? */
 bool vp_screen_range_mapped(struct pipe_screen *screen, const void *host, uint64_t bytes);
+
+/* Does all of [host, host+bytes) lie in one sparse resource's reservation? */
+bool vp_screen_range_sparse(struct pipe_screen *screen, const void *host, uint64_t bytes);
 
 /* The device copy of the host range [host, host+bytes): its resident buffer
  * (borrowed from the screen) and the range's offset in it. A range inside a
@@ -301,6 +323,42 @@ bool vp_screen_resident_upload(struct pipe_screen *screen, vx_queue_h q,
  * when no page of the range is stale. */
 bool vp_screen_resident_sync(struct pipe_screen *screen, const void *host,
                              uint32_t bytes);
+
+/* Complete the device copy of an image descriptor (struct lp_descriptor) at
+ * `desc`, whose function table still holds the view's static state: a view of
+ * a sparse texture gets its residency bitmap's device address, its origin in
+ * the resource and its tile shape (gfx_sparse_t, at the descriptor's residency
+ * pointer), uploaded on `q` when mirrored; any other view gets a zero bitmap,
+ * which the device reads as fully resident and linearly addressed. *bytes is
+ * raised to the span of the view's tiles. False for a sparse view the device
+ * cannot address. */
+bool vp_screen_image_sparse(struct pipe_screen *screen, vx_queue_h q, void *desc,
+                            uint32_t *bytes);
+
+/* The device address of sparse texture `res`'s residency bitmap (in sync with
+ * the host's), and its tile shape. 0 when it has none the device can read. */
+uint64_t vp_screen_sparse_residency(struct pipe_screen *screen, struct pipe_resource *res,
+                                    uint32_t *shape);
+
+/* Whether `desc` (struct lp_descriptor) is an image view of a sparse texture.
+ * A texel buffer on a sparse buffer is not: the buffer is linear. */
+bool vp_desc_sparse_texture(const void *desc);
+
+/* The tile shape (gfx_sparse_t::shape) of a sparse texture of `fmt` and
+ * `target`, VP_SPARSE_UNADDRESSABLE for a layout the device does not address. */
+#define VP_SPARSE_UNADDRESSABLE UINT32_MAX
+uint32_t vp_sparse_tile_shape(enum pipe_format fmt, enum pipe_texture_target target,
+                              unsigned samples);
+
+/* Whether a level of `w_blocks` x `h_blocks` blocks, rows `row_stride` apart,
+ * tiled as `shape`, keeps every texel where linear addressing puts it. */
+bool vp_sparse_level_linear(uint32_t shape, uint32_t w_blocks, uint32_t h_blocks,
+                            uint64_t row_stride);
+
+/* The tile shape of the sparse texture behind the view `desc`, or
+ * VP_SPARSE_UNADDRESSABLE for one the device does not address or whose
+ * residency the screen does not hold. */
+uint32_t vp_screen_sparse_view_shape(struct pipe_screen *screen, const void *desc);
 
 /* The device wrote [host, host+bytes) where it lives: every texture copy built
  * from those bytes is out of date. The range's own device copy is not. */
@@ -704,8 +762,7 @@ enum vp_cpu_reason {
    VP_CPU_QUERY_RESULT,    /* query result written into a buffer */
    VP_CPU_MESH,            /* mesh/task draw */
    VP_CPU_XFB,             /* transform feedback the device cannot capture */
-   VP_CPU_SPARSE,          /* sparse storage image the device cannot address,
-                            * or whose residency a sparse load asks for */
+   VP_CPU_SPARSE,          /* sparse storage image the device cannot address */
    VP_CPU_NESTED_TRACE,    /* two traces open at once: a ray query in an any-hit or
                             * intersection stage, or interleaved queries */
    VP_CPU_FORCED,          /* $VORTEXPIPE_FORCE_LLVMPIPE */

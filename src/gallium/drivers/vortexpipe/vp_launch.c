@@ -1516,6 +1516,10 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
          uint32_t isize = vp_desc_image_bytes(slot);
          if (!host_base || !isize)
             continue;
+         if (!vp_screen_image_sparse(screen, q, slot, &isize)) {
+            mesa_loge("vortexpipe: launch: sparse image residency not on the device");
+            goto done;
+         }
          vp_desc_image_stamp_format(slot);
          void *img_upload = (void *)(uintptr_t)host_base;
          uint64_t dev_addr = vp_screen_resident_addr(screen, img_upload, isize,

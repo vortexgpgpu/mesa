@@ -24,6 +24,10 @@
 #include "vp_compile.h"          /* vp_compile_set_zacas */
 #include "llvmpipe/lp_public.h"
 #include "llvmpipe/lp_texture.h"   /* struct llvmpipe_resource: a resource's host base */
+#include "gallivm/lp_bld_jit_types.h" /* lp_descriptor, lp_texture_functions */
+#include "gallivm/lp_bld_sample.h"    /* lp_static_texture_state */
+#include "gfx_sparse.h"
+#include "util/format/u_format.h"     /* util_format_get_tilesize */
 #include "nir.h"
 #include "gallivm/lp_bld_nir.h"
 #include "util/u_memory.h"
@@ -190,10 +194,7 @@ vp_screen_resident_dirty_mapped(struct pipe_screen *screen)
       vp_resident_mark_all(&vps->resident[i]);
    }
    for (unsigned i = 0; i < vps->n_tex_mirror; i++) {
-      /* A sparse image's residency changes with its page bindings, which
-       * reach llvmpipe without a gallium call here. */
-      if ((vps->tex_mirror[i].res->bind & PIPE_BIND_LINEAR) ||
-          (vps->tex_mirror[i].res->flags & PIPE_RESOURCE_FLAG_SPARSE))
+      if (vps->tex_mirror[i].res->bind & PIPE_BIND_LINEAR)
          vps->tex_mirror[i].dirty = true;
    }
    simple_mtx_unlock(&vps->resident_lock);
@@ -232,6 +233,21 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
          hi = m->host + m->size;
          in_alloc = true;
          break;
+      }
+   }
+   /* A sparse resource's reservation and its residency bitmap are page
+    * aligned and live as long as the resource, like an allocation. */
+   for (unsigned i = 0; !in_alloc && i < vps->n_sparse; i++) {
+      const struct vp_sparse_res *sp = &vps->sparse[i];
+      const uint8_t *bm = (const uint8_t *)sp->bitmap;
+      if (lo >= sp->host && hi <= sp->host + sp->size) {
+         lo = sp->host;
+         hi = sp->host + sp->size;
+         in_alloc = true;
+      } else if (bm && lo >= bm && hi <= bm + sp->bitmap_bytes) {
+         lo = bm;
+         hi = bm + sp->bitmap_bytes;
+         in_alloc = true;
       }
    }
    simple_mtx_unlock(&vps->mem_lock);
@@ -500,6 +516,308 @@ vp_screen_tex_mirror_put(struct pipe_screen *screen, const struct vp_tex_mirror 
    return true;
 }
 
+/* ---- sparse resources ---------------------------------------------------- */
+
+static struct vp_sparse_res *
+vp_sparse_find_locked(struct vp_screen *vps, const struct pipe_resource *res)
+{
+   for (unsigned i = 0; i < vps->n_sparse; i++) {
+      if (vps->sparse[i].res == res)
+         return &vps->sparse[i];
+   }
+   return NULL;
+}
+
+/* Record a sparse resource llvmpipe just created: its reservation, and for a
+ * texture a residency bitmap with no tile bound. */
+static void
+vp_sparse_add(struct vp_screen *vps, struct pipe_resource *pres)
+{
+   const uint8_t *host = NULL;
+   uint32_t size = 0;
+   if (!vp_resource_host_range(pres, &host, &size) || (uintptr_t)host % VP_RESIDENT_PAGE)
+      return;
+   uint32_t *bitmap = NULL;
+   uint32_t bitmap_bytes = 0;
+   if (llvmpipe_resource_is_texture(pres)) {
+      const uint32_t words = DIV_ROUND_UP(size, 32u << GFX_SPARSE_TILE_LOG2);
+      bitmap_bytes = align(words * (uint32_t)sizeof(uint32_t), VP_RESIDENT_PAGE);
+      if (posix_memalign((void **)&bitmap, VP_RESIDENT_PAGE, bitmap_bytes))
+         return;
+      memset(bitmap, 0, bitmap_bytes);
+   }
+   simple_mtx_lock(&vps->mem_lock);
+   if (vps->n_sparse == vps->sparse_cap) {
+      const unsigned cap = vps->sparse_cap ? vps->sparse_cap * 2 : 16;
+      struct vp_sparse_res *t = realloc(vps->sparse, cap * sizeof *t);
+      if (!t) {
+         simple_mtx_unlock(&vps->mem_lock);
+         free(bitmap);
+         return;
+      }
+      vps->sparse = t;
+      vps->sparse_cap = cap;
+   }
+   vps->sparse[vps->n_sparse++] = (struct vp_sparse_res){
+      .res = pres, .host = host, .size = size, .bitmap = bitmap, .bitmap_bytes = bitmap_bytes,
+   };
+   simple_mtx_unlock(&vps->mem_lock);
+}
+
+/* Drop a sparse resource's record and the device copies of its bitmap; its
+ * reservation's go with the resource's own range. */
+static void
+vp_sparse_forget(struct vp_screen *vps, const struct pipe_resource *pres)
+{
+   uint32_t *bitmap = NULL;
+   uint32_t bitmap_bytes = 0;
+   simple_mtx_lock(&vps->mem_lock);
+   struct vp_sparse_res *sp = vp_sparse_find_locked(vps, pres);
+   if (sp) {
+      bitmap = sp->bitmap;
+      bitmap_bytes = sp->bitmap_bytes;
+      *sp = vps->sparse[--vps->n_sparse];
+   }
+   simple_mtx_unlock(&vps->mem_lock);
+   if (bitmap) {
+      if (vps->dev)
+         vp_resident_evict_range(vps, (const uint8_t *)bitmap, bitmap_bytes);
+      free(bitmap);
+   }
+}
+
+static struct pipe_resource *
+vp_resource_create_unbacked(struct pipe_screen *screen, const struct pipe_resource *templ,
+                            uint64_t *size_required)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   struct pipe_resource *pres = vps->lp_resource_create_unbacked(screen, templ, size_required);
+   if (pres && (pres->flags & PIPE_RESOURCE_FLAG_SPARSE))
+      vp_sparse_add(vps, pres);
+   return pres;
+}
+
+/* Every bind of a sparse resource passes through here. llvmpipe remaps the
+ * tiles' host pages, which an imported reservation follows by construction;
+ * the residency bitmap is brought in line, and the device copies that the
+ * remap made stale -- a mirrored reservation's pages, the bitmap's own copy,
+ * texture packs -- are marked. */
+static bool
+vp_resource_bind_backing(struct pipe_screen *screen, struct pipe_resource *pres,
+                         struct pipe_memory_allocation *pmem, uint64_t fd_offset,
+                         uint64_t size, uint64_t offset)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   const bool ok = vps->lp_resource_bind_backing(screen, pres, pmem, fd_offset, size, offset);
+   if (!ok || !(pres->flags & PIPE_RESOURCE_FLAG_SPARSE))
+      return ok;
+   const uint8_t *host = NULL;
+   uint32_t span = 0;
+   uint32_t *bitmap = NULL;
+   uint32_t bitmap_bytes = 0;
+   simple_mtx_lock(&vps->mem_lock);
+   const struct vp_sparse_res *sp = vp_sparse_find_locked(vps, pres);
+   if (sp && offset < sp->size) {
+      host = sp->host;
+      span = sp->size;
+      bitmap = sp->bitmap;
+      bitmap_bytes = sp->bitmap_bytes;
+   }
+   simple_mtx_unlock(&vps->mem_lock);
+   if (!host)
+      return ok;
+   const uint64_t end = MIN2(offset + size, (uint64_t)span);
+   if (bitmap) {
+      const uint64_t first = offset >> GFX_SPARSE_TILE_LOG2;
+      const uint64_t last = DIV_ROUND_UP(end, 1u << GFX_SPARSE_TILE_LOG2);
+      for (uint64_t t = first; t < last; t++) {
+         if (pmem)
+            bitmap[t / 32] |= 1u << (t % 32);
+         else
+            bitmap[t / 32] &= ~(1u << (t % 32));
+      }
+   }
+   if (vps->dev) {
+      vp_resident_set_dirty(vps, host + offset, (uint32_t)(end - offset), true);
+      if (bitmap)
+         vp_resident_set_dirty(vps, (const uint8_t *)bitmap, bitmap_bytes, true);
+   }
+   return ok;
+}
+
+uint64_t
+vp_screen_sparse_residency(struct pipe_screen *screen, struct pipe_resource *res,
+                           uint32_t *shape)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   *shape = vp_sparse_tile_shape(res->format, res->target, res->nr_samples);
+   if (*shape == VP_SPARSE_UNADDRESSABLE)
+      return 0;
+   const uint8_t *bitmap = NULL;
+   uint32_t bytes = 0;
+   simple_mtx_lock(&vps->mem_lock);
+   const struct vp_sparse_res *sp = vp_sparse_find_locked(vps, res);
+   if (sp) {
+      bitmap = (const uint8_t *)sp->bitmap;
+      bytes = sp->bitmap_bytes;
+   }
+   simple_mtx_unlock(&vps->mem_lock);
+   if (!bitmap)
+      return 0;
+   vx_buffer_h buf = NULL;
+   uint32_t off = 0;
+   const uint64_t addr = vp_screen_resident_addr(screen, bitmap, bytes, &buf, &off);
+   return addr && vp_screen_resident_sync(screen, bitmap, bytes) ? addr : 0;
+}
+
+bool
+vp_desc_sparse_texture(const void *desc)
+{
+   const struct lp_descriptor *d = desc;
+   const struct lp_texture_functions *f = d->functions;
+   return d->image.base && f && f->state.tiled && f->state.res_target != PIPE_BUFFER;
+}
+
+/* llvmpipe's tiled layout (llvmpipe_get_texel_offset, lp_build_tiled_sample_offset)
+ * in gfx_sparse_off's terms: the standard block shape of the resource's format,
+ * for as many dimensions as the resource has. */
+uint32_t
+vp_sparse_tile_shape(enum pipe_format fmt, enum pipe_texture_target target, unsigned samples)
+{
+   unsigned dims = 1;
+   switch (target) {
+   case PIPE_TEXTURE_2D:
+   case PIPE_TEXTURE_CUBE:
+   case PIPE_TEXTURE_RECT:
+   case PIPE_TEXTURE_2D_ARRAY:
+      dims = 2;
+      break;
+   case PIPE_TEXTURE_3D:
+      dims = 3;
+      break;
+   default:
+      break;
+   }
+   if (samples > 1)
+      return VP_SPARSE_UNADDRESSABLE;
+   const uint32_t bpp = util_format_get_blocksize(fmt);
+   /* A 1D tile -- llvmpipe tiles every target not listed above that way,
+    * cube arrays included -- is 64Ki blocks long, longer than any level
+    * (lavapipe's 1D limit is 16384), so a 32Ki-block tile addresses every texel
+    * the same way. */
+   if (dims == 1)
+      return bpp && bpp <= 16 ? GFX_SPARSE_SHAPE(15, 0, 0, bpp) : VP_SPARSE_UNADDRESSABLE;
+   const uint32_t tw = util_format_get_tilesize(fmt, dims, 1, 0);
+   const uint32_t th = util_format_get_tilesize(fmt, dims, 1, 1);
+   const uint32_t td = util_format_get_tilesize(fmt, dims, 1, 2);
+   if (!bpp || bpp > 16 || !util_is_power_of_two_nonzero(tw) ||
+       !util_is_power_of_two_nonzero(th) || !util_is_power_of_two_nonzero(td) ||
+       util_logbase2(tw) > 15 || util_logbase2(th) > 15 || util_logbase2(td) > 15)
+      return VP_SPARSE_UNADDRESSABLE;
+   return GFX_SPARSE_SHAPE(util_logbase2(tw), util_logbase2(th), util_logbase2(td), bpp);
+}
+
+/* Linear addressing, x * bpp + y * row_stride + layer * img_stride, lands
+ * where the tiles put a texel when the level is one tile wide and either has
+ * one row, or its rows are exactly a tile wide and one tile spans its height
+ * or a band of tile rows is a whole 64 KiB tile -- which a 3D tile, several
+ * slices deep, never is. Layers and slices then advance by whole tiles. */
+bool
+vp_sparse_level_linear(uint32_t shape, uint32_t w_blocks, uint32_t h_blocks,
+                       uint64_t row_stride)
+{
+   const uint32_t tw = 1u << GFX_SPARSE_LW(shape), th = 1u << GFX_SPARSE_LH(shape);
+   const uint32_t bpp = GFX_SPARSE_BPP(shape);
+   if (w_blocks > tw)
+      return false;
+   if (h_blocks <= 1)
+      return true;
+   if (row_stride != (uint64_t)tw * bpp)
+      return false;
+   return h_blocks <= th ||
+          (GFX_SPARSE_LD(shape) == 0 && (uint64_t)tw * th * bpp == 1u << GFX_SPARSE_TILE_LOG2);
+}
+
+/* The tile shape of the texture behind a sparse view's descriptor. */
+static uint32_t
+vp_desc_sparse_shape(const struct lp_descriptor *d)
+{
+   const struct lp_static_texture_state *st =
+      &((const struct lp_texture_functions *)d->functions)->state;
+   return vp_sparse_tile_shape(st->res_format, st->res_target, st->tiled_samples);
+}
+
+/* The record of the sparse texture whose reservation holds `base`: its bitmap
+ * and the bytes from `base` to the reservation's end. False when none does. */
+static bool
+vp_sparse_of_base(struct vp_screen *vps, const uint8_t *base, const uint8_t **bitmap,
+                  uint32_t *bitmap_bytes, uint32_t *end)
+{
+   bool found = false;
+   simple_mtx_lock(&vps->mem_lock);
+   for (unsigned i = 0; i < vps->n_sparse && !found; i++) {
+      const struct vp_sparse_res *r = &vps->sparse[i];
+      if (r->bitmap && base >= r->host && base < r->host + r->size) {
+         *bitmap = (const uint8_t *)r->bitmap;
+         *bitmap_bytes = r->bitmap_bytes;
+         *end = (uint32_t)(r->host + r->size - base);
+         found = true;
+      }
+   }
+   simple_mtx_unlock(&vps->mem_lock);
+   return found;
+}
+
+uint32_t
+vp_screen_sparse_view_shape(struct pipe_screen *screen, const void *desc)
+{
+   const struct lp_descriptor *d = desc;
+   const uint8_t *bitmap = NULL;
+   uint32_t bitmap_bytes = 0, end = 0;
+   if (!vp_sparse_of_base(vp_reg_get(screen), d->image.base, &bitmap, &bitmap_bytes, &end))
+      return VP_SPARSE_UNADDRESSABLE;
+   return vp_desc_sparse_shape(d);
+}
+
+bool
+vp_screen_image_sparse(struct pipe_screen *screen, vx_queue_h q, void *desc, uint32_t *bytes)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   gfx_sparse_t sp = { 0 };
+   STATIC_ASSERT(offsetof(struct lp_jit_image, residency) % 8 == 0);
+   STATIC_ASSERT(offsetof(struct lp_jit_image, base_offset) ==
+                 offsetof(struct lp_jit_image, residency) + offsetof(gfx_sparse_t, view_base));
+   STATIC_ASSERT(offsetof(struct lp_jit_image, residency) + sizeof(gfx_sparse_t) <=
+                 offsetof(struct lp_descriptor, functions));
+   uint8_t *const field = (uint8_t *)desc + offsetof(struct lp_descriptor, image) +
+                          offsetof(struct lp_jit_image, residency);
+   bool ok = true;
+   if (vp_desc_sparse_texture(desc)) {
+      const struct lp_descriptor *d = desc;
+      const uint8_t *bitmap = NULL;
+      uint32_t bitmap_bytes = 0, end = 0;
+      /* The tiled offset is exact for every view, linear-looking ones too, and
+       * a residency lookup needs it, so a sparse view is always tiled here. */
+      sp.shape = vp_desc_sparse_shape(d);
+      sp.view_base = d->image.base_offset;
+      ok = vp_sparse_of_base(vps, d->image.base, &bitmap, &bitmap_bytes, &end) &&
+           sp.shape != VP_SPARSE_UNADDRESSABLE;
+      if (ok) {
+         vx_buffer_h buf = NULL;
+         uint32_t off = 0;
+         sp.bitmap = vp_screen_resident_addr(screen, bitmap, bitmap_bytes, &buf, &off);
+         ok = sp.bitmap && vp_screen_resident_upload(screen, q, bitmap, bitmap_bytes);
+         /* The view's tiles reach past where linear rows stop; the span runs
+          * to the end of the reservation, which covers them. */
+         *bytes = MAX2(*bytes, end);
+      }
+      if (!ok)
+         sp = (gfx_sparse_t){ 0 };
+   }
+   memcpy(field, &sp, sizeof sp);
+   return ok;
+}
+
 /* A destroyed resource's device copies must not serve the next resource the
  * allocator places at the same host address: its texture mirrors go, and so
  * does a resident entry of its own range. An entry of the whole allocation it
@@ -535,6 +853,8 @@ vp_resource_destroy(struct pipe_screen *screen, struct pipe_resource *pres)
       }
       simple_mtx_unlock(&vps->resident_lock);
    }
+   if (pres->flags & PIPE_RESOURCE_FLAG_SPARSE)
+      vp_sparse_forget(vps, pres);
    struct pipe_memory_allocation *pmem = NULL;
    if (vps->owned_mem) {
       simple_mtx_lock(&vps->resident_lock);
@@ -561,8 +881,14 @@ vp_resource_create(struct pipe_screen *screen, const struct pipe_resource *templ
 {
    struct vp_screen *vps = vp_reg_get(screen);
    const unsigned foreign = PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED;
+   if (templ->flags & PIPE_RESOURCE_FLAG_SPARSE) {
+      struct pipe_resource *pres = vps->lp_resource_create(screen, templ);
+      if (pres)
+         vp_sparse_add(vps, pres);
+      return pres;
+   }
    if (!p_atomic_read(&vps->import_host) || !vps->owned_mem || (templ->bind & foreign) ||
-       (templ->flags & PIPE_RESOURCE_FLAG_SPARSE) || !screen->resource_create_unbacked)
+       !screen->resource_create_unbacked)
       return vps->lp_resource_create(screen, templ);
 
    uint64_t size = 0;
@@ -733,6 +1059,21 @@ vp_screen_range_mapped(struct pipe_screen *screen, const void *host, uint64_t by
    return hit;
 }
 
+bool
+vp_screen_range_sparse(struct pipe_screen *screen, const void *host, uint64_t bytes)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   const uint8_t *p = host;
+   bool hit = false;
+   simple_mtx_lock(&vps->mem_lock);
+   for (unsigned i = 0; i < vps->n_sparse && !hit; i++) {
+      const struct vp_sparse_res *sp = &vps->sparse[i];
+      hit = p >= sp->host && p + bytes <= sp->host + sp->size;
+   }
+   simple_mtx_unlock(&vps->mem_lock);
+   return hit;
+}
+
 int
 vp_screen_mem_ranges(struct pipe_screen *screen, struct vp_mem_range *out, unsigned cap)
 {
@@ -749,6 +1090,21 @@ vp_screen_mem_ranges(struct pipe_screen *screen, struct vp_mem_range *out, unsig
             return -1;
          }
          out[n] = (struct vp_mem_range){ .host = m->host, .size = (uint32_t)m->size };
+      }
+      n++;
+   }
+   /* A sparse buffer's device address is its reservation (lavapipe hands the
+    * mapping out as the address), so a pointer into it translates too. */
+   for (unsigned i = 0; i < vps->n_sparse; i++) {
+      const struct vp_sparse_res *sp = &vps->sparse[i];
+      if (sp->bitmap)
+         continue;
+      if (out) {
+         if (n == cap) {
+            simple_mtx_unlock(&vps->mem_lock);
+            return -1;
+         }
+         out[n] = (struct vp_mem_range){ .host = sp->host, .size = sp->size };
       }
       n++;
    }
@@ -770,6 +1126,10 @@ vp_screen_destroy(struct pipe_screen *screen)
     * after vps has been freed. */
    screen->resource_destroy = vps->lp_resource_destroy;
    screen->resource_create  = vps->lp_resource_create;
+   if (vps->lp_resource_create_unbacked)
+      screen->resource_create_unbacked = vps->lp_resource_create_unbacked;
+   if (vps->lp_resource_bind_backing)
+      screen->resource_bind_backing = vps->lp_resource_bind_backing;
    /* The device copies and imports go first: an import aliases host pages
     * that freeing the memory below unmaps. */
    for (unsigned i = 0; i < vps->n_resident; i++) {
@@ -796,6 +1156,9 @@ vp_screen_destroy(struct pipe_screen *screen)
    screen->map_memory         = vps->lp_map_memory;
    screen->unmap_memory       = vps->lp_unmap_memory;
    free(vps->mem);
+   for (unsigned i = 0; i < vps->n_sparse; i++)
+      free(vps->sparse[i].bitmap);
+   free(vps->sparse);
    simple_mtx_destroy(&vps->resident_lock);
 
    if (vps->dev) {
@@ -1400,6 +1763,8 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
    vps->lp_free_memory_fd      = screen->free_memory_fd;
    vps->lp_map_memory          = screen->map_memory;
    vps->lp_unmap_memory        = screen->unmap_memory;
+   vps->lp_resource_create_unbacked = screen->resource_create_unbacked;
+   vps->lp_resource_bind_backing    = screen->resource_bind_backing;
    simple_mtx_init(&vps->mem_lock, mtx_plain);
    vp_reg_put(screen, vps);
 
@@ -1423,6 +1788,10 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
    if (vps->lp_free_memory_fd)     screen->free_memory_fd     = vp_free_memory_fd;
    if (vps->lp_map_memory)         screen->map_memory         = vp_map_memory;
    if (vps->lp_unmap_memory)       screen->unmap_memory       = vp_unmap_memory;
+   if (vps->lp_resource_create_unbacked)
+      screen->resource_create_unbacked = vp_resource_create_unbacked;
+   if (vps->lp_resource_bind_backing)
+      screen->resource_bind_backing = vp_resource_bind_backing;
 
    /* Clamp llvmpipe's compute caps to the Vortex hardware cap so well-
     * behaved Vulkan apps that read maxComputeWorkGroupSize /
@@ -1464,6 +1833,24 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
     * by gl_ViewportIndex (setup_vp_slot_t[SETUP_MAX_VIEWPORTS]). */
    ((struct pipe_caps *)&screen->caps)->max_viewports =
       MIN2(screen->caps.max_viewports, SETUP_MAX_VIEWPORTS);
+
+   /* Sparse resources reach the device through the import of their
+    * reservations, so the device offers them only when it can import host
+    * memory: without it every operation moves a copy of the whole virtual
+    * range, and resources aliased on one memory are separate copies. Probed
+    * once with a page of its own. */
+   if (vps->dev) {
+      void *page = NULL;
+      if (!posix_memalign(&page, VP_RESIDENT_PAGE, VP_RESIDENT_PAGE)) {
+         vx_buffer_h probe = (vx_buffer_h)page;
+         if (vx_buffer_create(vps->dev, VP_RESIDENT_PAGE, VX_MEM_READ_WRITE | VX_MEM_IMPORT_HOST,
+                              &probe) == VX_SUCCESS) {
+            ((struct pipe_caps *)&screen->caps)->device_sparse_binding = true;
+            vx_buffer_release(probe);
+         }
+         free(page);
+      }
+   }
 
    /* Tell the lavapipe frontend to leave Vulkan ray queries intact for
     * vortexpipe to lower (vp_nir_lower_ray_tracing_to_rtu) in the stages the

@@ -815,10 +815,22 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
             features->shaderSharedFloat32AtomicMinMax = false;
             features->shaderImageFloat32AtomicMinMax  = false;
          }
-         /* The device's storage-image addressing is linear and a sparse image
-          * is tiled, so no float atomic is offered on a sparse image. */
-         features->sparseImageFloat32Atomics      = false;
-         features->sparseImageFloat32AtomicAdd    = false;
+         /* Sparse resources are offered only where the device reaches their
+          * memory as the binds place it (device_sparse_binding). A float
+          * atomic on a sparse image is the same one as on any image: add
+          * needs the compare-and-swap the screen reports, the others nothing
+          * more, and min/max stays off, as on llvmpipe. */
+         if (!pdevice->pscreen->caps.device_sparse_binding) {
+            features->sparseBinding             = false;
+            features->sparseResidencyBuffer     = false;
+            features->sparseResidencyImage2D    = false;
+            features->sparseResidencyImage3D    = false;
+            features->sparseResidencyAliased    = false;
+            features->sparseImageFloat32Atomics = false;
+         }
+         if (!pdevice->pscreen->caps.device_sparse_binding ||
+             !pdevice->pscreen->caps.image_atomic_float_add)
+            features->sparseImageFloat32AtomicAdd = false;
          features->sparseImageFloat32AtomicMinMax = false;
       }
    }

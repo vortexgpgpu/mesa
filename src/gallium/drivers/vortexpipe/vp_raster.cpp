@@ -127,9 +127,10 @@ vp_log2u(uint32_t n)
 /* The resident SW-sampler descriptor for one texture view under one sampler.
  * Descriptor-only filter bits (the shader reads them; they never reach the HW
  * TEX_FILTER DCR): mag tap (bit0, from tex->filter), min tap (bit3), mip-linear
- * (bit1), mip-enable (bit2) and extended format (bit5). An extended-format
- * sampler routes to the SW sampler, which decodes the formats the FF unit has
- * neither a decoder nor a texel stride for. The mip-0 integer dims address any
+ * (bit1), mip-enable (bit2), extended format (bit5) and tiled (bit10). An
+ * extended-format sampler routes to the SW sampler, which decodes the formats the
+ * FF unit has neither a decoder nor a texel stride for, and so does a sparse
+ * texture's, which only the SW sampler addresses in its tiles. The mip-0 integer dims address any
  * size, power of two or not, on both. Depth formats carry the real VX format so
  * the SW sampler reads and compares raw depth; colour textures stay A8R8G8B8. */
 extern "C" void
@@ -153,15 +154,13 @@ vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev, const struct vp_tex_pa
    ts->depth    = tex->depth;
    ts->wrap_w   = tex->wrap_w;
    ts->levels   = tex->levels ? tex->levels : 1u;
-   ts->residency = tex->residency;
-   ts->res_page = tex->res_page;
-   ts->res_layer_bits = tex->res_layer_bits;
-   memcpy(ts->res_level, tex->res_level, sizeof ts->res_level);
+   ts->sparse = tex->sparse;
    ts->filter = tex->filter
       | (tex->min_filter == VX_TEX_FILTER_BILINEAR ? GFX_SW_TEX_FILTER_MIN_BILINEAR : 0u)
       | (tex->mip_linear ? VX_TEX_FILTER_MIP_LINEAR : 0u)
       | (tex->mip_enable ? GFX_SW_TEX_FILTER_MIP_ENABLE : 0u)
       | (ts->format > (uint32_t)VX_TEX_FORMAT_FF_MAX ? GFX_SW_TEX_FILTER_EXT_FORMAT : 0u)
+      | (tex->sparse.bitmap ? GFX_SW_TEX_FILTER_TILED : 0u)
       | (tex->reduction << VX_TEX_FILTER_REDUCTION_SHIFT)
       | (tex->unnormalized ? GFX_SW_TEX_FILTER_UNNORM : 0u)
       | (tex->seamless ? GFX_SW_TEX_FILTER_SEAMLESS : 0u);
@@ -957,6 +956,10 @@ vp_omstate_fill(gfx_sw_omstate_t *st, const struct vp_om_params *om,
    st->cbuf_sample_stride = om->color_sample_stride;
    st->zbuf_layer_stride = om->depth_layer_stride;
    st->cbuf_layer_stride = om->color_layer_stride;
+   st->zbuf_tiles = om->depth_tiles;
+   st->zbuf_tiles_w = om->depth_tiles_w;
+   st->cbuf_tiles = om->color_tiles;
+   st->cbuf_tiles_w = om->color_tiles_w;
    st->color_format   = om->color_format;
    st->cbuf_writemask4 = om->colormask;
    /* resolve_om_state (host-side derivation, mirrors gfx_sw.h) */
@@ -1131,9 +1134,13 @@ vp_stage_table_build(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
                uint8_t *slot = sb->desc_stage[i] + ioff;
                uint64_t img_host = 0;
                memcpy(&img_host, slot + VP_JIT_IMG_BASE, sizeof img_host);
-               const uint32_t isize = vp_desc_image_bytes(slot);
+               uint32_t isize = vp_desc_image_bytes(slot);
                if (!img_host || !isize) {
                   continue;
+               }
+               if (!vp_screen_image_sparse(screen, q, slot, &isize)) {
+                  mesa_loge("vortexpipe: raster: stage sparse image residency not on the device");
+                  return false;
                }
                vp_desc_image_stamp_format(slot);
                uint32_t ires_off = 0;
@@ -1884,9 +1891,13 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                   uint8_t *slot = fs_desc_stage[i] + ioff;
                   uint64_t img_host = 0;
                   memcpy(&img_host, slot + VP_JIT_IMG_BASE, sizeof img_host);
-                  const uint32_t isize = vp_desc_image_bytes(slot);
+                  uint32_t isize = vp_desc_image_bytes(slot);
                   if (!img_host || !isize) {
                      continue;
+                  }
+                  if (!vp_screen_image_sparse(screen, q, slot, &isize)) {
+                     mesa_loge("vortexpipe: raster: FS sparse image residency not on the device");
+                     goto done;
                   }
                   vp_desc_image_stamp_format(slot);
                   uint32_t ires_off = 0;
@@ -2065,6 +2076,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
             rt[k].cbuf_pitch     = mrt->pitch[k];
             rt[k].cbuf_sample_stride = mrt->sample_stride[k];
             rt[k].cbuf_layer_stride = mrt->layer_stride[k];
+            rt[k].cbuf_tiles     = mrt->tiles[k];
+            rt[k].cbuf_tiles_w   = mrt->tiles_w[k];
             rt[k].blend_mode_rgb = mrt->blend_mode[k] & 0xffff;
             rt[k].blend_mode_a   = mrt->blend_mode[k] >> 16;
             rt[k].blend_src_rgb  =  mrt->blend_func[k]        & 0xff;

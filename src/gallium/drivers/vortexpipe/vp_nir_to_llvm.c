@@ -27,6 +27,7 @@
 #include "gfx_frontend_abi.h" /* rast_vary_t */
 #include "gallivm/lp_bld_jit_types.h" /* lp_descriptor, lp_jit_image */
 #include "gfx_sw_abi.h"      /* gfx_sw_texstate_t (logdim offset for auto-LOD) */
+#include "gfx_sparse.h"      /* gfx_sparse_t: a sparse view's descriptor fields */
 #include "VX_types.h"        /* VX_MEM_OM_BASE_ADDR */
 
 #include <assert.h>          /* static_assert */
@@ -200,6 +201,7 @@ struct vp_tr {
    LLVMBasicBlockRef entry;     /* function entry block (alloca home) */
    LLVMValueRef   tex_f32_slot; /* float[4] the float texture ABI writes, or NULL */
    LLVMValueRef   tex_i32_slot; /* int32[4] the integer texture ABI writes, or NULL */
+   LLVMValueRef   zero_texel;   /* int32[4] of zeros a non-resident load reads, or NULL */
    /* SSA map: [def index][component] -> iN value (bit pattern).
     * For a deref instr, component 0 holds the iptr byte address. */
    LLVMValueRef  *val;
@@ -2316,7 +2318,10 @@ emit_deref(struct vp_tr *t, nir_deref_instr *d)
 static void emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in);
 static void emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in);
 static LLVMValueRef emit_image_texel_off(struct vp_tr *t, nir_intrinsic_instr *in,
-                                         LLVMValueRef desc, unsigned bpp);
+                                         LLVMValueRef desc, unsigned bpp,
+                                         LLVMValueRef coords[3], LLVMValueRef *resident);
+static LLVMValueRef emit_image_load_addr(struct vp_tr *t, LLVMValueRef addr,
+                                         LLVMValueRef resident);
 
 /* A storage image access's texel coordinates, i32: x; the row y, none for a
  * buffer or 1D image; and the layer -- an array layer (taken from y for a 1D
@@ -2351,14 +2356,14 @@ img_is_sparse_load(const nir_intrinsic_instr *in)
           in->intrinsic == nir_intrinsic_bindless_image_sparse_load;
 }
 
-/* A sparse image load's residency code, its last component. The launch refuses
- * a sparse load of a sparse texture (VP_CPU_SPARSE), so every image a device
- * kernel sparse-loads is not a sparse texture, and every texel is resident. */
+/* A sparse image load's residency code, its last component: `resident`, the
+ * i32 emit_image_texel_off answered with. */
 static void
-emit_image_residency(struct vp_tr *t, nir_intrinsic_instr *in)
+emit_image_residency(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef resident)
 {
    ssa_set(t, in->def.index, in->def.num_components - 1,
-           LLVMConstInt(LLVMIntTypeInContext(t->ctx, in->def.bit_size), 1, false));
+           LLVMBuildIntCast2(t->b, resident,
+                             LLVMIntTypeInContext(t->ctx, in->def.bit_size), false, ""));
 }
 
 /* A storage-image value in the 32-bit lane the encoders take: a 16-bit float
@@ -2754,13 +2759,6 @@ emit_scratch_base(struct vp_tr *t)
    }
    return t->scratch_base;
 }
-
-/* lp_jit_image field byte offsets inside a struct lp_descriptor slot. The image
- * union member starts at offset 0, so base aliases an SSBO's data pointer and is
- * read the same way (*(i64*)desc). vp_launch rewrites base host->device. */
-#define VP_JIT_IMG_BASE        0
-#define VP_JIT_IMG_ROW_STRIDE  24
-#define VP_JIT_IMG_BASE_OFFSET 40
 
 /* Load a 32-bit lp_jit_image field at `byte_off` from the descriptor address. */
 static LLVMValueRef
@@ -3959,7 +3957,11 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       const unsigned uf_mant[3] = { 6, 6, 5 };        /* R11G11B10 mantissa bits */
       LLVMValueRef desc = intr_src(t, in, 0);
       LLVMValueRef base = emit_desc_base(t, in, desc, store, "imgbase");
-      LLVMValueRef addr = LLVMBuildAdd(t->b, base, emit_image_texel_off(t, in, desc, bpp), "");
+      LLVMValueRef resident = NULL;
+      LLVMValueRef addr = LLVMBuildAdd(t->b, base,
+         emit_image_texel_off(t, in, desc, bpp, NULL, sparse ? &resident : NULL), "");
+      if (sparse)
+         addr = emit_image_load_addr(t, addr, resident);
       LLVMTypeRef i16 = LLVMInt16TypeInContext(t->ctx);
       LLVMTypeRef half = LLVMHalfTypeInContext(t->ctx);
       const bool sint = store &&
@@ -4116,7 +4118,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
             ssa_set(t, in->def.index, c, img_lane_out(t, val, in->def.bit_size, is_float));
          }
          if (sparse)
-            emit_image_residency(t, in);
+            emit_image_residency(t, in, resident);
       }
       break;
    }
@@ -4134,7 +4136,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       LLVMValueRef desc = intr_src(t, in, 0);
       LLVMValueRef base = emit_desc_base(t, in, desc, true, "imgbase");
       LLVMValueRef addr = emit_store_addr(t,
-         LLVMBuildAdd(t->b, base, emit_image_texel_off(t, in, desc, 4), ""));
+         LLVMBuildAdd(t->b, base, emit_image_texel_off(t, in, desc, 4, NULL, NULL), ""));
       LLVMValueRef p = LLVMBuildIntToPtr(t->b, addr, t->ptr, "");
       emit_atomic_at(t, in, p, 3, is_swap);
       break;
@@ -4473,12 +4475,13 @@ emit_cube_face_fx(struct vp_tr *t, LLVMValueRef sc, LLVMValueRef tc, LLVMValueRe
 }
 
 /* Whether a sample takes the software sampler for its descriptor: the TEX unit
- * decodes its own formats only, and applies a texel offset at the base level
- * only, so a mipmapped texture sampled with one is software. */
+ * decodes its own formats only, addresses linear levels only, and applies a
+ * texel offset at the base level only, so a mipmapped texture sampled with one
+ * is software. */
 static LLVMValueRef
 emit_tex_use_sw(struct vp_tr *t)
 {
-   const uint32_t bits = GFX_SW_TEX_FILTER_EXT_FORMAT |
+   const uint32_t bits = GFX_SW_TEX_FILTER_EXT_FORMAT | GFX_SW_TEX_FILTER_TILED |
                          (t->tex_off_bits ? GFX_SW_TEX_FILTER_MIP_ENABLE : 0u);
    return LLVMBuildICmp(t->b, LLVMIntNE,
       LLVMBuildAnd(t->b, emit_tex_filter_word(t), LLVMConstInt(t->i32, bits, false), ""),
@@ -4597,7 +4600,8 @@ emit_image_typeless_format(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRe
 /* A load from an image whose format the shader does not know -- an input
  * attachment, or a storage image read without a format. gfx_image_load_sw sizes
  * and decodes the texel by the view's VX texel format: four lanes, floats or the
- * stored integers. */
+ * stored integers. A sparse view's texel is located here, by its tile shape,
+ * and handed over with no coordinates. */
 static void
 emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
 {
@@ -4607,6 +4611,7 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
       return;
    }
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+   const bool sparse = img_is_sparse_load(in);
    LLVMValueRef desc = intr_src(t, in, 0);
    LLVMValueRef addr = emit_desc_base(t, in, desc, false, "imgbase");
    if (dim == GLSL_SAMPLER_DIM_MS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
@@ -4616,16 +4621,21 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
          img_desc_u32(t, desc, offsetof(struct lp_jit_image, sample_stride)), t->i64, "");
       addr = LLVMBuildAdd(t->b, addr, LLVMBuildMul(t->b, sample, sstride, ""), "imgaddr");
    }
-   if (t->iptr != t->i64)
-      addr = LLVMBuildTrunc(t->b, addr, t->iptr, "");
    LLVMValueRef row = img_desc_u32(t, desc, offsetof(struct lp_jit_image, row_stride));
    LLVMValueRef istride = img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride));
    LLVMValueRef fmt = emit_image_typeless_format(t, in, desc);
    if (!fmt)
       return;
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
-   LLVMValueRef x, y, layer;
-   img_texel_coords(t, in, &x, &y, &layer);
+   LLVMValueRef c[3];
+   img_texel_coords(t, in, &c[0], &c[1], &c[2]);
+   LLVMValueRef resident = NULL;
+   addr = LLVMBuildAdd(t->b, addr,
+      emit_image_texel_off(t, in, desc, 0, c, sparse ? &resident : NULL), "");
+   if (sparse)
+      addr = emit_image_load_addr(t, addr, resident);
+   if (t->iptr != t->i64)
+      addr = LLVMBuildTrunc(t->b, addr, t->iptr, "");
 
    LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->i32,
                              t->ptr };
@@ -4635,51 +4645,202 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
       fn = LLVMAddFunction(t->mod, "gfx_image_load_sw", fty);
    LLVMValueRef out = tex_i32_scratch(t);
    LLVMValueRef a[8] = { LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), row, istride,
-                         x, y, layer, fmt, out };
+                         c[0], c[1], c[2], fmt, out };
    LLVMBuildCall2(t->b, fty, fn, a, 8, "");
-   const bool sparse = img_is_sparse_load(in);
    const unsigned ncomp = in->def.num_components - (sparse ? 1u : 0u);
-   for (unsigned c = 0; c < ncomp && c < 4; c++) {
-      LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, c, false) };
+   for (unsigned k = 0; k < ncomp && k < 4; k++) {
+      LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, k, false) };
       LLVMValueRef p = LLVMBuildGEP2(t->b, LLVMArrayType(t->i32, 4), out, idx, 2, "");
-      ssa_set(t, in->def.index, c, LLVMBuildLoad2(t->b, t->i32, p, "texel"));
+      ssa_set(t, in->def.index, k, LLVMBuildLoad2(t->b, t->i32, p, "texel"));
    }
    if (sparse)
-      emit_image_residency(t, in);
+      emit_image_residency(t, in, resident);
+}
+
+/* The 64-bit field at `byte_off` of the descriptor at `desc`. */
+static LLVMValueRef
+img_desc_u64(struct vp_tr *t, LLVMValueRef desc, unsigned byte_off)
+{
+   LLVMValueRef a = LLVMBuildAdd(t->b, desc,
+      LLVMConstInt(LLVMTypeOf(desc), byte_off, false), "");
+   return LLVMBuildLoad2(t->b, t->i64, LLVMBuildIntToPtr(t->b, a, t->ptr, ""), "imgfld64");
+}
+
+/* gfx_sparse_off for the texel at (x, y, layer) of a sparse view, in i32: x, y
+ * and a 3D view's slice through the tiles; an array layer, cube face or 1D
+ * array row at the view's image stride, a whole number of tiles. */
+static LLVMValueRef
+emit_sparse_off(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc,
+                LLVMValueRef shape, LLVMValueRef x, LLVMValueRef y, LLVMValueRef layer)
+{
+   const bool is3d = nir_intrinsic_image_dim(in) == GLSL_SAMPLER_DIM_3D;
+   LLVMValueRef one = LLVMConstInt(t->i32, 1, false);
+#define SP_FIELD(sh, m) LLVMBuildAnd(t->b, LLVMBuildLShr(t->b, shape, \
+      LLVMConstInt(t->i32, sh, false), ""), LLVMConstInt(t->i32, m, false), "")
+   LLVMValueRef lw = SP_FIELD(0, 0xf), lh = SP_FIELD(4, 0xf), ld = SP_FIELD(8, 0xf);
+   LLVMValueRef bpp = SP_FIELD(16, 0x1f);
+#undef SP_FIELD
+   LLVMValueRef mw = LLVMBuildSub(t->b, LLVMBuildShl(t->b, one, lw, ""), one, "");
+   LLVMValueRef mh = LLVMBuildSub(t->b, LLVMBuildShl(t->b, one, lh, ""), one, "");
+   LLVMValueRef w = img_desc_u32(t, desc, offsetof(struct lp_jit_image, width));
+   LLVMValueRef tx = LLVMBuildLShr(t->b, LLVMBuildAdd(t->b, w, mw, ""), lw, "tiles_x");
+   LLVMValueRef rows = LLVMBuildLShr(t->b, y, lh, "");
+   LLVMValueRef in_tile = LLVMBuildAdd(t->b, LLVMBuildAnd(t->b, x, mw, ""),
+      LLVMBuildShl(t->b, LLVMBuildAnd(t->b, y, mh, ""), lw, ""), "");
+   if (is3d) {
+      LLVMValueRef md = LLVMBuildSub(t->b, LLVMBuildShl(t->b, one, ld, ""), one, "");
+      LLVMValueRef h = LLVMBuildAnd(t->b,
+         img_desc_u32(t, desc, offsetof(struct lp_jit_image, height)),
+         LLVMConstInt(t->i32, 0xffff, false), "");
+      LLVMValueRef ty = LLVMBuildLShr(t->b, LLVMBuildAdd(t->b, h, mh, ""), lh, "tiles_y");
+      rows = LLVMBuildAdd(t->b, rows,
+         LLVMBuildMul(t->b, LLVMBuildLShr(t->b, layer, ld, ""), ty, ""), "");
+      in_tile = LLVMBuildAdd(t->b, in_tile,
+         LLVMBuildShl(t->b, LLVMBuildAnd(t->b, layer, md, ""),
+                      LLVMBuildAdd(t->b, lw, lh, ""), ""), "");
+   }
+   LLVMValueRef tile = LLVMBuildAdd(t->b, LLVMBuildLShr(t->b, x, lw, ""),
+                                    LLVMBuildMul(t->b, rows, tx, ""), "tile");
+   LLVMValueRef off = LLVMBuildAdd(t->b,
+      LLVMBuildShl(t->b, tile, LLVMConstInt(t->i32, 16, false), ""),
+      LLVMBuildMul(t->b, in_tile, bpp, ""), "sparse_off");
+   if (!is3d)
+      off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, layer,
+         img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride)), ""), "");
+   return off;
 }
 
 /* A storage image texel's byte offset from the image base, which already points
- * at the view's level and first layer: x by the texel size, y by the row stride,
- * the layer (img_texel_coords) by the image stride, and a multisample image's
- * sample by the sample stride. */
+ * at the view's level and first layer. Linearly: x by the texel size `bpp`, y by
+ * the row stride, the layer (img_texel_coords) by the image stride, and a
+ * multisample image's sample by the sample stride. A typeless access (`bpp` 0)
+ * passes its coordinates, `coords`, to the format-aware callee instead, and its
+ * linear offset is 0.
+ *
+ * A sparse view, which the launch marks with its residency bitmap
+ * (vp_screen_image_sparse), is tiled: the branch on the bitmap is uniform per
+ * descriptor, and the tiled offset replaces the linear one -- zeroing `coords`
+ * -- for every texel. `resident`, when asked, receives the texel's residency
+ * as an i32, 1 for an image that is not sparse. A descriptor reached through a
+ * run-time index is never a sparse view (vp_storage_images_addressable). */
 static LLVMValueRef
-emit_image_texel_off(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc, unsigned bpp)
+emit_image_texel_off(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc,
+                     unsigned bpp, LLVMValueRef coords[3], LLVMValueRef *resident)
 {
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
    LLVMValueRef c[3];
    img_texel_coords(t, in, &c[0], &c[1], &c[2]);
-   for (unsigned i = 0; i < 3; i++)
-      c[i] = LLVMBuildZExt(t->b, c[i], t->i64, "");
-   LLVMValueRef row = LLVMBuildZExt(t->b,
-      img_desc_u32(t, desc, offsetof(struct lp_jit_image, row_stride)), t->i64, "");
-   LLVMValueRef istride = LLVMBuildZExt(t->b,
-      img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride)), t->i64, "");
-   LLVMValueRef off = LLVMBuildMul(t->b, c[0], LLVMConstInt(t->i64, bpp, false), "");
-   off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, c[1], row, ""), "");
-   off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, c[2], istride, ""), "");
-   if (dim == GLSL_SAMPLER_DIM_MS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
-      LLVMValueRef sample = LLVMBuildZExt(t->b, ssa_get(t, in->src[2].ssa->index, 0), t->i64, "");
-      LLVMValueRef sstride = LLVMBuildZExt(t->b,
-         img_desc_u32(t, desc, offsetof(struct lp_jit_image, sample_stride)), t->i64, "");
-      off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, sample, sstride, ""), "");
+   LLVMValueRef off = LLVMConstInt(t->i64, 0, false);
+   if (bpp) {
+      LLVMValueRef c64[3];
+      for (unsigned i = 0; i < 3; i++)
+         c64[i] = LLVMBuildZExt(t->b, c[i], t->i64, "");
+      LLVMValueRef row = LLVMBuildZExt(t->b,
+         img_desc_u32(t, desc, offsetof(struct lp_jit_image, row_stride)), t->i64, "");
+      LLVMValueRef istride = LLVMBuildZExt(t->b,
+         img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride)), t->i64, "");
+      off = LLVMBuildMul(t->b, c64[0], LLVMConstInt(t->i64, bpp, false), "");
+      off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, c64[1], row, ""), "");
+      off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, c64[2], istride, ""), "");
+      if (dim == GLSL_SAMPLER_DIM_MS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
+         LLVMValueRef sample = LLVMBuildZExt(t->b, ssa_get(t, in->src[2].ssa->index, 0),
+                                             t->i64, "");
+         LLVMValueRef sstride = LLVMBuildZExt(t->b,
+            img_desc_u32(t, desc, offsetof(struct lp_jit_image, sample_stride)), t->i64, "");
+         off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, sample, sstride, ""), "");
+      }
    }
-   return off;
+   LLVMValueRef one = LLVMConstInt(t->i32, 1, false);
+   if (vp_desc_indexed(in) >= 0 || dim == GLSL_SAMPLER_DIM_BUF ||
+       dim == GLSL_SAMPLER_DIM_SUBPASS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS ||
+       dim == GLSL_SAMPLER_DIM_MS) {
+      if (resident)
+         *resident = one;
+      return off;
+   }
+
+   const unsigned res_off = offsetof(struct lp_descriptor, image) +
+                            offsetof(struct lp_jit_image, residency);
+   LLVMValueRef bitmap = img_desc_u64(t, desc, res_off);
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_lin = LLVMGetInsertBlock(t->b);
+   LLVMBasicBlockRef bb_sp = LLVMAppendBasicBlockInContext(t->ctx, fn, "img_sparse");
+   LLVMBasicBlockRef bb_join = LLVMAppendBasicBlockInContext(t->ctx, fn, "img_sparse_done");
+   LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntNE, bitmap,
+                                       LLVMConstInt(t->i64, 0, false), ""), bb_sp, bb_join);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_sp);
+   LLVMValueRef shape = img_desc_u32(t, desc, res_off + offsetof(gfx_sparse_t, shape));
+   LLVMValueRef toff = emit_sparse_off(t, in, desc, shape, c[0], c[1], c[2]);
+   LLVMValueRef bit = one;
+   if (resident) {
+      LLVMValueRef boff = LLVMBuildAdd(t->b,
+         img_desc_u32(t, desc, res_off + offsetof(gfx_sparse_t, view_base)), toff, "");
+      LLVMValueRef waddr = LLVMBuildAdd(t->b, bitmap, LLVMBuildZExt(t->b,
+         LLVMBuildShl(t->b, LLVMBuildLShr(t->b, boff, LLVMConstInt(t->i32, 21, false), ""),
+                      LLVMConstInt(t->i32, 2, false), ""), t->i64, ""), "");
+      LLVMValueRef word = LLVMBuildLoad2(t->b, t->i32,
+         LLVMBuildIntToPtr(t->b, waddr, t->ptr, ""), "residency");
+      LLVMValueRef sh = LLVMBuildAnd(t->b,
+         LLVMBuildLShr(t->b, boff, LLVMConstInt(t->i32, 16, false), ""),
+         LLVMConstInt(t->i32, 31, false), "");
+      bit = LLVMBuildAnd(t->b, LLVMBuildLShr(t->b, word, sh, ""), one, "resident");
+   }
+   LLVMValueRef toff64 = LLVMBuildZExt(t->b, toff, t->i64, "");
+   LLVMBasicBlockRef bb_sp_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_join);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_join);
+   LLVMBasicBlockRef from[2] = { bb_lin, bb_sp_end };
+   LLVMValueRef phi = LLVMBuildPhi(t->b, t->i64, "texel_off");
+   LLVMValueRef offs[2] = { off, toff64 };
+   LLVMAddIncoming(phi, offs, from, 2);
+   if (resident) {
+      LLVMValueRef rphi = LLVMBuildPhi(t->b, t->i32, "texel_resident");
+      LLVMValueRef rs[2] = { one, bit };
+      LLVMAddIncoming(rphi, rs, from, 2);
+      *resident = rphi;
+   }
+   if (coords) {
+      LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+      for (unsigned i = 0; i < 3; i++) {
+         LLVMValueRef cphi = LLVMBuildPhi(t->b, t->i32, "texel_coord");
+         LLVMValueRef cs[2] = { coords[i], zero };
+         LLVMAddIncoming(cphi, cs, from, 2);
+         coords[i] = cphi;
+      }
+   }
+   return phi;
+}
+
+/* The address a sparse load reads: the texel's when it is resident, else a
+ * zeroed texel, so a texel on an unbound tile reads as zero whatever was last
+ * stored to that tile's host page. */
+static LLVMValueRef
+emit_image_load_addr(struct vp_tr *t, LLVMValueRef addr, LLVMValueRef resident)
+{
+   if (!t->zero_texel) {
+      LLVMBasicBlockRef cur = LLVMGetInsertBlock(t->b);
+      LLVMValueRef first = LLVMGetFirstInstruction(t->entry);
+      if (first)
+         LLVMPositionBuilderBefore(t->b, first);
+      else
+         LLVMPositionBuilderAtEnd(t->b, t->entry);
+      LLVMTypeRef ty = LLVMArrayType(t->i32, 4);
+      t->zero_texel = LLVMBuildAlloca(t->b, ty, "zero_texel");
+      LLVMBuildStore(t->b, LLVMConstNull(ty), t->zero_texel);
+      LLVMPositionBuilderAtEnd(t->b, cur);
+   }
+   LLVMValueRef zaddr = LLVMBuildPtrToInt(t->b, t->zero_texel, LLVMTypeOf(addr), "");
+   return LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntNE, resident,
+                                              LLVMConstInt(t->i32, 0, false), ""),
+                          addr, zaddr, "load_addr");
 }
 
 /* A store to an image whose format the shader does not know: gfx_image_store_sw
  * encodes the four lanes by the view's VX texel format, the one the descriptor
- * carries for a typeless load. A discarded fragment skips it, as it skips every
- * side effect. */
+ * carries for a typeless load. A sparse view's texel is located as for the
+ * load. A discarded fragment skips it, as it skips every side effect. */
 static void
 emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
 {
@@ -4698,21 +4859,22 @@ emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
          img_desc_u32(t, desc, offsetof(struct lp_jit_image, sample_stride)), t->i64, "");
       addr = LLVMBuildAdd(t->b, addr, LLVMBuildMul(t->b, sample, sstride, ""), "imgaddr");
    }
-   if (t->iptr != t->i64)
-      addr = LLVMBuildTrunc(t->b, addr, t->iptr, "");
    LLVMValueRef row = img_desc_u32(t, desc, offsetof(struct lp_jit_image, row_stride));
    LLVMValueRef istride = img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride));
    LLVMValueRef fmt = emit_image_typeless_format(t, in, desc);
    if (!fmt)
       return;
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
-   LLVMValueRef x, y, layer;
-   img_texel_coords(t, in, &x, &y, &layer);
+   LLVMValueRef c[3];
+   img_texel_coords(t, in, &c[0], &c[1], &c[2]);
+   addr = LLVMBuildAdd(t->b, addr, emit_image_texel_off(t, in, desc, 0, c, NULL), "");
+   if (t->iptr != t->i64)
+      addr = LLVMBuildTrunc(t->b, addr, t->iptr, "");
    LLVMValueRef lanes = tex_i32_scratch(t);
-   for (unsigned c = 0; c < 4; c++) {
-      LLVMValueRef v = c < nir_src_num_components(in->src[3])
-                     ? ssa_get(t, in->src[3].ssa->index, c) : NULL;
-      LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, c, false) };
+   for (unsigned k = 0; k < 4; k++) {
+      LLVMValueRef v = k < nir_src_num_components(in->src[3])
+                     ? ssa_get(t, in->src[3].ssa->index, k) : NULL;
+      LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, k, false) };
       LLVMBuildStore(t->b, v ? v : zero,
                      LLVMBuildGEP2(t->b, LLVMArrayType(t->i32, 4), lanes, idx, 2, ""));
    }
@@ -4732,7 +4894,7 @@ emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    if (!fn)
       fn = LLVMAddFunction(t->mod, "gfx_image_store_sw", fty);
    LLVMValueRef a[8] = { LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), row, istride,
-                         x, y, layer, fmt, lanes };
+                         c[0], c[1], c[2], fmt, lanes };
    LLVMBuildCall2(t->b, fty, fn, a, 8, "");
    if (bb_done) {
       LLVMBuildBr(t->b, bb_done);
@@ -6402,9 +6564,14 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
       /* texelFetchOffset: the offset is a texel delta added to the integer coord. */
       LLVMValueRef x = off_x ? LLVMBuildAdd(t->b, u, off_x, "") : u;
       LLVMValueRef y = off_y ? LLVMBuildAdd(t->b, v, off_y, "") : v;
-      /* 2D array: coord.z is the integer layer slice. */
+      /* 2D array: coord.z is the integer layer slice; 3D: the depth slice,
+       * which the fetch addresses as a layer of the level. */
+      const bool fetch_3d = tex->sampler_dim == GLSL_SAMPLER_DIM_3D;
       LLVMValueRef layer = tex->is_array ? ssa_get(t, coord_ssa, layer_comp)
-                                         : LLVMConstInt(t->i32, 0, false);
+                         : fetch_3d ? ssa_get(t, coord_ssa, 2)
+                                    : LLVMConstInt(t->i32, 0, false);
+      if (fetch_3d && off_z)
+         layer = LLVMBuildAdd(t->b, layer, off_z, "");
       /* An isampler/usampler must yield the stored integer; everything else takes
        * the float path, where a float-format texel keeps its real magnitude (its
        * range is not [0,1]) and a non-float format decodes to the same [0,1]
@@ -6413,7 +6580,7 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
       nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
       if (base == nir_type_int || base == nir_type_uint) {
          emit_tex_unpack_i32(t, tex, emit_tex_fetch_i32(t, x, y, lod, layer));
-      } else if (tex->is_array) {
+      } else if (tex->is_array || fetch_3d) {
          emit_tex_unpack_f32(t, tex, emit_tex_fetch_array_f32(t, x, y, layer, lod));
       } else {
          emit_tex_unpack_f32(t, tex, emit_tex_fetch_f32(t, x, y, lod));
@@ -6677,6 +6844,10 @@ emit_tex_residency(struct vp_tr *t, nir_tex_instr *tex)
               LLVMConstReal(t->f32, (double)(1 << VX_TEX_LOD_FRAC_BITS)), ""), t->i32, "")
          : NULL;
       emit_tex_resolve_lod_for(t, tex, coord_ssa, lod_src, bias_q8, &lod, &filter);
+   } else if (tex->op == nir_texop_tg4) {
+      /* A gather reads the 2x2 footprint of the base level whatever the
+       * sampler's filter. */
+      filter = LLVMConstInt(t->i32, VX_TEX_FILTER_BILINEAR, false);
    }
    z = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, z, zero, ""), zero, z, "");
    LLVMTypeRef params[8] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->i32, t->i32 };
@@ -11469,7 +11640,6 @@ vp_scan_descs_into(struct nir_shader *nir, struct vp_desc *out, unsigned cap)
             unsigned elem_bytes = 1;            /* SSBO: num_elements is bytes */
             unsigned cbuf_index = VP_CBUF_SET0;  /* until the address says otherwise */
             bool writable = false;
-            bool sparse_load = false;
             switch (in->intrinsic) {
             case nir_intrinsic_load_ssbo:
                off = vp_desc_addr_offset(in->src[0].ssa, &cbuf_index);
@@ -11495,8 +11665,6 @@ vp_scan_descs_into(struct nir_shader *nir, struct vp_desc *out, unsigned cap)
                FALLTHROUGH;
             case nir_intrinsic_image_sparse_load:
             case nir_intrinsic_bindless_image_sparse_load:
-               sparse_load = img_is_sparse_load(in);
-               FALLTHROUGH;
             case nir_intrinsic_image_load:
             case nir_intrinsic_bindless_image_load:
                /* storage image: src[0] is the bindless descriptor address, in
@@ -11555,16 +11723,14 @@ vp_scan_descs_into(struct nir_shader *nir, struct vp_desc *out, unsigned cap)
                continue;
             /* Distinct by (cbuf_index, offset): the same byte offset in two sets
              * is two different descriptors. A descriptor that is both loaded
-             * and stored appears once per access, so writability and sparse
-             * loads accumulate onto the entry already recorded -- dropping the
-             * duplicate outright would lose the store when the load was seen
-             * first. */
+             * and stored appears once per access, so writability accumulates
+             * onto the entry already recorded -- dropping the duplicate
+             * outright would lose the store when the load was seen first. */
             bool dup = false;
             for (unsigned k = 0; k < n; k++)
                if (out[k].offset == (unsigned)off &&
                    out[k].cbuf_index == cbuf_index) {
                   out[k].writable |= writable;
-                  out[k].sparse_load |= sparse_load;
                   dup = true;
                   break;
                }
@@ -11575,7 +11741,6 @@ vp_scan_descs_into(struct nir_shader *nir, struct vp_desc *out, unsigned cap)
             out[n].kind       = kind;
             out[n].elem_bytes = elem_bytes;
             out[n].writable   = writable;
-            out[n].sparse_load = sparse_load;
             n++;
          }
       }

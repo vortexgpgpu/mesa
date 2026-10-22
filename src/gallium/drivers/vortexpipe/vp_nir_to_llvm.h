@@ -438,9 +438,6 @@ struct vp_desc {
     * only ever loaded holds the bytes it was uploaded with, and copying those
     * back is pure work. */
    bool              writable;
-   /* True when this shader reads the descriptor with a sparse image load, whose
-    * residency code the launch must be able to answer for the bound view. */
-   bool              sparse_load;
 };
 #define VP_MAX_DESCS 256
 

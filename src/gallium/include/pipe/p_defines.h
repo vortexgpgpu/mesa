@@ -829,6 +829,10 @@ struct pipe_caps {
     * shaders, as it does for compute, instead of dropping every barrier
     * outside compute. Defaults false. */
    bool graphics_memory_barriers;
+   /* The device reaches a sparse resource's memory where its binds put it
+    * (vortexpipe, through host import). When clear, the lavapipe frontend on
+    * vortexpipe withholds sparse binding and residency. Defaults false. */
+   bool device_sparse_binding;
    bool npot_textures;
    bool anisotropic_filter;
    bool occlusion_query;

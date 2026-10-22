@@ -392,7 +392,8 @@ static bool vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
                               int cbuf, const uint8_t *blob, uint32_t bytes,
                               bool want_tex, bool want_fmt, struct vp_tex_heap *heap);
 static bool vp_desc_is_view(const struct vp_context *vp, const struct lp_descriptor *d);
-static bool vp_storage_images_addressable(const struct vp_context *vp,
+static bool vp_storage_images_addressable(struct pipe_screen *screen,
+                                          const struct vp_context *vp,
                                           const struct vp_desc *descs, uint32_t num_descs,
                                           uint32_t indexed_cbufs,
                                           const void *const data[GFX_FS_DESC_SLOTS],
@@ -554,7 +555,7 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
          cb.data[i] = (const uint8_t *)m + vp->cbuf_off[i];
          cb.size[i] = vp->cbuf_sz[i];
       }
-      if (cb_ok && !vp_storage_images_addressable(vp, cso->descs, cso->num_descs,
+      if (cb_ok && !vp_storage_images_addressable(pipe->screen, vp, cso->descs, cso->num_descs,
                                                   cso->indexed_cbufs, cb.data, cb.size)) {
          why = VP_CPU_SPARSE;
          cb_ok = false;
@@ -2679,12 +2680,14 @@ vp_set_framebuffer_state(struct pipe_context *pipe,
 }
 
 /* Where the merger finds one attachment: its first layer's sample 0 image, the
- * bytes per row, between sample images and between layers. */
+ * bytes per row, between sample images and between layers, and for a sparse
+ * attachment stored in tiles their shape and its width in blocks. */
 struct vp_fb_target {
    uint64_t dev;
    uint32_t pitch;
    uint32_t sample_stride;
    uint32_t layer_stride;
+   uint32_t tiles, tiles_w;
 };
 
 static void vp_dirty_resource(struct pipe_context *pipe, struct pipe_resource *res);
@@ -2795,10 +2798,40 @@ vp_plane_pitch(uint32_t w, uint32_t bpp, uint32_t layers)
    return align(w * bpp, layers > 1u ? 64u : 4u);
 }
 
+/* The tile shape of level `level` of a sparse attachment the merger has to
+ * address through its tiles; 0 for an attachment whose rows are linear. */
+static uint32_t
+vp_fb_tiles(const struct pipe_resource *res, unsigned level)
+{
+   if (!res || !(res->flags & PIPE_RESOURCE_FLAG_SPARSE))
+      return 0;
+   const uint32_t shape = vp_sparse_tile_shape(res->format, res->target, res->nr_samples);
+   if (shape == VP_SPARSE_UNADDRESSABLE)
+      return shape;
+   const struct llvmpipe_resource *lpr = llvmpipe_resource_const(res);
+   return vp_sparse_level_linear(shape,
+                                 util_format_get_nblocksx(res->format, u_minify(res->width0, level)),
+                                 util_format_get_nblocksy(res->format, u_minify(res->height0, level)),
+                                 lpr->row_stride[level]) ? 0 : shape;
+}
+
+/* Whether a bound attachment is a sparse one stored in tiles. */
+static bool
+vp_fb_tiled(const struct vp_context *vp)
+{
+   for (unsigned k = 0; k < (unsigned)vp->fb_nr_cbufs && k < GFX_OM_MAX_RT; k++) {
+      if (vp->fb_cbufs[k] && vp_fb_tiles(vp->fb_cbufs[k], vp->fb_cbuf_level[k]))
+         return true;
+   }
+   return vp->fb_depth && vp_fb_tiles(vp->fb_depth, vp->fb_zs_level);
+}
+
 /* The attachment itself as the merger's target, when its storage is an
- * allocation imported into the device address space and the merger can address
- * it: 64-byte aligned images, layer after layer -- a multiview pass moves the
- * base a layer at a time -- with word-aligned rows. */
+ * allocation or sparse reservation imported into the device address space and
+ * the merger can address it: 64-byte aligned images, layer after layer -- a
+ * multiview pass moves the base a layer at a time -- with word-aligned rows. A
+ * sparse attachment's layers are whole tiles; one stored in tiles is addressed
+ * through them, which a 3D one's slices are not. */
 static bool
 vp_fb_inplace(struct pipe_context *pipe, struct pipe_resource *res, unsigned level,
               unsigned layer, struct vp_fb_target *t)
@@ -2807,7 +2840,12 @@ vp_fb_inplace(struct pipe_context *pipe, struct pipe_resource *res, unsigned lev
    uint32_t size = 0;
    if (!res || !llvmpipe_resource_is_texture(res) || !vp_screen_imports(pipe->screen) ||
        !vp_resource_host_range(res, &base, &size) ||
-       !vp_screen_range_mapped(pipe->screen, base, size))
+       (!vp_screen_range_mapped(pipe->screen, base, size) &&
+        !vp_screen_range_sparse(pipe->screen, base, size)))
+      return false;
+   t->tiles = vp_fb_tiles(res, level);
+   t->tiles_w = util_format_get_nblocksx(res->format, u_minify(res->width0, level));
+   if (t->tiles == VP_SPARSE_UNADDRESSABLE || GFX_SPARSE_LD(t->tiles))
       return false;
    vx_buffer_h buf = NULL;
    uint32_t off = 0;
@@ -3174,6 +3212,10 @@ vp_om_bind_targets(struct vp_om_params *om, const struct vp_fb_target color[GFX_
    om->depth_pitch         = depth->pitch;
    om->depth_sample_stride = depth->sample_stride;
    om->depth_layer_stride  = depth->layer_stride;
+   om->color_tiles         = color[0].tiles;
+   om->color_tiles_w       = color[0].tiles_w;
+   om->depth_tiles         = depth->tiles;
+   om->depth_tiles_w       = depth->tiles_w;
 }
 
 /* The same for every attachment of a software-merged set. An unbound attachment
@@ -3187,6 +3229,8 @@ vp_mrt_bind_targets(struct vp_mrt_params *mrt, const struct vp_fb_target color[G
       mrt->pitch[k]         = t->pitch;
       mrt->sample_stride[k] = t->sample_stride;
       mrt->layer_stride[k]  = t->layer_stride;
+      mrt->tiles[k]         = t->tiles;
+      mrt->tiles_w[k]       = t->tiles_w;
    }
 }
 
@@ -3634,14 +3678,36 @@ vp_tex_buffer_view(struct pipe_context *pipe, struct vp_context *vp,
    return true;
 }
 
-/* A view starting at array layer `first_layer`: each level's texels and its
- * residency bits start that many layers in. */
+static bool
+vp_vx_tex_format_is_block(uint32_t vx_format)
+{
+   return vx_format >= (uint32_t)VX_TEX_FORMAT_BC1 &&
+          vx_format <= (uint32_t)VX_TEX_FORMAT_BC7_SRGB;
+}
+
+/* The units a level is stored in along one axis of `n` texels: texels, or the
+ * 4-texel blocks of a block-compressed format. */
+static uint32_t
+vp_tex_units(uint32_t n, bool blk)
+{
+   return blk ? (n + 3u) / 4u : n;
+}
+
+/* A view starting at array layer `first_layer` -- for a 2D view of a 3D
+ * texture, at that slice: each level's texels start that many layers in, which
+ * for a sparse 3D level is inside its tiles. */
 static void
 vp_tex_first_layer(struct vp_tex_params *tp, uint32_t first_layer)
 {
+   const uint32_t shape = tp->sparse.shape;
+   const bool blk = vp_vx_tex_format_is_block(tp->format);
    for (uint32_t l = 0; l <= (uint32_t)VX_TEX_LOD_MAX; l++) {
-      tp->mip_off[l] += first_layer * tp->slice_pitch[l];
-      tp->res_level[l] += first_layer * tp->res_layer_bits;
+      if (GFX_SPARSE_LD(shape))
+         tp->mip_off[l] += gfx_sparse_off(shape, vp_tex_units(MAX2(tp->width >> l, 1u), blk),
+                                          vp_tex_units(MAX2(tp->height >> l, 1u), blk),
+                                          0, 0, first_layer);
+      else
+         tp->mip_off[l] += first_layer * tp->slice_pitch[l];
    }
 }
 
@@ -3679,146 +3745,32 @@ vp_tex_rebase_level(struct vp_tex_params *tex, uint64_t *tex_dev, uint32_t base_
       tex->mip_off[i] = tex->mip_off[src] - base_byte;
       tex->row_pitch[i] = tex->row_pitch[src];
       tex->slice_pitch[i] = tex->slice_pitch[src];
-      tex->res_level[i] = tex->res_level[src];
    }
+   tex->sparse.view_base += base_byte;
    tex->width  = (tex->width  >> base_lvl) ? (tex->width  >> base_lvl) : 1u;
    tex->height = (tex->height >> base_lvl) ? (tex->height >> base_lvl) : 1u;
    if (tex->is_3d)
       tex->depth = (tex->depth >> base_lvl) ? (tex->depth >> base_lvl) : 1u;
 }
 
-/* The page residency of a sparse resource, one bit per sparse page, level by
- * level within each layer: whether llvmpipe has memory bound under the page's
- * first texel. Returned bytes are appended to the resource's mirror. */
-static uint8_t *
-vp_sparse_bitmap(struct pipe_resource *res, struct vp_tex_mirror *m, uint32_t *out_bytes)
-{
-   if (!(res->flags & PIPE_RESOURCE_FLAG_SPARSE))
-      return NULL;
-   const struct llvmpipe_resource *lpr = llvmpipe_resource(res);
-   if (!lpr->residency)
-      return NULL;
-   const bool is_3d = res->target == PIPE_TEXTURE_3D;
-   const unsigned dims = is_3d ? 3u : (res->target == PIPE_TEXTURE_1D ||
-                                       res->target == PIPE_TEXTURE_1D_ARRAY) ? 1u : 2u;
-   uint32_t pg[3], lg[3];
-   for (unsigned a = 0; a < 3; a++) {
-      pg[a] = util_format_get_tilesize(res->format, dims, MAX2(res->nr_samples, 1), a);
-      if (!pg[a])
-         pg[a] = 1;
-      lg[a] = util_logbase2(pg[a]);
-   }
-   const uint32_t last = MIN2(res->last_level, (unsigned)VX_TEX_LOD_MAX);
-   uint32_t bits = 0;
-   for (uint32_t l = 0; l <= last; l++) {
-      m->res_level[l] = bits;
-      const uint32_t w = u_minify(res->width0, l), h = u_minify(res->height0, l);
-      const uint32_t d = is_3d ? u_minify(res->depth0, l) : 1u;
-      bits += DIV_ROUND_UP(w, pg[0]) * DIV_ROUND_UP(h, pg[1]) * (is_3d ? DIV_ROUND_UP(d, pg[2]) : 1u);
-   }
-   for (uint32_t l = last + 1; l <= (uint32_t)VX_TEX_LOD_MAX; l++)
-      m->res_level[l] = m->res_level[last];
-   const uint32_t layers = is_3d ? 1u : MAX2(res->array_size, 1u);
-   m->res_layer_bits = bits;
-   m->res_page = lg[0] | (lg[1] << 8) | (lg[2] << 16);
-   const uint32_t bytes = DIV_ROUND_UP(bits * layers, 32u) * 4u;
-   uint32_t *bm = calloc(1, bytes ? bytes : 4u);
-   if (!bm)
-      return NULL;
-   for (uint32_t layer = 0; layer < layers; layer++) {
-      for (uint32_t l = 0; l <= last; l++) {
-         const uint32_t w = u_minify(res->width0, l), h = u_minify(res->height0, l);
-         const uint32_t d = is_3d ? u_minify(res->depth0, l) : 1u;
-         const uint32_t pw = DIV_ROUND_UP(w, pg[0]), ph = DIV_ROUND_UP(h, pg[1]);
-         const uint32_t pd = is_3d ? DIV_ROUND_UP(d, pg[2]) : 1u;
-         for (uint32_t bz = 0; bz < pd; bz++)
-            for (uint32_t by = 0; by < ph; by++)
-               for (uint32_t bx = 0; bx < pw; bx++) {
-                  const uint32_t off = llvmpipe_get_texel_offset(res, l, bx * pg[0], by * pg[1],
-                                                                 is_3d ? bz * pg[2] : layer);
-                  if (BITSET_TEST(lpr->residency, off / (64 * 1024))) {
-                     const uint32_t bit = layer * bits + m->res_level[l] +
-                                          (bz * ph + by) * pw + bx;
-                     bm[bit >> 5] |= 1u << (bit & 31u);
-                  }
-               }
-      }
-   }
-   *out_bytes = bytes;
-   return (uint8_t *)bm;
-}
-
-/* Append a sparse resource's residency bitmap to its mirror's texels. */
-static bool
-vp_sparse_append(struct pipe_resource *res, struct vp_tex_mirror *m, uint8_t **texbuf,
-                 size_t *bytes)
-{
-   uint32_t bm_bytes = 0;
-   uint8_t *bm = vp_sparse_bitmap(res, m, &bm_bytes);
-   if (!bm)
-      return true;
-   const size_t at = ALIGN(*bytes, 4);
-   uint8_t *nb = realloc(*texbuf, at + bm_bytes);
-   if (!nb) {
-      free(bm);
-      return false;
-   }
-   memcpy(nb + at, bm, bm_bytes);
-   free(bm);
-   *texbuf = nb;
-   *bytes = at + bm_bytes;
-   m->res_off = (uint32_t)at;
-   return true;
-}
-
-static void
-vp_tex_residency_out(const struct vp_tex_mirror *m, struct vp_tex_params *tp)
-{
-   if (!tp)
-      return;
-   tp->residency = m->res_off ? m->dev_addr + m->res_off : 0u;
-   tp->samples = 0;
-   tp->sample_stride = 0;
-   tp->res_page = m->res_page;
-   tp->res_layer_bits = m->res_layer_bits;
-   memcpy(tp->res_level, m->res_level, sizeof tp->res_level);
-}
-
-static bool
-vp_vx_tex_format_is_block(uint32_t vx_format)
-{
-   return vx_format >= (uint32_t)VX_TEX_FORMAT_BC1 &&
-          vx_format <= (uint32_t)VX_TEX_FORMAT_BC7_SRGB;
-}
-
-/* The units a level is stored in along one axis of `n` texels: texels, or the
- * 4-texel blocks of a block-compressed format. */
-static uint32_t
-vp_tex_units(uint32_t n, bool blk)
-{
-   return blk ? (n + 3u) / 4u : n;
-}
-
-/* The device copy of a texture that is not sampled where it lives: a sparse one,
- * whose pages bind to memory behind gallium's back, or one stored outside every
- * device-visible allocation. Single-sample only. The mip chain is read back into
- * a tight host buffer -- decoded to A8R8G8B8 for an FF-format colour resource,
- * verbatim for whatever the SW sampler decodes itself -- and uploaded once into a
- * screen-owned mirror with any page residency appended, which every write to the
- * resource invalidates and its destruction evicts. */
+/* The device copy of a texture that is not sampled where it lives: one stored
+ * outside every device-visible allocation. Single-sample only. The mip chain is
+ * read back into a tight host buffer -- decoded to A8R8G8B8 for an FF-format
+ * colour resource, verbatim for whatever the SW sampler decodes itself -- and
+ * uploaded once into a screen-owned mirror, which every write to the resource
+ * invalidates and its destruction evicts. */
 static bool
 vp_tex_upload_host(struct pipe_context *pipe, struct vp_context *vp,
                    struct pipe_resource *res, enum pipe_format src_format,
                    uint32_t w, uint32_t h, uint32_t vx_format, uint32_t bpp,
                    uint64_t *tex_dev, uint32_t mip_off[VX_TEX_LOD_MAX + 1],
-                   uint32_t *layer_stride_out, struct vp_tex_params *res_out)
+                   uint32_t *layer_stride_out)
 {
    struct vp_tex_mirror m;
    if (vp_screen_tex_mirror_get(pipe->screen, res, vx_format, src_format, &m)) {
       memcpy(mip_off, m.mip_off, sizeof(m.mip_off));
       *layer_stride_out = m.layer_stride;
       *tex_dev = m.dev_addr;
-      vp_tex_residency_out(&m, res_out);
       return true;
    }
    memset(&m, 0, sizeof m);
@@ -3892,8 +3844,6 @@ vp_tex_upload_host(struct pipe_context *pipe, struct vp_context *vp,
       for (uint32_t l = 0; l <= (uint32_t)VX_TEX_LOD_MAX; l++)
          mip_off[l] = level_off[l <= last ? l : last] * bpp;
       if (ok)
-         ok = vp_sparse_append(res, &m, &texbuf, &bytes);
-      if (ok)
          ok = vp_dev_upload(vp->dev, texbuf, bytes, &m.buf, &m.dev_addr);
       free(texbuf);
       free(rowbuf);
@@ -3906,7 +3856,6 @@ vp_tex_upload_host(struct pipe_context *pipe, struct vp_context *vp,
       }
       *tex_dev = m.dev_addr;
       *layer_stride_out = 0u;
-      vp_tex_residency_out(&m, res_out);
       return true;
    }
 
@@ -3944,8 +3893,6 @@ vp_tex_upload_host(struct pipe_context *pipe, struct vp_context *vp,
 
    size_t up_bytes = (size_t)layer_stride * layers;
    if (ok)
-      ok = vp_sparse_append(res, &m, &texbuf, &up_bytes);
-   if (ok)
       ok = vp_dev_upload(vp->dev, texbuf, up_bytes, &m.buf, &m.dev_addr);
    free(texbuf);
    free(rowbuf);
@@ -3958,7 +3905,6 @@ vp_tex_upload_host(struct pipe_context *pipe, struct vp_context *vp,
    }
    *tex_dev = m.dev_addr;
    *layer_stride_out = m.layer_stride;
-   vp_tex_residency_out(&m, res_out);
    return true;
 }
 
@@ -3981,14 +3927,15 @@ vp_tex_packed_pitches(struct vp_tex_params *tp, uint32_t w, uint32_t h, uint32_t
 
 /* The device address of a texture's storage, with the device copy brought up
  * to date when the allocation is mirrored rather than imported. False when the
- * storage lies outside every device-visible allocation. */
+ * storage lies outside every device-visible allocation and sparse reservation. */
 static bool
 vp_tex_storage(struct pipe_context *pipe, struct pipe_resource *res, uint64_t *dev)
 {
    const uint8_t *base = NULL;
    uint32_t size = 0;
    if (!vp_resource_host_range(res, &base, &size) ||
-       !vp_screen_range_mapped(pipe->screen, base, size))
+       (!vp_screen_range_mapped(pipe->screen, base, size) &&
+        !vp_screen_range_sparse(pipe->screen, base, size)))
       return false;
    vx_buffer_h buf = NULL;
    uint32_t off = 0;
@@ -4071,8 +4018,9 @@ vp_tex_pack(struct pipe_context *pipe, struct vp_context *vp, struct pipe_resour
  * the device imported, or in that allocation's device copy -- with its
  * level-major layout and its stored format. When the TEX unit may sample it
  * (`ff`) and its format is one the unit reads as A8R8G8B8, the device builds the
- * unit's packed copy instead. A sparse texture, and one stored outside every
- * device-visible allocation, is uploaded from the host (vp_tex_upload_host). */
+ * unit's packed copy instead. A sparse texture is sampled in its tiles in place
+ * and never packed; one stored outside every device-visible allocation is
+ * uploaded from the host (vp_tex_upload_host). */
 static bool
 vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
               struct pipe_resource *res, enum pipe_format src_format,
@@ -4084,8 +4032,13 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
     * has queued against them lands first. */
    vp_cpu_sync(pipe, vp);
    uint64_t src_dev = 0;
-   if (!is_buf && ((res->flags & PIPE_RESOURCE_FLAG_SPARSE) ||
-                   !vp_tex_storage(pipe, res, &src_dev))) {
+   const bool sparse = !is_buf && (res->flags & PIPE_RESOURCE_FLAG_SPARSE);
+   if (!is_buf && !vp_tex_storage(pipe, res, &src_dev)) {
+      /* A host upload would be linear, and would hold no residency. */
+      if (sparse) {
+         mesa_loge("vortexpipe: a sparse texture's reservation is not on the device");
+         return false;
+      }
       /* The host upload reads one image per level and layer, which a
        * multisample texture outside device-visible memory does not fit. */
       if (res->nr_samples > 1) {
@@ -4096,7 +4049,7 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
       uint32_t bpp = 4, layer_stride = 0;
       (void)vp_vx_tex_format(src_format, &bpp);
       if (!vp_tex_upload_host(pipe, vp, res, src_format, res->width0, res->height0,
-                              tp->format, bpp, tex_dev, tp->mip_off, &layer_stride, tp))
+                              tp->format, bpp, tex_dev, tp->mip_off, &layer_stride))
          return false;
       vp_tex_packed_pitches(tp, res->width0, res->height0, bpp,
                             vp_vx_tex_format_is_block(tp->format), layer_stride,
@@ -4133,11 +4086,19 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
       src.samples = res->nr_samples > 1 ? res->nr_samples : 0u;
       src.sample_stride = res->nr_samples > 1 ? (uint32_t)lpr->sample_stride : 0u;
    }
-   src.residency = 0;
+   memset(&src.sparse, 0, sizeof src.sparse);
+   /* A sparse texture is sampled in its tiles by the software sampler, never
+    * packed for the TEX unit: a pack would cover the whole virtual extent and
+    * be rebuilt at every bind. */
+   if (sparse) {
+      src.sparse.bitmap = vp_screen_sparse_residency(pipe->screen, res, &src.sparse.shape);
+      if (!src.sparse.bitmap)
+         return false;
+   }
    /* What the TEX unit reads: A8R8G8B8 colour, and for its compare stage D16 or
     * D32F depth -- a D24 texel converted, as the unit's D32F, and D32F_S8 its
     * depth word. */
-   if (ff && !is_buf && res->nr_samples <= 1) {
+   if (ff && !sparse && !is_buf && res->nr_samples <= 1) {
       if (tp->format == VX_TEX_FORMAT_A8R8G8B8)
          return vp_tex_pack(pipe, vp, res, src_format, VX_TEX_FORMAT_A8R8G8B8,
                             TEX_PACK_ARGB8, 4u, src_dev, &src, tp, tex_dev);
@@ -4420,66 +4381,18 @@ vp_desc_is_view(const struct vp_context *vp, const struct lp_descriptor *d)
    return false;
 }
 
-/* Is `d` a storage image view of a sparse texture? A texel buffer on a sparse
- * buffer is not: the buffer is linear, and so is the device's addressing. */
-static bool
-vp_desc_sparse_texture(const struct lp_descriptor *d)
-{
-   const struct lp_texture_functions *f = d->functions;
-   return d->image.base && f && f->state.tiled && f->state.res_target != PIPE_BUFFER;
-}
-
-/* Does the device's linear addressing of a sparse texture's storage view, x * bpp
- * + y * row_stride + layer * img_stride, land where llvmpipe's tiled one does
- * (lp_build_tiled_sample_offset)? Within one tile column row y sits at
- * (y / th) * 64 KiB + (y % th) * tw * bpp tiled: the two agree when the rows are
- * exactly one tile wide, and either one tile spans the level's height or a
- * th-row band is a whole 64 KiB tile -- which a 3D tile, several slices deep,
- * never is. Slices and layers then advance by whole tiles. */
-static bool
-vp_sparse_view_linear(const struct lp_descriptor *d)
-{
-   const struct lp_static_texture_state *st = &((const struct lp_texture_functions *)
-                                                d->functions)->state;
-   const enum pipe_format fmt = st->res_format;
-   unsigned dims = 1;
-   switch (st->res_target) {
-   case PIPE_TEXTURE_2D:
-   case PIPE_TEXTURE_CUBE:
-   case PIPE_TEXTURE_RECT:
-   case PIPE_TEXTURE_2D_ARRAY:
-      dims = 2;
-      break;
-   case PIPE_TEXTURE_3D:
-      dims = 3;
-      break;
-   default:
-      break;
-   }
-   const unsigned samples = MAX2(st->tiled_samples, 1u);
-   const uint32_t bpp = util_format_get_blocksize(fmt);
-   const uint32_t tw = util_format_get_tilesize(fmt, dims, samples, 0);
-   const uint32_t th = util_format_get_tilesize(fmt, dims, samples, 1);
-   if (util_format_get_nblocksx(fmt, d->image.width) > tw ||
-       d->image.row_stride != (uint64_t)tw * bpp)
-      return false;
-   if (util_format_get_nblocksy(fmt, d->image.height) <= th)
-      return true;
-   return dims != 3 && (uint64_t)tw * th * bpp == 64u * 1024u;
-}
-
 /* Can the device run a shader against the storage images it reaches through
- * `descs` in the bound blobs? A sparse texture's view must be addressable
- * linearly (vp_sparse_view_linear), and must not be sparse-loaded: the device
- * holds no residency to answer that load with. An image reached through a
- * run-time index is translated from its host address on the device, which no
- * device range covers for a sparse texture's reservation, so the blobs such
- * accesses index (`indexed_cbufs`) must hold no sparse storage view. A sampled
- * view whose static state matches a storage view's shares its function table
- * (llvmpipe_register_texture), and the blob does not record which a slot holds,
- * so a sampled sparse texture in an indexed blob is refused as well. */
+ * `descs` in the bound blobs? A sparse texture's view must have a tile layout
+ * the device addresses and residency it reaches (vp_screen_sparse_view_shape). An image reached through a
+ * run-time index is not relocated: its descriptor reaches the device as
+ * llvmpipe wrote it, without the residency and tile shape the launch completes
+ * a relocated one with, so the blobs such accesses index (`indexed_cbufs`)
+ * must hold no sparse storage view. A sampled view whose static state matches
+ * a storage view's shares its function table (llvmpipe_register_texture), and
+ * the blob does not record which a slot holds, so a sampled sparse texture in
+ * an indexed blob is refused as well. */
 static bool
-vp_storage_images_addressable(const struct vp_context *vp,
+vp_storage_images_addressable(struct pipe_screen *screen, const struct vp_context *vp,
                               const struct vp_desc *descs, uint32_t num_descs,
                               uint32_t indexed_cbufs,
                               const void *const data[GFX_FS_DESC_SLOTS],
@@ -4493,7 +4406,7 @@ vp_storage_images_addressable(const struct vp_context *vp,
          continue;
       memcpy(&d, (const uint8_t *)data[ci] + descs[i].offset, sizeof d);
       if (vp_desc_sparse_texture(&d) &&
-          (descs[i].sparse_load || !vp_sparse_view_linear(&d)))
+          vp_screen_sparse_view_shape(screen, &d) == VP_SPARSE_UNADDRESSABLE)
          return false;
    }
    for (unsigned ci = 0; ci < GFX_FS_DESC_SLOTS; ci++) {
@@ -5576,7 +5489,8 @@ vp_vs_consts_gather(struct pipe_context *pipe, struct vp_context *vp, const stru
       mesa_loge("vortexpipe: vertex shader texture partners could not be made resident");
       ok = false;
    }
-   if (ok && !vp_storage_images_addressable(vp, vs->descs, vs->num_descs, vs->indexed_cbufs,
+   if (ok && !vp_storage_images_addressable(pipe->screen, vp, vs->descs, vs->num_descs,
+                                            vs->indexed_cbufs,
                                             c->data, c->size)) {
       *why = VP_CPU_SPARSE;
       ok = false;
@@ -6289,8 +6203,9 @@ vp_draw_vbo(struct pipe_context *pipe,
           * being read at draw time from a kernel already compiled for the
           * other one. */
          struct vp_sw_routing routing = fs->fs_routing;
-         /* The fixed-function merger has no second-source factors. */
-         if (vp->cur_blend && vp->cur_blend->uses_src1)
+         /* The fixed-function merger has no second-source factors, and
+          * addresses rows only, not a sparse attachment's tiles. */
+         if ((vp->cur_blend && vp->cur_blend->uses_src1) || vp_fb_tiled(vp))
             routing.sw_om = true;
          for (unsigned i = 0; i < vp->fb_nr_cbufs; i++) {
             if (!vp_om_ff_routes(vp, i)) {
@@ -6464,6 +6379,7 @@ vp_draw_vbo(struct pipe_context *pipe,
              * with side effects must run for every fragment that reaches it
              * unless it asked for the tests first. */
             om.earlyz_safe = om.depth_test && monotone
+                           && !vp_fb_tiles(vp->fb_depth, vp->fb_zs_level)
                            && om.stencil_writemask == 0u
                            && !(fs && fs->fs_writes_depth)
                            && vp->fb_depth->format != PIPE_FORMAT_Z16_UNORM
@@ -6717,7 +6633,7 @@ vp_draw_vbo(struct pipe_context *pipe,
                    drew;
             gsp.consts = &gs_consts;
          }
-         if (drew && !vp_storage_images_addressable(vp, fs->descs, fs->num_descs,
+         if (drew && !vp_storage_images_addressable(pipe->screen, vp, fs->descs, fs->num_descs,
                                                     fs->indexed_cbufs,
                                                     fs_consts.data, fs_consts.size)) {
             why = VP_CPU_SPARSE;
@@ -7218,13 +7134,19 @@ vp_clear_depth_stencil(struct pipe_context *pipe, struct pipe_surface *dst,
 
 /* Host byte layout of one level of a resource: where it starts and how its
  * rows and slices (3D slices, cube faces, array layers) are pitched. A
- * multisample texture holds `samples` such planes, `sample_stride` apart. */
+ * multisample texture holds `samples` such planes, `sample_stride` apart. A
+ * level of a sparse texture that linear addressing does not follow is tiled:
+ * `shape` is its tile shape (0 for every other level), `wb` x `hb` its extent
+ * in blocks, and `level_bytes` the bytes of its tiles from `base`. */
 struct vp_copy_geom {
    uint8_t *base;
    uint32_t row_pitch;
    uint64_t slice_pitch;
    unsigned samples;
    uint64_t sample_stride;
+   uint32_t shape;
+   uint32_t wb, hb;
+   uint64_t level_bytes;
 };
 
 /* The host layout of `res` at `level`, after waiting for llvmpipe's queued
@@ -7237,6 +7159,7 @@ vp_copy_geom_of(struct pipe_context *pipe, struct pipe_resource *res,
    llvmpipe_flush_resource(pipe, res, level, !write, true, false, "vortexpipe transfer");
    g->samples = 1;
    g->sample_stride = 0;
+   g->shape = 0;
    if (res->target == PIPE_BUFFER) {
       g->base = lpr->data;
       g->row_pitch = res->width0;
@@ -7252,11 +7175,34 @@ vp_copy_geom_of(struct pipe_context *pipe, struct pipe_resource *res,
       g->samples = res->nr_samples;
       g->sample_stride = lpr->sample_stride;
    }
+   if (res->flags & PIPE_RESOURCE_FLAG_SPARSE) {
+      const uint32_t shape = vp_sparse_tile_shape(res->format, res->target, res->nr_samples);
+      if (shape == VP_SPARSE_UNADDRESSABLE)
+         return false;
+      g->wb = util_format_get_nblocksx(res->format, u_minify(res->width0, level));
+      g->hb = util_format_get_nblocksy(res->format, u_minify(res->height0, level));
+      if (!vp_sparse_level_linear(shape, g->wb, g->hb, g->row_pitch)) {
+         g->shape = shape;
+         g->level_bytes = (level < res->last_level ? lpr->mip_offsets[level + 1]
+                                                   : lpr->size_required) -
+                          lpr->mip_offsets[level];
+      }
+   }
    return true;
 }
 
+/* A tiled level's box (x, y in blocks, z the slice or layer), as a transfer
+ * kernel addresses it from the level's start. */
+static gfx_sparse_box_t
+vp_tiles_of(const struct vp_copy_geom *g, unsigned x, unsigned y, unsigned z)
+{
+   return (gfx_sparse_box_t){ .shape = g->shape, .w = g->wb, .h = g->hb,
+                              .x = x, .y = y, .z = z };
+}
+
 /* A transfer's view of [host, host+bytes): the device's own memory when the
- * range lies in an imported allocation, the host bytes otherwise. */
+ * range lies in an imported allocation or sparse reservation, the host bytes
+ * otherwise. */
 static void
 vp_span_of(struct pipe_context *pipe, void *host, uint64_t bytes, struct vp_span *s)
 {
@@ -7264,7 +7210,9 @@ vp_span_of(struct pipe_context *pipe, void *host, uint64_t bytes, struct vp_span
    s->off = 0;
    s->host = host;
    s->bytes = (uint32_t)bytes;
-   if (!vp_screen_imports(pipe->screen) || !vp_screen_range_mapped(pipe->screen, host, bytes))
+   if (!vp_screen_imports(pipe->screen) ||
+       (!vp_screen_range_mapped(pipe->screen, host, bytes) &&
+        !vp_screen_range_sparse(pipe->screen, host, bytes)))
       return;
    vx_buffer_h buf = NULL;
    uint32_t off = 0;
@@ -7273,6 +7221,80 @@ vp_span_of(struct pipe_context *pipe, void *host, uint64_t bytes, struct vp_span
       s->buf = buf;
       s->off = off;
    }
+}
+
+/* One side of a texel-copy kernel's box of `rows` block rows of `row_bytes`
+ * and `d` slices, at block (x, y) and slice or layer z of `g`'s level: the
+ * span it reaches, and the tiles it is addressed through (all zero for a
+ * linear level, whose span starts at the box's first texel). */
+static bool
+vp_copy_side(struct pipe_context *pipe, const struct vp_copy_geom *g, unsigned bpp,
+             unsigned x, unsigned y, unsigned z, uint64_t row_bytes, uint64_t rows,
+             unsigned d, struct vp_span *s, gfx_sparse_box_t *tiles)
+{
+   memset(tiles, 0, sizeof *tiles);
+   if (g->shape) {
+      if (g->level_bytes > UINT32_MAX)
+         return false;
+      *tiles = vp_tiles_of(g, x, y, z);
+      vp_span_of(pipe, g->base, g->level_bytes, s);
+      return true;
+   }
+   const uint64_t first = z * g->slice_pitch + y * (uint64_t)g->row_pitch + x * (uint64_t)bpp;
+   const uint64_t span = (d - 1) * g->slice_pitch + (rows - 1) * g->row_pitch + row_bytes;
+   if (span > UINT32_MAX)
+      return false;
+   vp_span_of(pipe, g->base + first, span, s);
+   return true;
+}
+
+/* One slice of a blit kernel's side: the w x h block box at block (x, y) of
+ * slice or layer z of `g`'s level, as vp_copy_side, except that a tiled array
+ * layer is folded into the span, the kernels addressing one slice. */
+static bool
+vp_slice_side(struct pipe_context *pipe, const struct vp_copy_geom *g, unsigned bpp,
+              unsigned x, unsigned y, unsigned z, unsigned w, unsigned h,
+              struct vp_span *s, gfx_sparse_box_t *tiles)
+{
+   if (!g->shape || GFX_SPARSE_LD(g->shape))
+      return vp_copy_side(pipe, g, bpp, x, y, z, (uint64_t)w * bpp, h, 1, s, tiles);
+   const uint64_t at = z * g->slice_pitch;
+   if (at >= g->level_bytes || g->level_bytes - at > UINT32_MAX)
+      return false;
+   *tiles = vp_tiles_of(g, x, y, 0);
+   vp_span_of(pipe, g->base + at, g->level_bytes - at, s);
+   return true;
+}
+
+/* A copy between resources of one block size where a side is tiled: one
+ * thread per block through texel_copy_k, each side addressed by its layout. */
+static bool
+vp_copy_region_tiled(struct pipe_context *pipe, struct vp_context *vp,
+                     const struct vp_copy_geom *sg, unsigned sx, unsigned sy, unsigned sz,
+                     const struct vp_copy_geom *dg, unsigned dx, unsigned dy, unsigned dz,
+                     unsigned bpp, unsigned wb, unsigned hb, unsigned d)
+{
+   if (!vp->raster_pool || bpp > 16 || sg->samples > 1 || dg->samples > 1 ||
+       sg->slice_pitch > UINT32_MAX || dg->slice_pitch > UINT32_MAX)
+      return false;
+   texel_copy_arg_t a;
+   memset(&a, 0, sizeof a);
+   a.w = wb;
+   a.h = hb;
+   a.d = d;
+   a.bytes = bpp;
+   memset(a.mask, 0xff, bpp);
+   a.src_texel = a.dst_texel = bpp;
+   a.src_row = sg->row_pitch;
+   a.src_slice = (uint32_t)sg->slice_pitch;
+   a.dst_row = dg->row_pitch;
+   a.dst_slice = (uint32_t)dg->slice_pitch;
+   struct vp_span ss, ds;
+   const uint64_t row_bytes = (uint64_t)wb * bpp;
+   if (!vp_copy_side(pipe, sg, bpp, sx, sy, sz, row_bytes, hb, d, &ss, &a.src_tiles) ||
+       !vp_copy_side(pipe, dg, bpp, dx, dy, dz, row_bytes, hb, d, &ds, &a.dst_tiles))
+      return false;
+   return vp_raster_texel_copy(vp->dev, vp->raster_pool, &a, &ss, &ds);
 }
 
 /* True while `res` has a device-resident copy of a render pass ahead of it. */
@@ -7324,6 +7346,13 @@ vp_copy_region_device(struct pipe_context *pipe, struct vp_context *vp,
    const unsigned w = box->width, h = box->height, d = box->depth;
    const uint64_t row_bytes = (uint64_t)DIV_ROUND_UP(w, bw) * bpp;
    const uint64_t rows = DIV_ROUND_UP(h, bh);
+   if (sg.shape || dg.shape) {
+      if (vp_res_in_resident_fb(vp, src) || vp_res_in_resident_fb(vp, dst))
+         vp_fb_invalidate(pipe, vp);
+      return vp_copy_region_tiled(pipe, vp, &sg, box->x / bw, box->y / bh, box->z,
+                                  &dg, dstx / dbw, dsty / dbh, dstz, bpp,
+                                  DIV_ROUND_UP(w, bw), (unsigned)rows, d);
+   }
    const uint64_t s_first = box->z * sg.slice_pitch + (box->y / bh) * (uint64_t)sg.row_pitch +
                             (box->x / bw) * (uint64_t)bpp;
    const uint64_t d_first = dstz * dg.slice_pitch + (dsty / dbh) * (uint64_t)dg.row_pitch +
@@ -7458,6 +7487,11 @@ vp_fill_box_device(struct pipe_context *pipe, struct vp_context *vp,
    a.slice_pitch = (uint32_t)g.slice_pitch;
    memcpy(a.value, value, sizeof a.value);
    memcpy(a.mask, mask, sizeof a.mask);
+   if (g.shape) {
+      struct vp_span ds;
+      return vp_copy_side(pipe, &g, tb, x, y, z, (uint64_t)w * tb, h, d, &ds, &a.dst_tiles) &&
+             vp_raster_clear(vp->dev, vp->raster_pool, &a, &ds);
+   }
    bool ok = true;
    for (unsigned s = 0; ok && s < g.samples; s++) {
       clear_arg_t as = a;
@@ -7627,23 +7661,21 @@ vp_copy_buffer_texture(struct pipe_context *pipe, struct vp_context *vp,
    const uint64_t row_bytes = (uint64_t)DIV_ROUND_UP(box->width, bw) * tt;
    const uint64_t rows = DIV_ROUND_UP(box->height, bh);
    const uint64_t bx = DIV_ROUND_UP(box->width, bw);
-   const uint64_t t_first = box->z * tg.slice_pitch + (box->y / bh) * (uint64_t)tg.row_pitch +
-                            (box->x / bw) * (uint64_t)tt;
-   const uint64_t t_span = (box->depth - 1) * tg.slice_pitch + (rows - 1) * tg.row_pitch +
-                           row_bytes;
    const uint64_t b_span = (box->depth - 1) * image_stride + (rows - 1) * row_stride +
                            bx * tb;
-   if (t_span > UINT32_MAX || b_span > UINT32_MAX || tg.slice_pitch > UINT32_MAX ||
-       image_stride > UINT32_MAX)
+   if (b_span > UINT32_MAX || tg.slice_pitch > UINT32_MAX || image_stride > UINT32_MAX)
       return false;
 
    if (vp_res_in_resident_fb(vp, tex))
       vp_fb_invalidate(pipe, vp);
 
    struct vp_span ts, bs;
-   vp_span_of(pipe, tg.base + t_first, t_span, &ts);
+   gfx_sparse_box_t tiles;
+   if (!vp_copy_side(pipe, &tg, tt, box->x / bw, box->y / bh, box->z, row_bytes, rows,
+                     box->depth, &ts, &tiles))
+      return false;
    vp_span_of(pipe, bg.base + offset, b_span, &bs);
-   if (bfmt == tfmt) {
+   if (bfmt == tfmt && !tg.shape) {
       vx_rect_info_t rect;
       memset(&rect, 0, sizeof rect);
       rect.struct_size = sizeof rect;
@@ -7660,8 +7692,8 @@ vp_copy_buffer_texture(struct pipe_context *pipe, struct vp_context *vp,
 
    texel_copy_arg_t a;
    memset(&a, 0, sizeof a);
-   a.w = box->width;
-   a.h = box->height;
+   a.w = (uint32_t)bx;
+   a.h = (uint32_t)rows;
    a.d = box->depth;
    a.bytes = tb;
    if (to_texture) {
@@ -7672,6 +7704,7 @@ vp_copy_buffer_texture(struct pipe_context *pipe, struct vp_context *vp,
       a.dst_row = tg.row_pitch;
       a.dst_slice = (uint32_t)tg.slice_pitch;
       a.dst_byte = so;
+      a.dst_tiles = tiles;
       for (unsigned k = 0; k < tb; k++)
          ((uint8_t *)a.mask)[k] = (uint8_t)(m >> (8 * k));
       return vp_raster_texel_copy(vp->dev, vp->raster_pool, &a, &bs, &ts);
@@ -7679,6 +7712,7 @@ vp_copy_buffer_texture(struct pipe_context *pipe, struct vp_context *vp,
    a.src_texel = tt;
    a.src_row = tg.row_pitch;
    a.src_slice = (uint32_t)tg.slice_pitch;
+   a.src_tiles = tiles;
    a.dst_texel = tb;
    a.dst_row = row_stride;
    a.dst_slice = (uint32_t)image_stride;
@@ -7790,9 +7824,6 @@ vp_blit_raw_device(struct pipe_context *pipe, struct vp_context *vp,
    const unsigned sh = u_minify(src->height0, info->src.level);
    const unsigned sd = src->target == PIPE_TEXTURE_3D
                      ? u_minify(src->depth0, info->src.level) : src->array_size;
-   const uint64_t slice_bytes = (uint64_t)(sh - 1) * sg.row_pitch + (uint64_t)sw * tb;
-   if (slice_bytes > UINT32_MAX)
-      return false;
 
    int dx0 = info->dst.box.x, dy0 = info->dst.box.y, dz0 = info->dst.box.z;
    int dw = info->dst.box.width, dh = info->dst.box.height, dd = info->dst.box.depth;
@@ -7831,11 +7862,6 @@ vp_blit_raw_device(struct pipe_context *pipe, struct vp_context *vp,
    a.scale_y = ky;
    memcpy(a.mask, mask, sizeof a.mask);
 
-   /* The destination box from its first texel, in the level's own rows. */
-   const uint64_t dfirst = (uint64_t)dy0 * dg.row_pitch + (uint64_t)dx0 * tb;
-   const uint64_t dbytes = (uint64_t)(dh - 1) * dg.row_pitch + (uint64_t)dw * tb;
-   if (dbytes > UINT32_MAX)
-      return false;
    bool ok = true;
    for (int k = 0; ok && k < dd; k++) {
       const int dz = dz0 + k;
@@ -7845,9 +7871,10 @@ vp_blit_raw_device(struct pipe_context *pipe, struct vp_context *vp,
          sz--;
       sz = CLAMP(sz, 0, (int)sd - 1);
       struct vp_span ss, ds;
-      vp_span_of(pipe, sg.base + (uint64_t)sz * sg.slice_pitch, slice_bytes, &ss);
-      vp_span_of(pipe, dg.base + (uint64_t)dz * dg.slice_pitch + dfirst, dbytes, &ds);
-      ok = vp_raster_blit_raw(vp->dev, vp->raster_pool, &a, &ss, &ds);
+      ok = vp_slice_side(pipe, &sg, tb, 0, 0, (unsigned)sz, sw, sh, &ss, &a.src_tiles) &&
+           vp_slice_side(pipe, &dg, tb, (unsigned)dx0, (unsigned)dy0, (unsigned)dz,
+                         (unsigned)dw, (unsigned)dh, &ds, &a.dst_tiles) &&
+           vp_raster_blit_raw(vp->dev, vp->raster_pool, &a, &ss, &ds);
    }
    return ok;
 }
@@ -7953,11 +7980,6 @@ vp_blit_device(struct pipe_context *pipe, struct vp_context *vp,
    a.inv_src_w = 1.0f / (float)tp.width;
    a.inv_src_h = 1.0f / (float)tp.height;
 
-   /* The destination box from its first texel, in the level's own rows. */
-   const uint64_t dfirst = (uint64_t)dy0 * dg.row_pitch + (uint64_t)dx0 * dbpp;
-   const uint64_t dbytes = (uint64_t)(dh - 1) * dg.row_pitch + (uint64_t)dw * dbpp;
-   if (dbytes > UINT32_MAX)
-      return false;
    const bool layered = !(src->target == PIPE_TEXTURE_2D || src->target == PIPE_TEXTURE_RECT);
    const bool src3d = src->target == PIPE_TEXTURE_3D;
    const float kz = (float)info->src.box.depth / (float)info->dst.box.depth;
@@ -7980,8 +8002,9 @@ vp_blit_device(struct pipe_context *pipe, struct vp_context *vp,
          a.layer = 0u;
       }
       struct vp_span ds;
-      vp_span_of(pipe, dg.base + (uint64_t)dz * dg.slice_pitch + dfirst, dbytes, &ds);
-      ok = vp_raster_blit(vp->dev, vp->raster_pool, &ts, &a, &ds);
+      ok = vp_slice_side(pipe, &dg, dbpp, (unsigned)dx0, (unsigned)dy0, (unsigned)dz,
+                         (unsigned)dw, (unsigned)dh, &ds, &a.dst_tiles) &&
+           vp_raster_blit(vp->dev, vp->raster_pool, &ts, &a, &ds);
    }
    return ok;
 }
@@ -8093,7 +8116,8 @@ vp_blit_resolve_layer(struct pipe_context *pipe, struct vp_context *vp,
    /* The box of both sides from its first texel. */
    struct vp_copy_geom dg;
    const unsigned bw = info->src.box.width, bh = info->src.box.height;
-   ok = ok && vp_copy_geom_of(pipe, dst, info->dst.level, true, &dg);
+   /* A resolve writes its destination linearly; a tiled one is left to llvmpipe. */
+   ok = ok && vp_copy_geom_of(pipe, dst, info->dst.level, true, &dg) && !dg.shape;
    if (ok) {
       const uint64_t dfirst = (uint64_t)(info->dst.box.z + i) * dg.slice_pitch +
                               (uint64_t)info->dst.box.y * dg.row_pitch +
@@ -8147,7 +8171,7 @@ vp_blit_resolve_zs_device(struct pipe_context *pipe, struct vp_context *vp,
       vp_fb_sync_out(pipe, vp);
    struct vp_copy_geom sg, dg;
    if (!vp_copy_geom_of(pipe, src, info->src.level, false, &sg) ||
-       !vp_copy_geom_of(pipe, dst, info->dst.level, true, &dg) ||
+       !vp_copy_geom_of(pipe, dst, info->dst.level, true, &dg) || dg.shape ||
        sg.slice_pitch > UINT32_MAX || dg.slice_pitch > UINT32_MAX)
       return false;
    const unsigned w = info->src.box.width, h = info->src.box.height, d = info->src.box.depth;
