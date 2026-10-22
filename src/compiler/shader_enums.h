@@ -1162,6 +1162,16 @@ enum gl_access_qualifier
     * Indicates that this load will use SMEM.
     */
    ACCESS_SMEM_AMD = (1 << 16),
+
+   /**
+    * The load or store implements a SPIR-V atomic load or store: it must
+    * execute as a single indivisible access of its full bit size, never torn
+    * into narrower ones or combined with another access. Set together with
+    * ACCESS_VOLATILE so the load/store optimization passes leave it intact.
+    * A backend that cannot do a wide indivisible access natively (a 64-bit
+    * atomic on a 32-bit device) lowers it to a read-modify-write atomic.
+    */
+   ACCESS_ATOMIC = (1 << 17),
 };
 
 /**

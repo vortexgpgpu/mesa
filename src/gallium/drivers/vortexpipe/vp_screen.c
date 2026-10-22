@@ -1317,13 +1317,20 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vps->cp_indirect = vx_device_query(vps->dev, VX_CAPS_CP_INDIRECT, &cpi) == VX_SUCCESS
                          && cpi != 0;
          vp_compile_set_zacas(zacas);
+         /* 64-bit integer atomics: the .D atomics, native on a 64-bit device and
+          * register-pair atomics (AMO64) on a 32-bit one; compare-and-swap is
+          * amocas.d either way. */
+         vps->has_int64_atomics = (isa & VX_ISA_STD_A) && zacas &&
+                                  (vp_xlen_is_64() || (isa & VX_ISA_EXT_AMO64));
+         vp_compile_set_int64_atomics(vps->has_int64_atomics);
          if (!zacas)
             mesa_logw("vortexpipe: the device has no Zacas; a compare-and-swap run by "
                       "more than one lane is unreliable");
          vp_dbg("vortexpipe: caps: threads=%u, warps=%u, max_block=%u, "
-                "tex=%d, raster=%d, om=%d, rtu=%d, zacas=%d",
+                "tex=%d, raster=%d, om=%d, rtu=%d, zacas=%d, int64_atomics=%d",
                 vps->hw_num_threads, vps->hw_num_warps, vps->hw_max_block_size,
-                vps->has_tex, vps->has_raster, vps->has_om, vps->has_rtu, zacas);
+                vps->has_tex, vps->has_raster, vps->has_om, vps->has_rtu, zacas,
+                vps->has_int64_atomics);
       } else {
          mesa_logw("vortexpipe: failed to query device caps; treating as bare");
          /* Leave caps fields zero — every cap-gated path then refuses. */
@@ -1434,6 +1441,11 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
       caps->image_atomic_float_add = false;
       caps->atomic_float_minmax = false;
    }
+
+   /* 64-bit integer atomics on buffers and shared memory run on the device
+    * only when it has every 64-bit atomic as one AMO (has_int64_atomics). */
+   if (vps->dev)
+      ((struct pipe_caps *)&screen->caps)->shader_atomic_int64 = vps->has_int64_atomics;
 
    vp_dbg("vortexpipe: screen ready (llvmpipe base, Vortex hooks armed)");
    return screen;

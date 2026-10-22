@@ -2394,23 +2394,115 @@ emit_atomic_fminmax(struct vp_tr *t, LLVMValueRef p, LLVMValueRef v, bool is_max
    return res;
 }
 
+/* A 64-bit integer atomic on a 32-bit device: the .D atomic encodings run on
+ * even-aligned register pairs ("R"), the RV32 pairing Zacas defines for
+ * amocas.d and the device's AMO64 extension extends to every .D atomic. The
+ * toolchain does not lower an i64 atomicrmw or cmpxchg to them on rv32, so they
+ * are emitted as raw encodings (funct7 = funct5 << 2 | aq | rl), sequentially
+ * consistent like every other device atomic. `cmp` is the compare-and-swap
+ * comparand, which rides in rd. */
+static LLVMValueRef
+emit_atomic64_pair(struct vp_tr *t, unsigned funct5, LLVMValueRef p,
+                   LLVMValueRef v, LLVMValueRef cmp)
+{
+   char s[64];
+   int n = snprintf(s, sizeof s, ".insn r 0x2f, 3, 0x%x, $0, $1, $2",
+                    (funct5 << 2) | 0x3);
+   LLVMTypeRef args[3] = { t->ptr, t->i64, t->i64 };
+   unsigned nargs = cmp ? 3 : 2;
+   const char *cons = cmp ? "=R,r,R,0,~{memory}" : "=R,r,R,~{memory}";
+   LLVMTypeRef fnty = LLVMFunctionType(t->i64, args, nargs, false);
+   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, (size_t)n, (char *)cons, strlen(cons),
+                                      /*HasSideEffects*/ true, false,
+                                      LLVMInlineAsmDialectATT, false);
+   LLVMValueRef a[3] = { p, v, cmp };
+   return LLVMBuildCall2(t->b, fnty, ia, a, nargs, "amo64");
+}
+
+/* A SPIR-V 64-bit atomic load or store on a 32-bit device (ACCESS_ATOMIC on
+ * the lowered load/store, see spirv_to_nir) must be one indivisible access,
+ * which rv32 cannot do with a plain i64 load/store (the backend tears it into
+ * two words). Lower it to a read-modify-write that leaves the value unchanged:
+ * a load is amoor.d with 0 (returns the word), a store is amoswap.d (the old
+ * value is discarded). `addr` is the i64 device address. Returns the loaded
+ * i64 for a load, NULL for a store. Caller has checked bit_size==64, rv32 and
+ * vp_has_int64_atomics(). */
+static LLVMValueRef
+emit_atomic64_access(struct vp_tr *t, LLVMValueRef addr, LLVMValueRef store_val)
+{
+   LLVMValueRef p = LLVMBuildIntToPtr(t->b, addr, t->ptr, "");
+   if (store_val) {
+      emit_atomic64_pair(t, 0x01 /* amoswap */, p, store_val, NULL);
+      return NULL;
+   }
+   return emit_atomic64_pair(t, 0x08 /* amoor */, p, LLVMConstInt(t->i64, 0, false), NULL);
+}
+
+/* True when this load/store carries a SPIR-V atomic marker and must be widened
+ * to a read-modify-write on a 32-bit device (a 64-bit atomic load or store). */
+static bool
+vp_is_atomic64_access(struct vp_tr *t, const nir_intrinsic_instr *in, unsigned bit_size)
+{
+   return bit_size == 64 && !vp_xlen_is_64()
+       && nir_intrinsic_has_access(in)
+       && (nir_intrinsic_access(in) & ACCESS_ATOMIC)
+       && vp_has_int64_atomics();
+}
+
 /* Emit an atomic at device pointer p, setting the intrinsic's def to the old
  * value. Data sources start at src index `di` (rmw: [di]=value; swap:
- * [di]=compare, [di+1]=new). 32-bit only: the device AMOs are .w. The integer
- * ops and exchange map to one AMO each; the float ops are built from AMOs
+ * [di]=compare, [di+1]=new). The integer ops and exchange map to one AMO each,
+ * .W for 32 bits and .D for 64 (register pairs on a 32-bit device,
+ * emit_atomic64_pair); the 32-bit float ops are built from AMOs
  * (emit_atomic_fadd, emit_atomic_fminmax). Shared by the SSBO, global, shared
  * and image atomic intrinsics, which differ only in how p is formed. */
 static void
 emit_atomic_at(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef p,
                unsigned di, bool is_swap)
 {
-   if (in->def.bit_size != 32) {
-      mesa_logw("vortexpipe: %u-bit atomic unsupported (32-bit only)",
-                in->def.bit_size);
+   nir_atomic_op aop = nir_intrinsic_atomic_op(in);
+   if (in->def.bit_size != 32 && in->def.bit_size != 64) {
+      mesa_logw("vortexpipe: %u-bit atomic unsupported", in->def.bit_size);
       VP_FAIL(t);
       return;
    }
-   nir_atomic_op aop = nir_intrinsic_atomic_op(in);
+   if (in->def.bit_size == 64 && !vp_xlen_is_64()) {
+      if (!vp_has_int64_atomics()) {
+         /* The device has no register-pair 64-bit atomic (no AMO64, or no
+          * Zacas for the comparand); there is no correct lowering, so fail
+          * visibly rather than emit a form the device would trap. */
+         mesa_logw("vortexpipe: 64-bit atomic but the device has no int64 atomics");
+         VP_FAIL(t);
+         return;
+      }
+      unsigned funct5;
+      switch (is_swap ? nir_atomic_op_cmpxchg : aop) {
+      case nir_atomic_op_iadd:    funct5 = 0x00; break;
+      case nir_atomic_op_xchg:    funct5 = 0x01; break;
+      case nir_atomic_op_cmpxchg: funct5 = 0x05; break;
+      case nir_atomic_op_ixor:    funct5 = 0x04; break;
+      case nir_atomic_op_ior:     funct5 = 0x08; break;
+      case nir_atomic_op_iand:    funct5 = 0x0c; break;
+      case nir_atomic_op_imin:    funct5 = 0x10; break;
+      case nir_atomic_op_imax:    funct5 = 0x14; break;
+      case nir_atomic_op_umin:    funct5 = 0x18; break;
+      case nir_atomic_op_umax:    funct5 = 0x1c; break;
+      default:
+         mesa_logw("vortexpipe: 64-bit atomic op %d unsupported", aop);
+         VP_FAIL(t);
+         return;
+      }
+      LLVMValueRef r = is_swap
+         ? emit_atomic64_pair(t, funct5, p, intr_src(t, in, di + 1), intr_src(t, in, di))
+         : emit_atomic64_pair(t, funct5, p, intr_src(t, in, di), NULL);
+      ssa_set(t, in->def.index, 0, r);
+      return;
+   }
+   if (in->def.bit_size == 64 && nir_atomic_op_type(aop) == nir_type_float) {
+      mesa_logw("vortexpipe: 64-bit float atomic unsupported");
+      VP_FAIL(t);
+      return;
+   }
    if (is_swap) {
       if (aop != nir_atomic_op_cmpxchg) {
          mesa_logw("vortexpipe: atomic_swap op %d unsupported", aop);
@@ -2874,6 +2966,10 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       LLVMValueRef off  = LLVMBuildZExt(t->b, intr_src(t, in, 1),
                                         t->i64, "");
       LLVMValueRef addr = LLVMBuildAdd(t->b, base, off, "");
+      if (vp_is_atomic64_access(t, in, in->def.bit_size)) {
+         ssa_set(t, in->def.index, 0, emit_atomic64_access(t, addr, NULL));
+         break;
+      }
       unsigned     esz  = in->def.bit_size / 8u;
       for (unsigned c = 0; c < in->def.num_components; c++) {
          LLVMValueRef a = LLVMBuildAdd(t->b, addr,
@@ -2992,6 +3088,10 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_global_constant: {
       LLVMValueRef addr = emit_bda_xlate(t, intr_src(t, in, 0), false);
+      if (vp_is_atomic64_access(t, in, in->def.bit_size)) {
+         ssa_set(t, in->def.index, 0, emit_atomic64_access(t, addr, NULL));
+         break;
+      }
       unsigned     esz  = in->def.bit_size / 8u;
       for (unsigned c = 0; c < in->def.num_components; c++) {
          LLVMValueRef a = LLVMBuildAdd(t->b, addr,
@@ -3003,6 +3103,10 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    }
    case nir_intrinsic_store_global: {
       LLVMValueRef addr = emit_store_addr(t, emit_bda_xlate(t, intr_src(t, in, 1), true));
+      if (vp_is_atomic64_access(t, in, nir_src_bit_size(in->src[0]))) {
+         emit_atomic64_access(t, addr, ssa_get(t, in->src[0].ssa->index, 0));
+         break;
+      }
       unsigned mask = nir_intrinsic_write_mask(in);
       unsigned nc   = nir_src_num_components(in->src[0]);
       unsigned esz  = nir_src_bit_size(in->src[0]) / 8u;
@@ -3024,6 +3128,11 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          LLVMBuildAdd(t->b, t->lmem_base,
             vp_iptr_const(t, nir_intrinsic_base(in)), ""),
          vp_to_iptr(t, intr_src(t, in, 0)), "shaddr");
+      if (vp_is_atomic64_access(t, in, in->def.bit_size)) {
+         ssa_set(t, in->def.index, 0,
+                 emit_atomic64_access(t, LLVMBuildZExt(t->b, addr, t->i64, ""), NULL));
+         break;
+      }
       unsigned    esz = in->def.bit_size / 8u;
       for (unsigned c = 0; c < in->def.num_components; c++) {
          LLVMValueRef a = LLVMBuildAdd(t->b, addr,
@@ -3039,6 +3148,11 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          LLVMBuildAdd(t->b, t->lmem_base,
             vp_iptr_const(t, nir_intrinsic_base(in)), ""),
          vp_to_iptr(t, intr_src(t, in, 1)), "shaddr");
+      if (vp_is_atomic64_access(t, in, nir_src_bit_size(in->src[0]))) {
+         emit_atomic64_access(t, LLVMBuildZExt(t->b, addr, t->i64, ""),
+                              ssa_get(t, in->src[0].ssa->index, 0));
+         break;
+      }
       unsigned mask = nir_intrinsic_write_mask(in);
       unsigned nc   = nir_src_num_components(in->src[0]);
       unsigned esz  = nir_src_bit_size(in->src[0]) / 8u;

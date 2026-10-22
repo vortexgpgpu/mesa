@@ -49,6 +49,14 @@ bool vp_xlen_is_64(void);
  * than one lane runs it. Set once, when the screen opens the device. */
 void vp_compile_set_zacas(bool zacas);
 
+/* The device runs every 64-bit integer atomic as one AMO: native .D on a
+ * 64-bit device, register-pair .D (AMO64) on a 32-bit one. The int64-atomic
+ * lowering in vp_nir_to_llvm checks this; when it is false the shader has no
+ * 64-bit-atomic path and the translation fails visibly rather than emitting a
+ * form the device would trap. Set once, when the screen opens the device. */
+void vp_compile_set_int64_atomics(bool enable);
+bool vp_has_int64_atomics(void);
+
 #ifdef __cplusplus
 }
 #endif

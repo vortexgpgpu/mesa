@@ -79,11 +79,24 @@ read_blob(const char *path, size_t *out_size)
 }
 
 static bool vp_zacas;
+static bool vp_int64_atomics;
 
 void
 vp_compile_set_zacas(bool zacas)
 {
    vp_zacas = zacas;
+}
+
+void
+vp_compile_set_int64_atomics(bool enable)
+{
+   vp_int64_atomics = enable;
+}
+
+bool
+vp_has_int64_atomics(void)
+{
+   return vp_int64_atomics;
 }
 
 /* Target XLEN from $MESA_VORTEX_XLEN (default "32"). "64" selects

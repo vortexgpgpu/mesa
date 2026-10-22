@@ -4374,6 +4374,13 @@ vtn_handle_atomics(struct vtn_builder *b, SpvOp opcode,
       if (ptr->mode != vtn_variable_mode_workgroup)
          access |= ACCESS_COHERENT;
 
+      /* A SPIR-V atomic load or store becomes a plain NIR load/store; mark it
+       * so a backend that must widen it (a 64-bit atomic on a 32-bit device)
+       * can, and set VOLATILE so the load/store opt passes neither tear it
+       * into narrower accesses nor combine it with another. */
+      if (opcode == SpvOpAtomicLoad || opcode == SpvOpAtomicStore)
+         access |= ACCESS_ATOMIC | ACCESS_VOLATILE;
+
       nir_intrinsic_set_access(atomic, access);
 
       switch (opcode) {

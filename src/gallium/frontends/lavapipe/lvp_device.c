@@ -803,11 +803,14 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
           * which the device does not have, so the query can never be asked
           * about one. The stream-0 query still works. */
          features->primitivesGeneratedQueryWithNonZeroStreams = false;
-         /* 64-bit atomics: rv32 has no 64-bit AMO encoding, and the device
-          * shader path carries atomics at 32 bits on either XLEN, so neither
-          * buffer nor shared int64 atomics run on the device. */
-         features->shaderBufferInt64Atomics      = false;
-         features->shaderSharedInt64Atomics      = false;
+         /* 64-bit integer atomics are the device's .D atomics: native on a
+          * 64-bit device, register pairs (the AMO64 extension) on a 32-bit
+          * one, with compare-and-swap as amocas.d. The screen reports whether
+          * the device has them all (shader_atomic_int64). */
+         if (!pdevice->pscreen->caps.shader_atomic_int64) {
+            features->shaderBufferInt64Atomics = false;
+            features->shaderSharedInt64Atomics = false;
+         }
          /* 32-bit float atomics are built from the device's integer AMOs. Add,
           * and min/max meeting a NaN, need a compare-and-swap the device runs as
           * one AMO; the screen reports whether it can (image_atomic_float_add,
@@ -1403,8 +1406,10 @@ lvp_physical_device_init(struct lvp_physical_device *device,
       if (dev_name && !strncmp(dev_name, "vortexpipe", 10)) {
          /* No mesh or task pipeline on device. */
          device->vk.supported_extensions.EXT_mesh_shader = false;
-         /* No 64-bit integer atomics on the device (lvp_get_features). */
-         device->vk.supported_extensions.KHR_shader_atomic_int64 = false;
+         /* 64-bit integer atomics need the device's .D atomics
+          * (lvp_get_features). */
+         if (!device->pscreen->caps.shader_atomic_int64)
+            device->vk.supported_extensions.KHR_shader_atomic_int64 = false;
          /* Every feature _float2 adds that lavapipe offers is a float min/max,
           * which the screen withholds without a single-AMO compare-and-swap. */
          if (!device->pscreen->caps.atomic_float_minmax)

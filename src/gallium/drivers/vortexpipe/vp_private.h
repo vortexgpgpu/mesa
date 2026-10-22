@@ -88,6 +88,7 @@ struct vp_screen {
                             * lowered to vx_rt_ ops) vs lavapipe's SW BVH
                             * walk. */
    bool     has_zacas;     /* VX_ISA_EXT_ZACAS: compare-and-swap is one AMO. */
+   bool     has_int64_atomics; /* every 64-bit integer atomic is one AMO */
    bool     cp_indirect;   /* VX_CAPS_CP_INDIRECT: the command processor reads
                             * launch grids and predicates from device memory. */
 
