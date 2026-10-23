@@ -2424,7 +2424,7 @@ emit_atomic64_pair(struct vp_tr *t, unsigned funct5, LLVMValueRef p,
  * which rv32 cannot do with a plain i64 load/store (the backend tears it into
  * two words). Lower it to a read-modify-write that leaves the value unchanged:
  * a load is amoor.d with 0 (returns the word), a store is amoswap.d (the old
- * value is discarded). `addr` is the i64 device address. Returns the loaded
+ * value is discarded). `addr` is the integer device address. Returns the loaded
  * i64 for a load, NULL for a store. Caller has checked bit_size==64, rv32 and
  * vp_has_int64_atomics(). */
 static LLVMValueRef
@@ -2441,12 +2441,21 @@ emit_atomic64_access(struct vp_tr *t, LLVMValueRef addr, LLVMValueRef store_val)
 /* True when this load/store carries a SPIR-V atomic marker and must be widened
  * to a read-modify-write on a 32-bit device (a 64-bit atomic load or store). */
 static bool
-vp_is_atomic64_access(struct vp_tr *t, const nir_intrinsic_instr *in, unsigned bit_size)
+vp_is_atomic64_access(struct vp_tr *t, const nir_intrinsic_instr *in, unsigned bit_size,
+                      unsigned num_components)
 {
-   return bit_size == 64 && !vp_xlen_is_64()
-       && nir_intrinsic_has_access(in)
-       && (nir_intrinsic_access(in) & ACCESS_ATOMIC)
-       && vp_has_int64_atomics();
+   if (!(bit_size == 64 && !vp_xlen_is_64()
+         && nir_intrinsic_has_access(in)
+         && (nir_intrinsic_access(in) & ACCESS_ATOMIC)
+         && vp_has_int64_atomics()))
+      return false;
+   /* An atomic access is one scalar; anything wider has no indivisible form. */
+   if (num_components != 1) {
+      mesa_logw("vortexpipe: %u-component 64-bit atomic access unsupported",
+                num_components);
+      VP_FAIL(t);
+   }
+   return true;
 }
 
 /* Emit an atomic at device pointer p, setting the intrinsic's def to the old
@@ -2966,7 +2975,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       LLVMValueRef off  = LLVMBuildZExt(t->b, intr_src(t, in, 1),
                                         t->i64, "");
       LLVMValueRef addr = LLVMBuildAdd(t->b, base, off, "");
-      if (vp_is_atomic64_access(t, in, in->def.bit_size)) {
+      if (vp_is_atomic64_access(t, in, in->def.bit_size, in->def.num_components)) {
          ssa_set(t, in->def.index, 0, emit_atomic64_access(t, addr, NULL));
          break;
       }
@@ -3006,6 +3015,11 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       LLVMValueRef off  = LLVMBuildZExt(t->b, intr_src(t, in, 2),
                                         t->i64, "");
       LLVMValueRef addr = emit_store_addr(t, LLVMBuildAdd(t->b, base, off, ""));
+      if (vp_is_atomic64_access(t, in, nir_src_bit_size(in->src[0]),
+                                nir_src_num_components(in->src[0]))) {
+         emit_atomic64_access(t, addr, ssa_get(t, in->src[0].ssa->index, 0));
+         break;
+      }
       unsigned mask = nir_intrinsic_write_mask(in);
       unsigned nc   = nir_src_num_components(in->src[0]);
       unsigned esz  = nir_src_bit_size(in->src[0]) / 8u;
@@ -3088,7 +3102,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_global_constant: {
       LLVMValueRef addr = emit_bda_xlate(t, intr_src(t, in, 0), false);
-      if (vp_is_atomic64_access(t, in, in->def.bit_size)) {
+      if (vp_is_atomic64_access(t, in, in->def.bit_size, in->def.num_components)) {
          ssa_set(t, in->def.index, 0, emit_atomic64_access(t, addr, NULL));
          break;
       }
@@ -3103,7 +3117,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    }
    case nir_intrinsic_store_global: {
       LLVMValueRef addr = emit_store_addr(t, emit_bda_xlate(t, intr_src(t, in, 1), true));
-      if (vp_is_atomic64_access(t, in, nir_src_bit_size(in->src[0]))) {
+      if (vp_is_atomic64_access(t, in, nir_src_bit_size(in->src[0]),
+                                nir_src_num_components(in->src[0]))) {
          emit_atomic64_access(t, addr, ssa_get(t, in->src[0].ssa->index, 0));
          break;
       }
@@ -3128,7 +3143,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          LLVMBuildAdd(t->b, t->lmem_base,
             vp_iptr_const(t, nir_intrinsic_base(in)), ""),
          vp_to_iptr(t, intr_src(t, in, 0)), "shaddr");
-      if (vp_is_atomic64_access(t, in, in->def.bit_size)) {
+      if (vp_is_atomic64_access(t, in, in->def.bit_size, in->def.num_components)) {
          ssa_set(t, in->def.index, 0,
                  emit_atomic64_access(t, LLVMBuildZExt(t->b, addr, t->i64, ""), NULL));
          break;
@@ -3148,7 +3163,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          LLVMBuildAdd(t->b, t->lmem_base,
             vp_iptr_const(t, nir_intrinsic_base(in)), ""),
          vp_to_iptr(t, intr_src(t, in, 1)), "shaddr");
-      if (vp_is_atomic64_access(t, in, nir_src_bit_size(in->src[0]))) {
+      if (vp_is_atomic64_access(t, in, nir_src_bit_size(in->src[0]),
+                                nir_src_num_components(in->src[0]))) {
          emit_atomic64_access(t, LLVMBuildZExt(t->b, addr, t->i64, ""),
                               ssa_get(t, in->src[0].ssa->index, 0));
          break;
@@ -3405,6 +3421,10 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       }
       LLVMValueRef addr = intr_src(t, in, 0);
       if (!addr) { VP_FAIL(t); break; }
+      if (vp_is_atomic64_access(t, in, in->def.bit_size, in->def.num_components)) {
+         ssa_set(t, in->def.index, 0, emit_atomic64_access(t, addr, NULL));
+         break;
+      }
       unsigned    esz = in->def.bit_size / 8u;
       for (unsigned c = 0; c < in->def.num_components; c++) {
          LLVMValueRef a = LLVMBuildAdd(t->b, addr,
@@ -3492,6 +3512,11 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    case nir_intrinsic_store_deref: {
       LLVMValueRef addr = intr_src(t, in, 0);
       if (!addr) { VP_FAIL(t); break; }
+      if (vp_is_atomic64_access(t, in, nir_src_bit_size(in->src[1]),
+                                nir_src_num_components(in->src[1]))) {
+         emit_atomic64_access(t, addr, ssa_get(t, in->src[1].ssa->index, 0));
+         break;
+      }
       unsigned mask = nir_intrinsic_write_mask(in);
       unsigned nc   = nir_src_num_components(in->src[1]);
       unsigned esz  = nir_src_bit_size(in->src[1]) / 8u;
