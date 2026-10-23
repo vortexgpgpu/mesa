@@ -723,18 +723,34 @@ vp_set_shader_buffers(struct pipe_context *pipe, enum pipe_shader_type shader,
 }
 
 /* Whether a width x height render target fits the fixed-function merger's
- * export window as a colour+depth pair: x and y padded to powers of two, times
- * the 8-byte record (VX_types.toml, VX_DCR_OM_APERTURE_*). On a float depth
- * target the depth fills the pair's word, so the address also carries the face
- * and, past one attachment, the attachment index. */
+ * export window (VX_types.toml, VX_DCR_OM_APERTURE_*): x and y padded to powers
+ * of two, times the record. A colour+depth pair is 8 bytes and carries its face,
+ * attachment and sample in the depth word -- unless the depth is a float, which
+ * fills the word, and then the address carries the face, past one attachment
+ * the attachment index, and under 4x the sample. A one-word depth record (colour
+ * masked off) is 4 bytes with the face and sample in the address. */
 static bool
-vp_om_aperture_fits(unsigned width, unsigned height, bool float_depth, unsigned num_color)
+vp_om_aperture_fits(unsigned width, unsigned height, bool float_depth, unsigned num_color,
+                    unsigned samples, bool depth_only)
 {
    const uint64_t span = (uint64_t)VX_MEM_OM_END_ADDR - (uint64_t)VX_MEM_OM_BASE_ADDR;
    const unsigned xb = util_logbase2_ceil(MAX2(width, 1u));
    const unsigned yb = util_logbase2_ceil(MAX2(height, 1u));
-   const unsigned meta = float_depth ? 1u + util_logbase2_ceil(MAX2(num_color, 1u)) : 0u;
-   return (UINT64_C(1) << (xb + yb + meta + 3)) <= span;
+   const unsigned sb = samples > 1 ? 2u : 0u;
+   const unsigned bits = depth_only ? 1u + sb + 2u
+                       : float_depth ? 1u + util_logbase2_ceil(MAX2(num_color, 1u)) + sb + 3u
+                       : 3u;
+   return (UINT64_C(1) << (xb + yb + bits)) <= span;
+}
+
+/* Whether a multisample target fits the fixed-function merger, which carries
+ * sample k of pixel x through its pipeline as column x*S + k: every column must
+ * fit the position field. */
+static bool
+vp_om_ff_samples_fit(const struct vp_context *vp)
+{
+   return vp->fb_samples <= 1 ||
+          (uint64_t)vp->fb_width * vp->fb_samples <= (UINT64_C(1) << VX_OM_DIM_BITS);
 }
 
 /* ---- graphics: vertex-shader hooks ------------------------ */
@@ -1161,10 +1177,9 @@ vp_fs_uses_sw_texop(struct nir_shader *nir)
 
 /* Canonicalise a variant key. Built in one place so the key primed at creation
  * and the key resolved per draw cannot disagree -- if they did, every pipeline
- * would compile a second, identical variant on its first draw. Multisampling
- * runs only in the software rasterizer and merger, and sw_raster has no meaning
- * without sw_om, so the implied bits are forced here rather than at each call
- * site. */
+ * would compile a second, identical variant on its first draw. sw_raster has no
+ * meaning without sw_om, so the implied bit is forced here rather than at each
+ * call site. */
 static struct vp_fs_variant_key
 vp_fs_key_make(const struct vp_sw_routing *routing, unsigned samples,
                uint8_t bgra_mask, uint8_t wide_mask, uint8_t srgb_mask,
@@ -1180,9 +1195,6 @@ vp_fs_key_make(const struct vp_sw_routing *routing, unsigned samples,
    k.ms_flags = (uint8_t)ms_flags;
    if (k.wide_mask) {
       k.routing.sw_om = true;
-   }
-   if (k.samples > 1) {
-      k.routing.sw_raster = true;
    }
    if (k.routing.sw_raster) {
       k.routing.sw_om = true;
@@ -6141,10 +6153,18 @@ vp_draw_vbo(struct pipe_context *pipe,
                                 : vp->fb_height;
          /* The export address holds x and y in power-of-two fields, so a large
           * enough render target runs off the top of the aperture window and
-          * would land on another pixel's record. */
+          * would land on another pixel's record. The record is a one-word depth
+          * record for a single-attachment draw with its colour masked off
+          * (vp_raster_draw), a colour+depth pair otherwise. A multisample target
+          * must also fit the merger's column and pitch fields. */
+         const bool depth_only = fs->fs_num_color <= 1 &&
+            (!(fs->fs_color_written & 1u) ||
+             (vp->cur_blend && (vp->cur_blend->colormask & 0xfu) == 0u));
          if (!vp_om_aperture_fits(vp->fb_width, stack_h,
                                   vp_fs_zfmt(vp->fb_depth) == VP_FS_Z_FLOAT32,
-                                  fs->fs_num_color))
+                                  fs->fs_num_color, vp->fb_samples, depth_only))
+            routing.sw_om = true;
+         if (!vp_om_ff_samples_fit(vp))
             routing.sw_om = true;
          uint8_t srgb_mask = 0;
          uint8_t int_fmt[GFX_OM_MAX_RT] = { 0 };
@@ -6287,6 +6307,11 @@ vp_draw_vbo(struct pipe_context *pipe,
                 rs.depth_bias.enable, rs.provoke);
          /* Early-Z tests the plane depth, which a clamp then changes. */
          if (rs.z.zclamp_lo != INT32_MIN)
+            om.earlyz_safe = false;
+         /* A draw rasterized at the pixel centre on a multisample target runs
+          * the rasterizer at one sample, so its early-Z would test one slot of
+          * pixels whose every sample the merger writes. */
+         if (om.samples > 1 && (rs.rast & GFX_FS_RAST_CENTRE))
             om.earlyz_safe = false;
          for (unsigned i = 0; i < rs.zslots; i++)
             if (rs.zslot[i].zclamp_lo != INT32_MIN)

@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <assert.h>
 #include <unistd.h>
 
 #include "graphics.h"            /* vortex::graphics::rast_prim_t / rast_tile_header_t */
@@ -1961,6 +1962,11 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
           * narrows it to its viewport slot's rectangle. */
          DCRW(VX_DCR_RASTER_SCISSOR_X,   RAST_SCISSOR_PACK(0, width));
          DCRW(VX_DCR_RASTER_SCISSOR_Y,   RAST_SCISSOR_PACK(0, height));
+         /* Sticky, so every draw sets it. A draw rasterized at the pixel centre
+          * on a multisample target runs the rasterizer at one sample; its
+          * fragment stage gives a covered pixel every sample. */
+         DCRW(VX_DCR_RASTER_SAMPLES,
+              (om->samples > 1 && !(rs->rast & GFX_FS_RAST_CENTRE)) ? om->samples : 1u);
          /* Arm the fragment work distributor: FS entry PC + device args pointer.
           * The RASTER unit injects a fragment warp per covered quad only
           * when FRAG_ENTRY is non-zero — without this the grid-less FS never runs. */
@@ -1981,6 +1987,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          if (!sw_om) {
          /* Sticky like the rest of the merger state, so every draw sets it. */
          DCRW(VX_DCR_OM_OCC_CTRL, rs->occ_count ? 1u : 0u);
+         /* A multisample attachment holds an image per sample, a sample stride
+          * apart, and an export names its sample. */
+         DCRW(VX_DCR_OM_SAMPLES, om->samples);
          /* Per-attachment merger state. VX_DCR_OM_RT_SELECT latches which
           * attachment the colour/blend registers below land in, so each one is
           * programmed under its own select. Written even for a single attachment:
@@ -1991,6 +2000,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
             DCRW(VX_DCR_OM_CBUF_ADDR,     (uint32_t)((mrt_active ? mrt->color_dev[k]
                                                                  : color_dev) / 64));
             DCRW(VX_DCR_OM_CBUF_PITCH,    mrt_active ? mrt->pitch[k] : om->color_pitch);
+            const uint32_t csstride = mrt_active ? mrt->sample_stride[k] : om->color_sample_stride;
+            assert((csstride & 3u) == 0);
+            DCRW(VX_DCR_OM_CBUF_SAMPLE_STRIDE, csstride);
             const uint32_t cfmt = mrt_active ? mrt->color_format[k] : om->color_format;
             uint32_t cmask = mrt_active ? mrt->colormask[k] : om->colormask;
             uint32_t bmode = mrt_active ? mrt->blend_mode[k] : om->blend_mode;
@@ -2019,6 +2031,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          DCRW(VX_DCR_OM_RT_SELECT,        0);
          DCRW(VX_DCR_OM_ZBUF_ADDR,        (uint32_t)(depth_dev / 64));
          DCRW(VX_DCR_OM_ZBUF_PITCH,       om->depth_pitch);
+         assert((om->depth_sample_stride & 3u) == 0);
+         DCRW(VX_DCR_OM_ZBUF_SAMPLE_STRIDE, om->depth_sample_stride);
          DCRW(VX_DCR_OM_DEPTH_FUNC,       om->depth_test ? om->depth_func : VX_OM_DEPTH_FUNC_ALWAYS);
          DCRW(VX_DCR_OM_DEPTH_WRITEMASK,  (om->depth_test && om->depth_write) ? 1u : 0u);
          DCRW(VX_DCR_OM_DEPTH_FORMAT,     om->depth_format);
