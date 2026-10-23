@@ -110,6 +110,13 @@ struct rendering_state {
 
    struct pipe_grid_info dispatch_info;
    struct pipe_grid_info trace_rays_info;
+   /* The bound ray-tracing pipeline's per-invocation scratch: its entry
+    * shader's variables, and its ray-tracing stack (the pipeline default, or
+    * vkCmdSetRayTracingPipelineStackSizeKHR's when the stack size is dynamic). */
+   uint32_t rt_scratch_base;
+   uint32_t rt_stack_size;
+   uint32_t rt_stack_needed;   /* the pipeline's own stack size */
+   bool rt_stack_dynamic;
    struct pipe_framebuffer_state framebuffer;
    int fb_map[PIPE_MAX_COLOR_BUFS];
    bool fb_remapped;
@@ -541,6 +548,12 @@ static void handle_ray_tracing_pipeline(struct vk_cmd_queue_entry *cmd,
 
    if (!state->has_pcbuf[MESA_SHADER_RAYGEN])
       state->pcbuf_dirty[MESA_SHADER_RAYGEN] = false;
+
+   state->rt_scratch_base = pipeline->rt.scratch_base;
+   state->rt_stack_dynamic = pipeline->rt.dynamic_stack_size;
+   state->rt_stack_needed = pipeline->rt.stack_size;
+   if (!pipeline->rt.dynamic_stack_size)
+      state->rt_stack_size = pipeline->rt.stack_size;
 
    state->trace_rays_info.block[0] = shader->pipeline_nir->nir->info.workgroup_size[0];
    state->trace_rays_info.block[1] = shader->pipeline_nir->nir->info.workgroup_size[1];
@@ -4595,6 +4608,26 @@ static void emit_ray_tracing_state(struct rendering_state *state)
    state->compute_shader_dirty = true;
 }
 
+static_assert(sizeof(VkTraceRaysIndirectCommand2KHR) == LVP_TRACE_RAYS_SCRATCH_OFFSET,
+              "the scratch size follows the trace-rays command");
+
+/* The launch's internal buffer: the command, then the scratch each invocation
+ * needs. */
+static VkTraceRaysIndirectCommand2KHR *
+push_trace_rays_command(struct rendering_state *state)
+{
+   uint8_t *buf = lvp_push_internal_buffer(state, MESA_SHADER_COMPUTE,
+                                           LVP_TRACE_RAYS_CMD_SIZE);
+   /* A pipeline whose stack size is dynamic and set to 0, though it needs a
+    * stack, has none to trace with: the launch carries no scratch size, which
+    * the driver refuses rather than run the stack over the next invocation's. */
+   const bool no_stack = state->rt_stack_dynamic && state->rt_stack_size == 0 &&
+                         state->rt_stack_needed != 0;
+   uint32_t scratch = no_stack ? 0 : state->rt_scratch_base + state->rt_stack_size;
+   memcpy(buf + LVP_TRACE_RAYS_SCRATCH_OFFSET, &scratch, sizeof(scratch));
+   return (VkTraceRaysIndirectCommand2KHR *)buf;
+}
+
 static void
 handle_trace_rays(struct vk_cmd_queue_entry *cmd, struct rendering_state *state)
 {
@@ -4602,8 +4635,7 @@ handle_trace_rays(struct vk_cmd_queue_entry *cmd, struct rendering_state *state)
 
    emit_ray_tracing_state(state);
 
-   VkTraceRaysIndirectCommand2KHR *command = lvp_push_internal_buffer(
-      state, MESA_SHADER_COMPUTE, sizeof(VkTraceRaysIndirectCommand2KHR));
+   VkTraceRaysIndirectCommand2KHR *command = push_trace_rays_command(state);
 
    *command = (VkTraceRaysIndirectCommand2KHR) {
       .raygenShaderRecordAddress = trace->raygen_shader_binding_table->deviceAddress,
@@ -4645,8 +4677,7 @@ handle_trace_rays_indirect(struct vk_cmd_queue_entry *cmd, struct rendering_stat
    map += indirect_offset;
    const VkTraceRaysIndirectCommandKHR *src = (const void *)map;
 
-   VkTraceRaysIndirectCommand2KHR *command = lvp_push_internal_buffer(
-      state, MESA_SHADER_COMPUTE, sizeof(VkTraceRaysIndirectCommand2KHR));
+   VkTraceRaysIndirectCommand2KHR *command = push_trace_rays_command(state);
 
    *command = (VkTraceRaysIndirectCommand2KHR) {
       .raygenShaderRecordAddress = trace->raygen_shader_binding_table->deviceAddress,
@@ -4690,8 +4721,7 @@ handle_trace_rays_indirect2(struct vk_cmd_queue_entry *cmd, struct rendering_sta
    map += indirect_offset;
    const VkTraceRaysIndirectCommand2KHR *src = (const void *)map;
 
-   VkTraceRaysIndirectCommand2KHR *command = lvp_push_internal_buffer(
-      state, MESA_SHADER_COMPUTE, sizeof(VkTraceRaysIndirectCommand2KHR));
+   VkTraceRaysIndirectCommand2KHR *command = push_trace_rays_command(state);
    *command = *src;
 
    state->trace_rays_info.grid[0] = DIV_ROUND_UP(src->width, state->trace_rays_info.block[0]);
@@ -5337,6 +5367,8 @@ static void lvp_execute_cmd_buffer(struct list_head *cmds,
          handle_write_acceleration_structures_properties(cmd, state);
          break;
       case VK_CMD_SET_RAY_TRACING_PIPELINE_STACK_SIZE_KHR:
+         state->rt_stack_size =
+            cmd->u.set_ray_tracing_pipeline_stack_size_khr.pipeline_stack_size;
          break;
       case VK_CMD_TRACE_RAYS_INDIRECT2_KHR:
          handle_trace_rays_indirect2(cmd, state);

@@ -97,6 +97,7 @@ lvp_pipeline_destroy(struct lvp_device *device, struct lvp_pipeline *pipeline, b
 
    free(pipeline->rt.stages);
    free(pipeline->rt.groups);
+   free(pipeline->rt.stage_stack_size);
 
    vk_free(&device->vk.alloc, pipeline->state_data);
    vk_object_base_finish(&pipeline->base);
@@ -404,10 +405,11 @@ lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_pipelin
 
    lvp_lower_pipeline_layout(pdevice, layout, nir);
 
-   /* When the underlying driver lowers ray queries itself (vortexpipe →
-    * Vortex RTU), skip the software BVH-walk lowering and leave rq_* /
-    * trace_ray intact for the driver's finalize_nir hook. */
-   if (!pdevice->pscreen->caps.driver_ray_queries)
+   /* Where the underlying driver lowers ray queries itself (vortexpipe ->
+    * Vortex RTU), skip the software BVH-walk lowering and leave rq_* intact
+    * for the driver's finalize_nir hook; lvp_shader_compile hands the driver
+    * a software-lowered copy for its fallback. */
+   if (!lvp_driver_ray_queries(pdevice->pscreen, nir->info.stage))
       NIR_PASS(_, nir, lvp_nir_lower_ray_queries);
 
    if (nir->info.stage == MESA_SHADER_COMPUTE ||
@@ -598,18 +600,22 @@ lvp_pipeline_xfb_init(struct lvp_pipeline *pipeline)
 }
 
 static void *
-lvp_shader_compile_stage(struct lvp_device *device, struct lvp_shader *shader, nir_shader *nir)
+lvp_shader_compile_stage(struct lvp_device *device, struct lvp_shader *shader, nir_shader *nir,
+                         nir_shader *fallback)
 {
    if (nir->info.stage == MESA_SHADER_COMPUTE) {
       struct pipe_compute_state shstate = {0};
       shstate.prog = nir;
       shstate.ir_type = PIPE_SHADER_IR_NIR;
       shstate.static_shared_mem = nir->info.shared_size;
+      shstate.fallback_nir = fallback;
+      shstate.ray_tracing_launch = shader->ray_tracing_launch;
       return device->queue.ctx->create_compute_state(device->queue.ctx, &shstate);
    } else {
       struct pipe_shader_state shstate = {0};
       shstate.type = PIPE_SHADER_IR_NIR;
       shstate.ir.nir = nir;
+      shstate.fallback_nir = fallback;
       memcpy(&shstate.stream_output, &shader->stream_output, sizeof(shstate.stream_output));
 
       switch (nir->info.stage) {
@@ -635,15 +641,53 @@ lvp_shader_compile_stage(struct lvp_device *device, struct lvp_shader *shader, n
    return NULL;
 }
 
+static bool
+lvp_shader_has_ray_queries(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_intrinsic_is_ray_query(nir_instr_as_intrinsic(instr)->intrinsic))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* The shader for a driver's software fallback: the ray queries the driver
+ * would have lowered, walked in software as lavapipe does everywhere else. */
+static nir_shader *
+lvp_shader_fallback(nir_shader *nir)
+{
+   nir_shader *sw = nir_shader_clone(NULL, nir);
+   NIR_PASS(_, sw, lvp_nir_lower_ray_queries);
+   NIR_PASS(_, sw, nir_remove_dead_variables, nir_var_shader_temp, NULL);
+   lvp_shader_optimize(sw);
+   return sw;
+}
+
 void *
 lvp_shader_compile(struct lvp_device *device, struct lvp_shader *shader, nir_shader *nir, bool locked)
+{
+   nir_shader *fallback = NULL;
+   if (lvp_driver_ray_queries(device->physical_device->pscreen, nir->info.stage) &&
+       lvp_shader_has_ray_queries(nir))
+      fallback = lvp_shader_fallback(nir);
+   return lvp_shader_compile_with_fallback(device, shader, nir, fallback, locked);
+}
+
+void *
+lvp_shader_compile_with_fallback(struct lvp_device *device, struct lvp_shader *shader,
+                                 nir_shader *nir, nir_shader *fallback, bool locked)
 {
    device->physical_device->pscreen->finalize_nir(device->physical_device->pscreen, nir);
 
    if (!locked)
       simple_mtx_lock(&device->queue.lock);
 
-   void *state = lvp_shader_compile_stage(device, shader, nir);
+   void *state = lvp_shader_compile_stage(device, shader, nir, fallback);
 
    if (!locked)
       simple_mtx_unlock(&device->queue.lock);

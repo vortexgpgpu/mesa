@@ -314,6 +314,13 @@ struct pipe_shader_state
     */
    bool report_compile_error;
    char *error_message;
+
+   /* The same shader with the operations the driver lowers itself
+    * (pipe_caps::driver_ray_query_stages) lowered by the frontend instead,
+    * for a driver that also runs shaders on a software fallback. NIR, not
+    * finalized; ownership passes to the driver. NULL when the shader has no
+    * such operations. */
+   struct nir_shader *fallback_nir;
 };
 
 static inline void
@@ -1221,6 +1228,12 @@ struct pipe_compute_state
    const void *prog; /**< Compute program to be executed. */
    unsigned static_shared_mem; /**< equal to info.shared_size, used for shaders passed as TGSI */
    unsigned req_input_mem; /**< Required size of the INPUT resource. */
+   /** As pipe_shader_state::fallback_nir. */
+   struct nir_shader *fallback_nir;
+   /** The frontend's ray-tracing pipeline launch: it reads the trace-rays
+    * command its frontend binds, which says how many bytes of scratch each
+    * invocation needs. False for every other compute shader. */
+   bool ray_tracing_launch;
 };
 
 struct pipe_compute_state_object_info

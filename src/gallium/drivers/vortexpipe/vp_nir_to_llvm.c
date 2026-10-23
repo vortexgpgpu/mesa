@@ -64,7 +64,9 @@
 #define VX_CSR_CTA_LMEM_ADDR   0xCDF   /* shared-memory base for this CTA  */
 #define VX_CSR_THREAD_ID       0xCC0   /* SIMD lane id (0..NUM_THREADS-1)  */
 #define VX_CSR_WARP_ID         0xCC1   /* warp id within the core          */
+#define VX_CSR_CORE_ID         0xCC2   /* core id within the device        */
 #define VX_CSR_NUM_THREADS     0xFC0   /* threads per warp                 */
+#define VX_CSR_NUM_WARPS       0xFC1   /* warps per core                   */
 
 /* RISC-V custom-0 opcode -- vx_barrier lives here (custom-1 is graphics). */
 #define VP_RISCV_CUSTOM0       11
@@ -192,6 +194,9 @@ struct vp_tr {
     * that nir_lower_scratch_to_var could not promote to SSA vars). */
    unsigned       scratch_size;
    LLVMValueRef   scratch_base; /* iptr addr of the scratch alloca, or NULL */
+   /* A ray-tracing launch: scratch is the hardware thread's slice of the
+    * launch's device scratch (arg[VP_ARG_SCRATCH]), not a stack allocation. */
+   bool           scratch_device;
    LLVMBasicBlockRef entry;     /* function entry block (alloca home) */
    LLVMValueRef   tex_f32_slot; /* float[4] the float texture ABI writes, or NULL */
    LLVMValueRef   tex_i32_slot; /* int32[4] the integer texture ABI writes, or NULL */
@@ -2023,6 +2028,14 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
          r = from_float(t, LLVMBuildFSub(t->b, fa, fl, "ffract"), bs);
          break;
       }
+      /* b2b32: a bool as a 32-bit bool (0 / ~0), as a value spilled to memory. */
+      case nir_op_b2b32: {
+         LLVMValueRef v = alu_src(t, alu, 0, c);
+         if (LLVMTypeOf(v) != LLVMInt1TypeInContext(t->ctx))
+            v = LLVMBuildICmp(t->b, LLVMIntNE, v, LLVMConstInt(LLVMTypeOf(v), 0, false), "");
+         r = LLVMBuildSExt(t->b, v, t->i32, "b2b32");
+         break;
+      }
       /* b2b1: normalize a bool to a 1-bit bool (nonzero -> true). */
       case nir_op_b2b1: {
          LLVMValueRef v = alu_src(t, alu, 0, c);
@@ -2560,6 +2573,36 @@ emit_atomic_at(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef p,
 static LLVMValueRef
 emit_scratch_base(struct vp_tr *t)
 {
+   if (!t->scratch_base && t->scratch_device) {
+      /* Hardware thread (core, warp, lane) -> its slice, computed once on entry
+       * so every scratch access is one add. */
+      LLVMBasicBlockRef cur = LLVMGetInsertBlock(t->b);
+      LLVMValueRef first = LLVMGetFirstInstruction(t->entry);
+      if (first)
+         LLVMPositionBuilderBefore(t->b, first);
+      else
+         LLVMPositionBuilderAtEnd(t->b, t->entry);
+      LLVMValueRef core  = emit_csr_read(t, VX_CSR_CORE_ID, "core");
+      LLVMValueRef warp  = emit_csr_read(t, VX_CSR_WARP_ID, "warp");
+      LLVMValueRef lane  = emit_csr_read(t, VX_CSR_THREAD_ID, "lane");
+      LLVMValueRef nw    = emit_csr_read(t, VX_CSR_NUM_WARPS, "nw");
+      LLVMValueRef nt    = emit_csr_read(t, VX_CSR_NUM_THREADS, "nt");
+      LLVMValueRef hart  = LLVMBuildAdd(t->b,
+         LLVMBuildMul(t->b, LLVMBuildAdd(t->b, LLVMBuildMul(t->b, core, nw, ""), warp, ""),
+                      nt, ""), lane, "hart");
+      LLVMValueRef bk = LLVMConstInt(t->i64, VP_ARG_SCRATCH, false);
+      LLVMValueRef sk = LLVMConstInt(t->i64, VP_ARG_SCRATCH_STRIDE, false);
+      LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64,
+         LLVMBuildGEP2(t->b, t->i64, t->arg, &bk, 1, ""), "scratch_base");
+      LLVMValueRef stride = LLVMBuildLoad2(t->b, t->i64,
+         LLVMBuildGEP2(t->b, t->i64, t->arg, &sk, 1, ""), "scratch_stride");
+      base   = LLVMBuildTruncOrBitCast(t->b, base, t->iptr, "");
+      stride = LLVMBuildTruncOrBitCast(t->b, stride, t->iptr, "");
+      hart   = LLVMBuildZExtOrBitCast(t->b, hart, t->iptr, "");
+      t->scratch_base = LLVMBuildAdd(t->b, base, LLVMBuildMul(t->b, hart, stride, ""),
+                                     "scratch");
+      LLVMPositionBuilderAtEnd(t->b, cur);
+   }
    if (!t->scratch_base) {
       unsigned sz = t->scratch_size ? t->scratch_size : 4u;
       LLVMBasicBlockRef cur = LLVMGetInsertBlock(t->b);
@@ -4765,7 +4808,8 @@ emit_vx_wgather(struct vp_tr *t, LLVMValueRef self, LLVMValueRef v1,
    /* The gather writes every lane of rd, active or not (so the unit reading the
     * packed operand across the warp sees all of it), which would clobber an
     * inactive lane's live value in any allocatable register. x31 is the
-    * warp-gather register the backend reserves wherever it is pinned. */
+    * warp-gather register, withheld from allocation for the whole kernel
+    * (vp_compile_vxbin passes -ffixed-x31). */
    const char *s = ".insn r4 43, 0, 0, $0, $2, $3, $4";
    const char *c = "={x31},0,r,r,r";
    LLVMTypeRef args[4] = { t->iptr, t->iptr, t->iptr, t->iptr };
@@ -9460,7 +9504,8 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
                     const struct vp_sw_routing *routing,
                     unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
                     uint8_t srgb_mask, const uint8_t *int_fmt, unsigned zfmt,
-                    unsigned ms_flags, const struct vp_vs_fetch_key *vs_fetch)
+                    unsigned ms_flags, const struct vp_vs_fetch_key *vs_fetch,
+                    bool device_scratch)
 {
    if (out_ir)
       *out_ir = NULL;
@@ -9599,6 +9644,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    if (t.is_fs)
       t.fs_live0 = LLVMBuildLoad2(t.b, t.i32, t.fs_live, "live0");
    t.scratch_size = nir->scratch_size;
+   t.scratch_device = device_scratch && t.arg;
 
    /* Where a discarded fragment's stores go to die. Sized for the widest store the
     * translator emits (4 components x 8 bytes), so a retargeted vec4 stays inside
@@ -9890,10 +9936,11 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
                const struct vp_sw_routing *routing,
                unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
                uint8_t srgb_mask, const uint8_t *int_fmt, unsigned zfmt,
-               unsigned ms_flags)
+               unsigned ms_flags, bool device_scratch)
 {
    return vp_nir_to_llvm_impl(nir, out_ir, out_vs, routing, samples, bgra_mask,
-                              wide_mask, srgb_mask, int_fmt, zfmt, ms_flags, NULL);
+                              wide_mask, srgb_mask, int_fmt, zfmt, ms_flags, NULL,
+                              device_scratch);
 }
 
 bool
@@ -9902,7 +9949,7 @@ vp_nir_to_llvm_vs(struct nir_shader *nir, char **out_ir,
                   const struct vp_vs_fetch_key *fetch)
 {
    return vp_nir_to_llvm_impl(nir, out_ir, out_vs, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
-                              0, fetch);
+                              0, fetch, false);
 }
 
 void

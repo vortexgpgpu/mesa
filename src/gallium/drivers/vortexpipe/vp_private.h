@@ -60,6 +60,11 @@ struct vp_screen {
     * vector width, the device at a warp. One shader object cannot carry both,
     * so the device gets its own copy lowered for the warp. */
    struct hash_table *dev_nir;
+   /* Finalized shaders the device cannot run because of how they hold RTU
+    * traces, each with its enum vp_cpu_reason: two traces open at once
+    * (VP_CPU_NESTED_TRACE) or a trace open at a workgroup barrier
+    * (VP_CPU_TRACE_BARRIER). */
+   struct hash_table *rtu_refused_nir;
    simple_mtx_t       dev_nir_lock;
 
    /* Device caps cached at screen open. Used by the launch + draw paths
@@ -418,6 +423,17 @@ struct vp_cso {
     * const-index load_ssbo(imm slot, off) -- the RT trace-ray command buffer,
     * whose embedded SBT shader-record pointers need device relocation. */
    uint32_t trace_cmd_slots;
+   /* No kernel: the shader holds RTU traces in a way the device cannot run
+    * (vp_screen_take_rtu_refusal); rtu_refusal is the enum vp_cpu_reason. */
+   bool rtu_refused;
+   unsigned rtu_refusal;
+   /* compute: llvmpipe can run it -- it requires no subgroup size other than
+    * llvmpipe's -- so a dispatch may fall back to it. */
+   bool lp_subgroup_ok;
+   /* compute: the frontend's ray-tracing launch (pipe_compute_state::
+    * ray_tracing_launch), whose scratch is per hardware thread in device
+    * memory, sized by its trace-rays command. */
+   bool rt_launch;
    struct vp_vs_layout vs_layout;  /* vertex shaders: output record layout */
    /* Vertex shaders: the device NIR the variants translate, the components
     * each input location reads, and the compiled variants. `vxbin` points at
@@ -677,6 +693,10 @@ enum vp_cpu_reason {
    VP_CPU_XFB,             /* transform feedback the device cannot capture */
    VP_CPU_SPARSE,          /* sparse storage image the device cannot address,
                             * or whose residency a sparse load asks for */
+   VP_CPU_NESTED_TRACE,    /* two traces open at once: a ray query in an any-hit or
+                            * intersection stage, or interleaved queries */
+   VP_CPU_FORCED,          /* $VORTEXPIPE_FORCE_LLVMPIPE */
+   VP_CPU_TRACE_BARRIER,   /* a ray-query trace open at a workgroup barrier */
    VP_CPU_REASON_COUNT
 };
 
@@ -1090,6 +1110,17 @@ void  vp_reg_del(const void *key);
  * screen kept none. The caller owns it and must ralloc_free it. */
 struct nir_shader *vp_screen_take_dev_nir(struct pipe_screen *screen,
                                           struct nir_shader *finalized);
+
+/* Finalize a shader state's software fallback (fallback_nir) for llvmpipe,
+ * the only consumer of that form. */
+void vp_screen_finalize_fallback(struct pipe_screen *screen,
+                                 struct nir_shader *nir);
+
+/* Whether finalizing found that the device cannot run the shader because of
+ * how it holds RTU traces, and why (*why, an enum vp_cpu_reason); the mark is
+ * consumed. */
+bool vp_screen_take_rtu_refusal(struct pipe_screen *screen,
+                                struct nir_shader *finalized, unsigned *why);
 
 /* Installed by vp_screen.c onto the llvmpipe screen's context_create. */
 struct pipe_context *vp_context_create(struct pipe_screen *screen,

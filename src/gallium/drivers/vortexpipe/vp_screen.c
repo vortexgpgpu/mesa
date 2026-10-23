@@ -27,6 +27,7 @@
 #include "nir.h"
 #include "gallivm/lp_bld_nir.h"
 #include "util/u_memory.h"
+#include "util/set.h"
 #include "util/log.h"
 
 struct vp_xfer_stats vp_xfer;
@@ -809,6 +810,7 @@ vp_screen_destroy(struct pipe_screen *screen)
       hash_table_foreach(vps->dev_nir, e)
          ralloc_free((struct nir_shader *)e->data);
       _mesa_hash_table_destroy(vps->dev_nir, NULL);
+      _mesa_hash_table_destroy(vps->rtu_refused_nir, NULL);
       simple_mtx_destroy(&vps->dev_nir_lock);
    }
    vp_reg_del(screen);
@@ -837,21 +839,20 @@ vp_screen_get_name(struct pipe_screen *screen)
    return vps->name_str;
 }
 
-/* NIR finalize hook. lavapipe leaves Vulkan ray queries intact when we
- * advertise driver_ray_queries (RTU present); lower them here, before
- * llvmpipe's own finalize_nir runs, so both the vortexpipe .vxbin path
- * and the llvmpipe base see the lowered (vortex_rt_*) form. */
+/* NIR finalize hook. lavapipe leaves Vulkan ray queries intact in the stages
+ * of driver_ray_query_stages (RTU present); lower them here for the device.
+ * llvmpipe never runs this form of such a shader: it gets the shader state's
+ * software fallback (vp_screen_finalize_fallback). */
 static char *
 vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
 {
    struct vp_screen *vps = vp_reg_get(screen);
 
-   /* Vortex emits one flat kernel. The ray-tracing megashader (RTU or software
-    * traversal) keeps each pipeline stage (raygen, closest-hit, miss, ...) as a
-    * separate nir_function invoked by nir_call; inline them into the entrypoint.
-    * The calls are direct and acyclic — trace-ray recursion is a resume-loop in
-    * the entrypoint, not a nested call. Not gated on the RTU: the software
-    * traversal megashader has the same structure and must also run flat. */
+   /* Vortex emits one flat kernel. The ray-tracing pipeline keeps each loop
+    * function (a stage, or the part of one after a shader call) as a separate
+    * nir_function called once from the entry shader's dispatch loop; inline
+    * them into the entrypoint. The calls are direct and acyclic: recursion is
+    * the dispatch loop, not a nested call. */
    if (exec_list_length(&nir->functions) > 1) {
       /* nir_inline_functions with driver_functions set only inlines functions
        * flagged should_inline (or small ones); the RT stage functions are
@@ -866,13 +867,31 @@ vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
       nir_remove_non_entrypoints(nir);
    }
    /* After inlining, so a ray query inside a ray-tracing stage function is in
-    * the entrypoint the lowering walks. */
-   if (vps && vps->has_rtu)
+    * the entrypoint the lowering walks. A query the launch's any-hit or
+    * intersection stage opens, or a query proceeded while another holds its
+    * candidate, would need a second candidate in flight for the warp, which
+    * the RTU does not stage; a trace held open at a workgroup barrier keeps the
+    * core's slot from the warps that barrier waits for. The device cannot run
+    * either shader. */
+   if (vps && vps->has_rtu) {
+      enum vp_cpu_reason refusal = VP_CPU_REASON_COUNT;
+      if (vp_nir_ray_query_in_candidate_loop(nir) || vp_nir_ray_queries_interleave(nir))
+         refusal = VP_CPU_NESTED_TRACE;
+      else if (vp_nir_ray_query_trace_at_barrier(nir))
+         refusal = VP_CPU_TRACE_BARRIER;
+      if (vps->rtu_refused_nir && refusal != VP_CPU_REASON_COUNT) {
+         simple_mtx_lock(&vps->dev_nir_lock);
+         _mesa_hash_table_insert(vps->rtu_refused_nir, nir, (void *)(uintptr_t)refusal);
+         simple_mtx_unlock(&vps->dev_nir_lock);
+      }
       vp_nir_lower_ray_tracing_to_rtu(nir);
-   /* The megashader keeps its shader-call stack, hit attributes and payload in
-    * scratch; promote indexable scratch to SSA/vars where possible (after
-    * inlining, so callee scratch is covered) to keep the shader on device. */
-   NIR_PASS(_, nir, nir_lower_scratch_to_var);
+   }
+   /* Promote indexable scratch to SSA/vars where possible (after inlining, so
+    * callee scratch is covered). A compute shader is promoted when its state is
+    * created (vp_create_compute_state), which knows whether it is a ray-tracing
+    * launch: that one keeps its scratch, the pipeline's stack. */
+   if (nir->info.stage != MESA_SHADER_COMPUTE)
+      NIR_PASS(_, nir, nir_lower_scratch_to_var);
 
    /* Subgroup lowering constant-folds gl_SubgroupSize and sizes ballot and
     * shuffle lowering, so the width is baked into the shader. llvmpipe
@@ -932,6 +951,30 @@ vp_screen_take_dev_nir(struct pipe_screen *screen, struct nir_shader *finalized)
       _mesa_hash_table_remove(vps->dev_nir, e);
    simple_mtx_unlock(&vps->dev_nir_lock);
    return dev;
+}
+
+void
+vp_screen_finalize_fallback(struct pipe_screen *screen, struct nir_shader *nir)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   free(vps->lp_finalize_nir(screen, nir));
+}
+
+bool
+vp_screen_take_rtu_refusal(struct pipe_screen *screen, struct nir_shader *finalized,
+                           unsigned *why)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   if (!vps || !vps->rtu_refused_nir)
+      return false;
+   simple_mtx_lock(&vps->dev_nir_lock);
+   struct hash_entry *e = _mesa_hash_table_search(vps->rtu_refused_nir, finalized);
+   if (e) {
+      *why = (unsigned)(uintptr_t)e->data;
+      _mesa_hash_table_remove(vps->rtu_refused_nir, e);
+   }
+   simple_mtx_unlock(&vps->dev_nir_lock);
+   return e != NULL;
 }
 
 /* What the device can carry, per usage. A format outside a set would be
@@ -1283,6 +1326,7 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
    /* A miss here is not fatal: the device simply falls back to the shader
     * llvmpipe finalized, which is what it used before this table existed. */
    vps->dev_nir = _mesa_pointer_hash_table_create(NULL);
+   vps->rtu_refused_nir = _mesa_pointer_hash_table_create(NULL);
    simple_mtx_init(&vps->dev_nir_lock, mtx_plain);
 
    simple_mtx_init(&vps->resident_lock, mtx_plain);
@@ -1427,9 +1471,18 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
       ((struct pipe_caps *)&screen->caps)->max_vertex_streams = 1;
 
    /* Tell the lavapipe frontend to leave Vulkan ray queries intact for
-    * vortexpipe to lower (vp_nir_lower_ray_tracing_to_rtu) instead of
-    * expanding them to a software BVH walk. */
-   ((struct pipe_caps *)&screen->caps)->driver_ray_queries = vps->has_rtu;
+    * vortexpipe to lower (vp_nir_lower_ray_tracing_to_rtu) in the stages the
+    * device runs -- compute, vertex, fragment and the ray-tracing stages of
+    * the pipelines it traces -- and to hand it a software-walked copy of
+    * each such shader for the llvmpipe fallback. The other stages run on
+    * llvmpipe only and keep lavapipe's walk. */
+   if (vps->has_rtu)
+      ((struct pipe_caps *)&screen->caps)->driver_ray_query_stages =
+         BITFIELD_BIT(MESA_SHADER_COMPUTE) | BITFIELD_BIT(MESA_SHADER_VERTEX) |
+         BITFIELD_BIT(MESA_SHADER_FRAGMENT) | BITFIELD_BIT(MESA_SHADER_RAYGEN) |
+         BITFIELD_BIT(MESA_SHADER_ANY_HIT) | BITFIELD_BIT(MESA_SHADER_CLOSEST_HIT) |
+         BITFIELD_BIT(MESA_SHADER_MISS) | BITFIELD_BIT(MESA_SHADER_INTERSECTION) |
+         BITFIELD_BIT(MESA_SHADER_CALLABLE);
 
    /* A float atomic add, and a float min/max that meets a NaN in memory, are
     * compare-and-swap retry loops. Without Zacas the toolchain expands each

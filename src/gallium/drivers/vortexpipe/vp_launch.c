@@ -24,6 +24,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <math.h>
+#include <inttypes.h>
 
 #include "util/log.h"
 
@@ -1398,7 +1399,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
           const uint32_t grid[3], const uint32_t block[3],
           const uint32_t grid_base[3],
           uint32_t lmem_size, bool has_rtu,
-          const struct vp_dev_args *dargs)
+          const struct vp_dev_args *dargs, bool rt_launch)
 {
    bool ok = false;
    vx_queue_h  q    = NULL;
@@ -1425,6 +1426,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
    uint32_t    res_bytes[VP_MAX_DESCS]= { 0 };
    vx_buffer_h sres[VP_MAX_SSBO]      = { 0 };  /* per-slot raw-SSBO device buffer */
    vx_buffer_h sbt_res[VP_MAX_SSBO * 4] = { 0 }; /* relocated SBT shader-record buffers */
+   vx_buffer_h scratch_buf = NULL;               /* a ray-tracing launch's stacks */
    uint32_t    n_sbt = 0;
    uint8_t    *cmd_copy[VP_MAX_SSBO]  = { 0 };  /* mutable trace-command copies */
    struct vp_as_ctx asc = { .ok = true };       /* acceleration-structure BVHs */
@@ -1631,6 +1633,34 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
        * Copy each present SBT record to device memory and rewrite its pointer
        * in a private copy of the command buffer before upload. */
       const void *upload = ssbos[s].host;
+      /* The bytes of scratch each invocation of a ray-tracing launch needs
+       * follow the trace-rays command: the pipeline's stack lives there, one
+       * slice per hardware thread. */
+      if (rt_launch && ssbos[s].trace_cmd && ssbos[s].size >= VP_TRACE_RAYS_CMD_SIZE &&
+          !scratch_buf) {
+         uint32_t stride;
+         memcpy(&stride, (const uint8_t *)ssbos[s].host + VP_TRACE_RAYS_SCRATCH_OFFSET,
+                sizeof(stride));
+         stride = align(stride, 16);
+         uint64_t ncores = 0;
+         VP_CHECK(vx_device_query(dev, VX_CAPS_NUM_CORES, &ncores), "vx_device_query(cores)");
+         struct vp_screen *vps = vp_reg_get(screen);
+         uint64_t bytes = ncores * vps->hw_num_warps * vps->hw_num_threads * (uint64_t)stride;
+         if (stride && bytes <= UINT32_MAX) {
+            VP_CHECK(vx_buffer_create(dev, (uint32_t)bytes, 0, &scratch_buf),
+                     "vx_buffer_create(rt scratch)");
+            uint64_t sdev = 0;
+            VP_CHECK(vx_buffer_address(scratch_buf, &sdev), "vx_buffer_address(rt scratch)");
+            argblk[VP_ARG_SCRATCH] = sdev;
+            argblk[VP_ARG_SCRATCH_STRIDE] = stride;
+            vp_dbg("vortexpipe: launch: ray-tracing scratch %u bytes x %" PRIu64 " threads",
+                   stride, ncores * vps->hw_num_warps * vps->hw_num_threads);
+         } else if (stride) {
+            mesa_loge("vortexpipe: launch: ray-tracing stack of %u bytes per thread "
+                      "exceeds device memory", stride);
+            goto done;
+         }
+      }
       if (ssbos[s].trace_cmd && ssbos[s].size >= 96) {
          /* {device-address offset, size-field offset} for each SBT region:
           * raygen, miss, hit, callable (offsets per the Vulkan struct). */
@@ -1672,6 +1702,15 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
                                 ssbos[s].size, 0, NULL, NULL),
                "vx_enqueue_write(ssbo)");
       argblk[VP_ARG_SSBO_BASE + slot] = sdev;
+   }
+
+   /* A ray-tracing launch addresses its stack from the scratch slice; without
+    * one (no trace-rays command, or no scratch size in it) the stack would
+    * start at address 0 and every thread would share it. */
+   if (rt_launch && !scratch_buf) {
+      mesa_loge("vortexpipe: launch: ray-tracing launch without a per-invocation "
+                "scratch size; refused");
+      goto done;
    }
 
    /* dispatch: a device-sourced grid spans all three dimensions */
@@ -1721,6 +1760,8 @@ done:
       if (sres[i]) vx_buffer_release(sres[i]);
    for (uint32_t i = 0; i < n_sbt; i++)
       if (sbt_res[i]) vx_buffer_release(sbt_res[i]);
+   if (scratch_buf)
+      vx_buffer_release(scratch_buf);
    for (uint32_t i = 0; i < VP_MAX_SSBO; i++)
       free(cmd_copy[i]);
    for (unsigned i = 0; i < asc.n_bufs; i++)

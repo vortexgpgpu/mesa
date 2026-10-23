@@ -96,12 +96,15 @@ enum vp_fs_ms_flags {
    VP_FS_LAYERED = 1u << 3,
 };
 
+/* device_scratch: the shader is a ray-tracing launch whose scratch lives in
+ * device memory, one slice per hardware thread (VP_ARG_SCRATCH); every other
+ * shader's scratch is a stack allocation. */
 bool vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
                     struct vp_vs_layout *out_vs,
                     const struct vp_sw_routing *routing,
                     unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
                     uint8_t srgb_mask, const uint8_t *int_fmt, unsigned zfmt,
-                    unsigned ms_flags);
+                    unsigned ms_flags, bool device_scratch);
 
 /* Release a string returned via vp_nir_to_llvm()'s out_ir. */
 void vp_free_ir(char *ir);
@@ -154,7 +157,13 @@ void vp_free_ir(char *ir);
 /* Vertex stage: the device address of the draw's struct vp_xfb_draw, 0 when the
  * draw captures nothing. Read only by a shader with transform-feedback outputs. */
 #define VP_ARG_VS_XFB    (VP_ARG_BDA + 1)
-#define VP_ARG_SLOTS     (VP_ARG_VS_XFB + 1)
+/* Compute stage, ray-tracing launch: the device address of the launch's scratch
+ * and the bytes of it each hardware thread owns. A ray-tracing pipeline keeps
+ * its stack there, sized per launch from the pipeline stack size; every other
+ * shader's scratch is a stack allocation. */
+#define VP_ARG_SCRATCH        (VP_ARG_VS_XFB + 1)
+#define VP_ARG_SCRATCH_STRIDE (VP_ARG_SCRATCH + 1)
+#define VP_ARG_SLOTS          (VP_ARG_SCRATCH_STRIDE + 1)
 
 /* A capturing draw's transform-feedback state, as its vertex kernel reads it.
  *
@@ -432,13 +441,32 @@ bool vp_scan_tex_descriptor(struct nir_shader *nir,
  * store_ssbo (the RT trace-ray command buffer). See the definition. */
 unsigned vp_scan_trace_cmd_slots(struct nir_shader *nir);
 
-/* Lower Vulkan ray-query / ray-tracing NIR (rq_* and trace_ray, left
- * intact by lavapipe when the driver advertises driver_ray_queries) into
+/* Lower Vulkan ray-query NIR (rq_*, left intact by lavapipe in the stages of
+ * pipe_caps::driver_ray_query_stages) into
  * the Vortex RTU vendor intrinsics (vortex_rt_wtrace/wait/get/cb_ret),
  * which vp_nir_to_llvm emits as CUSTOM1 .insn ops. Returns true if it
  * changed the shader. No-op (returns false) when the shader has no ray
  * queries. See vp_nir_lower_ray_tracing_to_rtu.c. */
 bool vp_nir_lower_ray_tracing_to_rtu(struct nir_shader *nir);
+
+/* Whether a ray query runs inside the loop where a ray-tracing launch services
+ * its own trace's candidates (the loop holding that trace's CONTINUE), i.e. in
+ * an inlined any-hit or intersection stage. The RTU stages one candidate per
+ * warp and CONTINUE resumes the warp's last-yielded trace, so such a query
+ * would resume the wrong trace. Call before vp_nir_lower_ray_tracing_to_rtu. */
+bool vp_nir_ray_query_in_candidate_loop(struct nir_shader *nir);
+
+/* Whether two ray queries of an invocation can be open at once: another query
+ * proceeds inside a query's proceed loop, or one proceed walks a query array
+ * across the iterations of its loop. The RTU stages one returned candidate per
+ * warp, so such a shader cannot run on the device. */
+bool vp_nir_ray_queries_interleave(struct nir_shader *nir);
+
+/* Whether a workgroup barrier can be reached while one of the invocation's
+ * ray queries holds an open trace. A trace parked at a candidate keeps its
+ * core's RTU slot, so another warp of the workgroup could not start its own
+ * trace and would never reach the barrier the first one waits at. */
+bool vp_nir_ray_query_trace_at_barrier(struct nir_shader *nir);
 
 #ifdef __cplusplus
 }

@@ -35,6 +35,12 @@ extern "C" {
  * lvp_bvh_instance_node for it. */
 #define VP_RTU_INST_TABLE_STRIDE 128
 
+/* lavapipe's ray-tracing launch command (LVP_TRACE_RAYS_*): a
+ * VkTraceRaysIndirectCommand2KHR followed by the bytes of scratch each
+ * invocation needs. */
+#define VP_TRACE_RAYS_SCRATCH_OFFSET 104
+#define VP_TRACE_RAYS_CMD_SIZE       112
+
 /* A raw compute shader buffer bound at set_shader_buffers slot `slot`
  * (not a descriptor-set SSBO). vp_launch uploads `host[0,size)` to device
  * memory and writes its device address into arg[VP_ARG_SSBO_BASE + slot],
@@ -201,7 +207,7 @@ bool vp_launch(struct pipe_screen *screen, vx_device_h dev,
                const uint32_t grid[3], const uint32_t block[3],
                const uint32_t grid_base[3],
                uint32_t lmem_size, bool has_rtu,
-               const struct vp_dev_args *dargs);
+               const struct vp_dev_args *dargs, bool rt_launch);
 
 /* The vertex-buffer geometry feeding a VS kernel: the distinct vertex-buffer
  * resources the draw binds, plus the per-attribute layout. Each attribute may

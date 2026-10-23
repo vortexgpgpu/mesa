@@ -814,12 +814,15 @@ struct pipe_compute_caps {
 
 struct pipe_caps {
    bool graphics;
-   /* The driver lowers Vulkan ray queries itself (e.g. vortexpipe to the
-    * Vortex RTU). When set, the lavapipe frontend skips its software
-    * BVH-walk lowering (lvp_nir_lower_ray_queries) and leaves the ray-query
-    * intrinsics intact for the driver's finalize_nir to lower. Defaults
-    * false. */
-   bool driver_ray_queries;
+   /* The shader stages (BITFIELD_BIT(gl_shader_stage)) whose Vulkan ray
+    * queries the driver lowers itself (e.g. vortexpipe to the Vortex RTU).
+    * In these stages the lavapipe frontend leaves the ray-query intrinsics
+    * intact for the driver's finalize_nir, and also hands the driver a copy
+    * with its own software BVH walk (lvp_nir_lower_ray_queries) as the
+    * shader state's fallback. A ray-generation bit means the driver also
+    * traces ray-tracing pipelines. Defaults to 0: the frontend lowers
+    * everything itself. */
+   uint32_t driver_ray_query_stages;
    bool npot_textures;
    bool anisotropic_filter;
    bool occlusion_query;

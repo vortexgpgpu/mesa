@@ -30,6 +30,7 @@
 #include "llvmpipe/lp_jit.h"       /* lp_jit_texture_from_pipe */
 #include "draw/draw_context.h"      /* draw_so_target: llvmpipe's stream-output target */
 #include "gallivm/lp_bld_jit_types.h" /* lp_descriptor, lp_texture_handle */
+#include "gallivm/lp_bld_type.h"      /* lp_native_vector_width: llvmpipe's subgroup */
 #include "vp_nir_to_llvm.h"
 #include "vp_compile.h"
 #include "vp_launch.h"
@@ -125,6 +126,8 @@ static void vp_fs_variant_make_resident(struct vp_cso *cso, int want);
 static void vp_release_startup_fs(struct vp_context *vp);
 static void vp_forget_startup_fs(struct vp_context *vp, const struct vp_cso *cso);
 
+static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT];
+
 /* create_compute_state returns a struct vp_cso* (llvmpipe's cso +
  * the compiled Vortex .vxbin); bind/delete unwrap it. */
 static void *
@@ -147,9 +150,38 @@ vp_create_compute_state(struct pipe_context *pipe,
                                       (struct nir_shader *)state->prog);
       if (!cs_nir)
          cs_nir = nir_shader_clone(NULL, (struct nir_shader *)state->prog);
+      cso->rtu_refused = vp_screen_take_rtu_refusal(pipe->screen,
+                                                    (struct nir_shader *)state->prog,
+                                                    &cso->rtu_refusal);
    }
 
-   cso->lp_cso = vp->lp_create_compute_state(pipe, state);
+   /* llvmpipe runs the software fallback where there is one; the driver form
+    * is then vortexpipe's alone, and freed once the device copy is taken. */
+   struct pipe_compute_state lp_state = *state;
+   if (state->fallback_nir) {
+      vp_screen_finalize_fallback(pipe->screen, state->fallback_nir);
+      lp_state.prog = state->fallback_nir;
+      lp_state.static_shared_mem = state->fallback_nir->info.shared_size;
+      lp_state.fallback_nir = NULL;
+   }
+   /* llvmpipe runs a dispatch at its vector width; a shader that requires
+    * another subgroup size (lavapipe's acceleration-structure builds,
+    * specialized for the warp) has no software fallback. */
+   const unsigned lp_sg = lp_native_vector_width / 32;
+   const unsigned req = lp_state.ir_type == PIPE_SHADER_IR_NIR
+      ? ((const struct nir_shader *)lp_state.prog)->info.subgroup_size : 0u;
+   cso->lp_subgroup_ok = req < SUBGROUP_SIZE_REQUIRE_4 || req == lp_sg;
+
+   cso->lp_cso = vp->lp_create_compute_state(pipe, &lp_state);
+   if (state->fallback_nir)
+      ralloc_free((void *)state->prog);
+
+   if (cs_nir && cso->rtu_refused) {
+      mesa_logw("vortexpipe: compute shader holds RTU traces the device cannot run (%s); "
+                "it runs on llvmpipe", vp_cpu_reason_name[cso->rtu_refusal]);
+      ralloc_free(cs_nir);
+      cs_nir = NULL;
+   }
 
    /* A shader built for a subgroup size the warp does not have reasons about
     * the wrong lanes on the device. The API offers only the warp width, so
@@ -186,6 +218,12 @@ vp_create_compute_state(struct pipe_context *pipe,
       /* raw const-index shader-buffer slots (RT trace-ray command buffer) ->
        * SBT shader-record pointer relocation at launch. */
       cso->trace_cmd_slots = vp_scan_trace_cmd_slots(cs_nir);
+      /* A ray-tracing launch keeps its scratch: it is the pipeline's stack,
+       * addressed by a run-time stack pointer and sized per launch in device
+       * memory. Every other shader's is promoted to variables. */
+      cso->rt_launch = state->ray_tracing_launch;
+      if (!cso->rt_launch)
+         NIR_PASS(_, cs_nir, nir_lower_scratch_to_var);
       cso->bindless_tex = vp_nir_uses_tex(cs_nir);
       const int cs_partners = vp_nir_tex_partners(cs_nir, cso->tex_partners,
                                                   VP_MAX_TEX_PARTNERS);
@@ -195,7 +233,8 @@ vp_create_compute_state(struct pipe_context *pipe,
       cso->uses_addr_table  = vp_nir_uses_addr_table(cs_nir);
       cso->typeless_indexed = vp_nir_typeless_indexed(cs_nir);
       cso->indexed_cbufs    = vp_nir_indexed_image_cbufs(cs_nir);
-      if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24, 0)) {
+      if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24, 0,
+                         cso->rt_launch)) {
          if (vp_compile_vxbin(ir, VP_STARTUP_FS, vp_nir_uses_sw_abi(cs_nir),
                               &cso->vxbin, &cso->vxbin_size))
             vp_dbg("vortexpipe: compiled shader -> %zu-byte .vxbin",
@@ -262,6 +301,21 @@ vp_strict_mode(void)
    return strict;
 }
 
+/* $VORTEXPIPE_FORCE_LLVMPIPE names the work ("launch", "draw" or "all") the
+ * driver hands to llvmpipe though the device could run it: the fallback path
+ * exercised on purpose. */
+static bool
+vp_force_llvmpipe(const char *work)
+{
+   static const char *force;
+   static bool init;
+   if (!init) {
+      force = getenv("VORTEXPIPE_FORCE_LLVMPIPE");
+      init  = true;
+   }
+   return force && (strstr(force, work) || strstr(force, "all"));
+}
+
 static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_NO_DEVICE]     = "no-device",
    [VP_CPU_NO_KERNEL]     = "no-kernel",
@@ -284,6 +338,9 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_MESH]          = "mesh-draw",
    [VP_CPU_XFB]           = "transform-feedback",
    [VP_CPU_SPARSE]        = "sparse-image",
+   [VP_CPU_NESTED_TRACE]  = "nested-trace",
+   [VP_CPU_FORCED]        = "forced",
+   [VP_CPU_TRACE_BARRIER] = "trace-barrier",
 };
 
 /* Counts one llvmpipe execution of `op` under `why`. Under STRICT each reason
@@ -390,6 +447,10 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       why = VP_CPU_QUERY;
       goto fallback;
    }
+   if (cso && cso->lp_subgroup_ok && vp_force_llvmpipe("launch")) {
+      why = VP_CPU_FORCED;
+      goto fallback;
+   }
 
    /* Empty dispatch: any zero grid or block dimension means zero workgroups /
     * zero invocations, which is defined to do nothing. Return before touching
@@ -474,6 +535,8 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
     * vp_scan_descriptors named the descriptors inside them. */
    if (!vp->dev)
       why = VP_CPU_NO_DEVICE;
+   else if (cso && cso->rtu_refused)
+      why = (enum vp_cpu_reason)cso->rtu_refusal;
    else if (!cso || !cso->vxbin)
       why = VP_CPU_NO_KERNEL;
    if (vp->dev && cso && cso->vxbin) {
@@ -525,7 +588,9 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
             ssbos[num_ssbos].host = (uint8_t *)h + vp->sbuf_off[s];
             ssbos[num_ssbos].size = vp->sbuf_sz[s];
             ssbos[num_ssbos].slot = s;
-            ssbos[num_ssbos].trace_cmd = (cso->trace_cmd_slots >> s) & 1u;
+            /* Only the frontend's ray-tracing launch reads a trace-rays
+             * command, whose SBT record pointers are relocated. */
+            ssbos[num_ssbos].trace_cmd = cso->rt_launch && ((cso->trace_cmd_slots >> s) & 1u);
             num_ssbos++;
          }
 
@@ -550,7 +615,7 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
                                    ssbos, num_ssbos,
                                    eff_grid, eff_block, info->grid_base,
                                    cso->lmem_size,
-                                   vps && vps->has_rtu, &dargs);
+                                   vps && vps->has_rtu, &dargs, cso->rt_launch);
          for (unsigned s = 0; s < VP_MAX_SSBO; s++)
             if (sxfer[s])
                pipe_buffer_unmap(pipe, sxfer[s]);
@@ -587,6 +652,12 @@ fallback:
     * sees missing data and fails instead of green-lighting CPU execution. */
    if (vp_cpu_work(vp, "launch_grid", why, true))
       return;
+   if (cso && !cso->lp_subgroup_ok) {
+      mesa_loge("vortexpipe: launch_grid: Vortex path unavailable (%s) and the "
+                "shader requires a subgroup size llvmpipe does not run; "
+                "dispatch dropped", vp_cpu_reason_name[why]);
+      return;
+   }
    mesa_logw("vortexpipe: launch_grid: falling back to llvmpipe (%s) "
              "(set MESA_VORTEX_STRICT=1 to fail instead)",
              vp_cpu_reason_name[why]);
@@ -858,7 +929,26 @@ vp_create_vs_state(struct pipe_context *pipe,
       cso->indexed_cbufs = vp_nir_indexed_image_cbufs((struct nir_shader *)state->ir.nir);
    }
 
-   cso->lp_cso = vp->lp_create_vs_state(pipe, state);
+   if (state->type == PIPE_SHADER_IR_NIR) {
+      cso->rtu_refused = vp_screen_take_rtu_refusal(pipe->screen, state->ir.nir,
+                                                    &cso->rtu_refusal);
+      if (cso->rtu_refused) {
+         mesa_logw("vortexpipe: vertex shader holds RTU traces the device cannot run (%s); "
+                   "it runs on llvmpipe", vp_cpu_reason_name[cso->rtu_refusal]);
+         ralloc_free(vs_nir);
+         vs_nir = NULL;
+      }
+   }
+
+   struct pipe_shader_state lp_state = *state;
+   if (state->fallback_nir) {
+      vp_screen_finalize_fallback(pipe->screen, state->fallback_nir);
+      lp_state.ir.nir = state->fallback_nir;
+      lp_state.fallback_nir = NULL;
+   }
+   cso->lp_cso = vp->lp_create_vs_state(pipe, &lp_state);
+   if (state->fallback_nir)
+      ralloc_free(state->ir.nir);
 
    /* Translate the raw-fetch variant now, so a pipeline whose formats need no
     * conversion pays its compile at creation rather than in its first draw. */
@@ -1159,7 +1249,7 @@ vp_fs_variant_compile(struct vp_cso *cso, struct vp_fs_variant *v,
     * error, and the caller needs the two apart to say which happened. */
    if (!vp_nir_to_llvm(cso->fs_nir, &ir, NULL, &v->key.routing, v->key.samples,
                        v->key.bgra_mask, v->key.wide_mask, v->key.srgb_mask,
-                       v->key.int_fmt, v->key.zfmt, v->key.ms_flags))
+                       v->key.int_fmt, v->key.zfmt, v->key.ms_flags, false))
       return false;
    /* Co-compile the gfx_sw ABI whenever this variant could call it -- a
     * routed-to-SW unit, or any shader that samples a texture (a mipmapped
@@ -1243,13 +1333,34 @@ vp_create_fs_state(struct pipe_context *pipe,
    struct vp_cso *cso = CALLOC_STRUCT(vp_cso);
    if (!cso)
       return NULL;
-   cso->lp_cso = vp->lp_create_fs_state(pipe, state);
+   /* llvmpipe runs the software fallback where there is one. The driver form
+    * then gets the one pass llvmpipe applies to the shader it is given, which
+    * everything below reads, and is vortexpipe's to free. */
+   struct pipe_shader_state lp_state = *state;
+   struct nir_shader *own_nir = NULL;
+   if (state->fallback_nir && state->type == PIPE_SHADER_IR_NIR) {
+      vp_screen_finalize_fallback(pipe->screen, state->fallback_nir);
+      lp_state.ir.nir = state->fallback_nir;
+      lp_state.fallback_nir = NULL;
+      own_nir = state->ir.nir;
+      NIR_PASS_V(own_nir, nir_lower_fragcolor,
+                 own_nir->info.fs.color_is_dual_source ? 1 : 8);
+      nir_shader_gather_info(own_nir, nir_shader_get_entrypoint(own_nir));
+   }
+   if (state->type == PIPE_SHADER_IR_NIR) {
+      cso->rtu_refused = vp_screen_take_rtu_refusal(pipe->screen, state->ir.nir,
+                                                    &cso->rtu_refusal);
+      if (cso->rtu_refused)
+         mesa_logw("vortexpipe: fragment shader holds RTU traces the device cannot run "
+                   "(%s); it runs on llvmpipe", vp_cpu_reason_name[cso->rtu_refusal]);
+   }
+   cso->lp_cso = vp->lp_create_fs_state(pipe, &lp_state);
    cso->fs_routing = vp_fs_routing(pipe);
    cso->fs_num_color = 1;
    cso->fs_color_written = ~0u;
    cso->fs_resident = -1;   /* no variant holds the FS device address yet */
 
-   if (state->type == PIPE_SHADER_IR_NIR) {
+   if (state->type == PIPE_SHADER_IR_NIR && !cso->rtu_refused) {
       /* A >1-RT fragment shader can use the fixed-function merger -- it exports
        * once per attachment -- but only when the depth/stencil stage cannot
        * change state between those exports, and that is draw state. So the
@@ -1340,6 +1451,7 @@ vp_create_fs_state(struct pipe_context *pipe,
                    "fragment stage runs on llvmpipe");
       }
    }
+   ralloc_free(own_nir);
    return cso;
 }
 
@@ -5774,6 +5886,8 @@ vp_draw_vbo(struct pipe_context *pipe,
    if (!simple) {
       if (!vp->dev)
          why = VP_CPU_NO_DEVICE;
+      else if (vs && vs->rtu_refused)
+         why = (enum vp_cpu_reason)vs->rtu_refusal;
       else if (!vs || !vs->vxbin || !vs->vs_layout.stride)
          why = VP_CPU_NO_KERNEL;
       else if (indirect)
@@ -5803,6 +5917,10 @@ vp_draw_vbo(struct pipe_context *pipe,
        * kernel that cannot be launched. */
       if (vp->fb_samples != 1 && vp->fb_samples != 4) {
          why = VP_CPU_SAMPLES;
+         goto llvmpipe;
+      }
+      if (vp_force_llvmpipe("draw")) {
+         why = VP_CPU_FORCED;
          goto llvmpipe;
       }
 
@@ -6077,6 +6195,8 @@ vp_draw_vbo(struct pipe_context *pipe,
             why = VP_CPU_VERTEX_INPUT;
          else if (!fs)
             why = VP_CPU_NO_FS;
+         else if (fs->rtu_refused)
+            why = (enum vp_cpu_reason)fs->rtu_refusal;
          else if (!fsv)
             why = VP_CPU_NO_KERNEL;
          else if (sw_raster || !gfx_hw)

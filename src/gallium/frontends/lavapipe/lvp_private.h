@@ -449,6 +449,9 @@ struct lvp_shader {
    struct pipe_stream_output_info stream_output;
    struct blob blob; //preserved for GetShaderBinaryDataEXT
    uint32_t push_constant_size;
+   /* The driver's ray-tracing pipeline launch (pipe_compute_state::
+    * ray_tracing_launch). */
+   bool ray_tracing_launch;
 };
 
 enum lvp_pipeline_type {
@@ -497,6 +500,12 @@ lvp_pipeline_types_from_shader_stages(VkShaderStageFlags stageFlags)
 #define LVP_RAY_TRACING_GROUP_HANDLE_SIZE 32
 #define LVP_RAY_HIT_ATTRIBS_SIZE 32
 
+/* The ray-tracing launch's internal buffer is a VkTraceRaysIndirectCommand2KHR
+ * followed, at this offset, by the bytes of scratch each invocation needs: the
+ * entry shader's variables plus the pipeline's ray-tracing stack. */
+#define LVP_TRACE_RAYS_SCRATCH_OFFSET 104
+#define LVP_TRACE_RAYS_CMD_SIZE       112
+
 struct lvp_ray_tracing_group_handle {
    uint32_t index;
 };
@@ -541,6 +550,14 @@ struct lvp_pipeline {
       struct lvp_ray_tracing_group *groups;
       uint32_t stage_count;
       uint32_t group_count;
+      /* Device ray tracing (driver_ray_query_stages): each invocation's scratch
+       * holds the entry shader's own variables, then its ray-tracing stack.
+       * scratch_base is the size of the first part, stack_size the default
+       * size of the second, and stage_stack_size[i] what stage i adds to it. */
+      uint32_t scratch_base;
+      uint32_t stack_size;
+      uint32_t *stage_stack_size;
+      bool dynamic_stack_size;
    } rt;
 
    unsigned num_groups;
@@ -802,6 +819,17 @@ lvp_shader_optimize(nir_shader *nir);
 
 void *
 lvp_shader_compile(struct lvp_device *device, struct lvp_shader *shader, nir_shader *nir, bool locked);
+
+void *
+lvp_shader_compile_with_fallback(struct lvp_device *device, struct lvp_shader *shader,
+                                 nir_shader *nir, nir_shader *fallback, bool locked);
+
+/* Whether the driver lowers the ray queries of `stage` itself. */
+static inline bool
+lvp_driver_ray_queries(const struct pipe_screen *pscreen, gl_shader_stage stage)
+{
+   return pscreen->caps.driver_ray_query_stages & BITFIELD_BIT(stage);
+}
 
 enum vk_cmd_type
 lvp_nv_dgc_token_to_cmd_type(const VkIndirectCommandsLayoutTokenNV *token);

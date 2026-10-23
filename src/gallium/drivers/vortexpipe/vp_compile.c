@@ -250,7 +250,7 @@ vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
    /* Cache lookup. The key covers the IR and every input that shapes the
     * toolchain invocation; VP_CACHE_VERSION is bumped whenever the command
     * built below changes in a way the listed inputs do not capture. */
-   enum { VP_CACHE_VERSION = 1 };
+   enum { VP_CACHE_VERSION = 2 };
    char cache_path[640];
    bool cache_enabled = !getenv("VORTEXPIPE_NO_CACHE");
    cache_path[0] = '\0';
@@ -297,8 +297,9 @@ vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
       return false;
    }
 
-   char p_ll[256], p_elf[256], p_bin[256];
+   char p_ll[256], p_obj[256], p_elf[256], p_bin[256];
    snprintf(p_ll,  sizeof p_ll,  "%s/kernel.ll",   dir);
+   snprintf(p_obj, sizeof p_obj, "%s/kernel.o",    dir);
    snprintf(p_elf, sizeof p_elf, "%s/kernel.elf",  dir);
    snprintf(p_bin, sizeof p_bin, "%s/kernel.vxbin", dir);
 
@@ -334,7 +335,38 @@ vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
        * routines no SIMT code calls -- and a generated kernel (the
        * ray-tracing megashader, a shader with the SW sampler inlined)
        * is routinely past that, so every kernel raises it: a skipped
-       * kernel runs divergent branches unmasked. */
+       * kernel runs divergent branches unmasked.
+       *
+       * x31 is the warp-gather register: WGATHER writes every lane of it,
+       * active or not, so no value may live there in code that gathers -- an
+       * inactive lane's copy would be overwritten under a divergent trace. The
+       * backend allocates registers as if every write were masked, so the
+       * generated kernel is compiled on its own with x31 withheld from
+       * allocation (-ffixed-x31); only the pinned gather and its consumer name
+       * it. The co-compiled C helpers never gather and keep the full register
+       * file (their internal calls may pass arguments in x28-x31). */
+      const char *dev_flags =
+            "-Xclang -target-feature -Xclang +xvortex "
+            "-Xclang -target-feature -Xclang +zicond "
+            "-mllvm -disable-loop-idiom-all "
+            "-mllvm -vortex-divergence-max-bbs=65536 "
+            "-Wno-unused-command-line-argument -Wno-override-module "
+            "-O3 -mcmodel=medany -fdata-sections -ffunction-sections";
+      if (asprintf(&cmd,
+            "%s/llvm-vortex/bin/clang --target=%s -march=%s -mabi=%s %s "
+            "-ffixed-x31 -c %s -o %s 2>%s/clang.log",
+            td, target, march, mabi, dev_flags, p_ll, p_obj, dir) < 0) {
+         cmd = NULL;
+         ok = false;
+      }
+      if (ok && system(cmd) != 0) {
+         mesa_loge("vortexpipe: device clang failed (kept %s/clang.log)", dir);
+         ok = false;
+      }
+      free(cmd);
+      cmd = NULL;
+   }
+   if (ok) {
       if (asprintf(&cmd,
             "%s/llvm-vortex/bin/clang --target=%s "
             "--sysroot=%s/%s/%s "
@@ -353,12 +385,12 @@ vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
             "%s/sw/kernel/libvortex2.a "
             "-L%s/%s/lib -lm -lc "
             "%s/%s/lib/baremetal/%s "
-            "-o %s 2>%s/clang.log",
+            "-o %s 2>>%s/clang.log",
             td, target,
             td, gnu_dir, target,
             td, gnu_dir,
             march, mabi,
-            p_ll, gfx_seg,
+            p_obj, gfx_seg,
             vh, linker,
             startup_addr,
             bd,
