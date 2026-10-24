@@ -249,6 +249,7 @@ struct vp_rast_state {
    uint32_t zslots;
    uint32_t provoke;            /* record a flat input reads: 0 or 2 */
    uint32_t prim_type;          /* SETUP_PRIM_* the draw's vertices make */
+   bool     adjacency;          /* the vertices come in adjacency groups (4 or 6) */
    uint32_t line_mode;          /* SETUP_LINE_* */
    uint32_t poly_front, poly_back; /* SETUP_POLY_* by facing, for SETUP_PRIM_POLYGON */
    float    line_width, point_size, point_size_max;
@@ -327,13 +328,17 @@ struct vp_tex_params {
 };
 
 /* Transform feedback for a capturing draw: the buffers the vertex kernel
- * captures into and the filled sizes it starts from (struct vp_xfb_draw is what
+ * captures into and the filled sizes it starts from (gfx_xfb_desc_t is what
  * the kernel reads). */
 struct vp_xfb_params {
    uint32_t    mask;            /* buffers captured into */
    const void *host[4];         /* host bytes of each bound range */
    uint32_t    size[4];         /* bytes in each */
    uint32_t    per;             /* vertices per primitive: 1, 2 or 3 */
+   uint32_t    group;           /* records per primitive: per, or 4 or 6 with adjacency */
+   uint32_t    stride[4];       /* bytes per captured vertex in each buffer */
+   uint32_t    buffer_stream[4];/* the vertex stream each buffer captures */
+   uint32_t    streams;         /* the streams captured */
    uint64_t    query_block;     /* GFX_QC_* block to count into, 0 = none */
    /* The context's filled sizes, uint32_t[2][4]: the draw reads half `parity`
     * and writes the other. With `upload` set, `sizes` -- relayed from the host
@@ -343,6 +348,31 @@ struct vp_xfb_params {
    bool        upload;
    uint32_t    sizes[4];
 };
+
+/* A draw's geometry stage: the kernel the vertex stage feeds and the front end
+ * reads from, with what the draw tells it. */
+struct vp_gs_params {
+   const void  *vxbin;
+   size_t       vxbin_size;
+   vx_module_h *module_io;
+   vx_kernel_h *kernel_io;
+   vx_kernel_h *post_io;      /* gs_post, for counts that are not static */
+   const struct vp_gs_info *info;
+   uint32_t     in_prims;     /* input primitives of the draw, every instance */
+   uint32_t     inst_prims;   /* input primitives per instance, 0 = one instance */
+   uint64_t     inputs;       /* VP_GS_INPUTS_PACK of the vertex records */
+   /* The query counters the stage's run-time counts are added to, 0 = none.
+    * Each view of a multiview pass is a draw of its own and counts. */
+   uint64_t     query_block;
+   const struct vp_fs_consts *consts;
+};
+
+/* Whether one input primitive's geometry threads fit a batch of the draw. */
+bool vp_gs_batch_fits(const struct vp_gs_info *gi, uint32_t stride);
+
+/* The batches a draw of `in_prims` input primitives runs its geometry stage
+ * in, each of which advances transform feedback's filled sizes once. */
+uint32_t vp_gs_batches(const struct vp_gs_info *gi, uint32_t stride, uint32_t in_prims);
 
 /* Build the resident SW-sampler descriptor for a texture whose (rebased) chain
  * lives at device address `tex_dev`. */
@@ -378,6 +408,11 @@ void vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev,
  *                 per primitive and confines it to the slot's rectangle.
  *   xfb           the transform feedback the vertex stage captures, or NULL
  *                 when the draw captures nothing.
+ *   gs            the geometry stage, or NULL. With one, the vertex records
+ *                 feed it rather than setup, and `layout` describes the vertex
+ *                 kernel's records; setup and the fragment stage read the
+ *                 geometry stage's (gs->info->layout) through its primitive
+ *                 list.
  *
  * A draw no primitive of which can reach the rasterizer -- rasterizer discard,
  * or both faces culled -- still runs its vertex shader for its side effects:
@@ -422,6 +457,7 @@ bool vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                     const struct vp_fs_consts *vs_consts,
                     const struct vp_mrt_params *mrt,
                     const struct vp_xfb_params *xfb,
+                    const struct vp_gs_params *gs,
                     const struct vp_dev_args *pred);
 
 struct vp_span;

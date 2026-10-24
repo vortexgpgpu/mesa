@@ -341,6 +341,7 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_NESTED_TRACE]  = "nested-trace",
    [VP_CPU_FORCED]        = "forced",
    [VP_CPU_TRACE_BARRIER] = "trace-barrier",
+   [VP_CPU_GS]            = "geometry-shader",
 };
 
 /* Counts one llvmpipe execution of `op` under `why`. Under STRICT each reason
@@ -694,6 +695,11 @@ vp_set_constant_buffer(struct pipe_context *pipe, enum pipe_shader_type shader,
       vp->vs_cbuf_off[index] = cb ? cb->buffer_offset : 0u;
       vp->vs_cbuf_sz[index]  = cb ? cb->buffer_size : 0u;
    }
+   if (shader == PIPE_SHADER_GEOMETRY && index < GFX_FS_DESC_SLOTS) {
+      vp->gs_cbuf[index]     = cb ? cb->buffer : NULL;
+      vp->gs_cbuf_off[index] = cb ? cb->buffer_offset : 0u;
+      vp->gs_cbuf_sz[index]  = cb ? cb->buffer_size : 0u;
+   }
    vp->lp_set_constant_buffer(pipe, shader, index, take_ownership, cb);
 }
 
@@ -1001,6 +1007,7 @@ vp_cso_evict_module(struct vp_cso *cso)
    if (!cso)
       return;
    if (cso->vx_kernel) { vx_kernel_release(cso->vx_kernel); cso->vx_kernel = NULL; }
+   if (cso->vx_kernel_post) { vx_kernel_release(cso->vx_kernel_post); cso->vx_kernel_post = NULL; }
    if (cso->vx_module) { vx_module_release(cso->vx_module); cso->vx_module = NULL; }
 }
 
@@ -1058,6 +1065,110 @@ vp_delete_vs_state(struct pipe_context *pipe, void *p)
    for (unsigned i = 0; i < cso->num_vs_variants; i++)
       vp_free_blob(cso->vs_variants[i].vxbin);
    ralloc_free(cso->vs_nir);
+   FREE(cso);
+}
+
+/* ---- graphics: geometry-shader hooks --------------------- */
+
+/* The device copy of a geometry shader, with its emits counted: each vertex
+ * carries its stream's vertex count, the vertices in its current strip and the
+ * strip's decomposed primitives so far, which is where the kernel writes the
+ * vertex and the primitive it completes. An incomplete strip's vertices are
+ * written over by the next one, as the specification lets them be. */
+static void
+vp_gs_lower(struct nir_shader *nir)
+{
+   NIR_PASS(_, nir, nir_lower_gs_intrinsics,
+            nir_lower_gs_intrinsics_per_stream |
+            nir_lower_gs_intrinsics_count_primitives |
+            nir_lower_gs_intrinsics_count_vertices_per_primitive |
+            nir_lower_gs_intrinsics_count_decomposed_primitives |
+            nir_lower_gs_intrinsics_overwrite_incomplete);
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, nir, nir_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_cse);
+   } while (progress);
+}
+
+static void *
+vp_create_gs_state(struct pipe_context *pipe, const struct pipe_shader_state *state)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   struct vp_cso *cso = CALLOC_STRUCT(vp_cso);
+   if (!cso)
+      return NULL;
+
+   struct nir_shader *gs_nir = NULL;
+   if (state->type == PIPE_SHADER_IR_NIR) {
+      struct nir_shader *nir = (struct nir_shader *)state->ir.nir;
+      gs_nir = vp_screen_take_dev_nir(pipe->screen, nir);
+      if (!gs_nir)
+         gs_nir = nir_shader_clone(NULL, nir);
+      vp_scan_descriptors(nir, cso->descs, &cso->num_descs);
+      cso->typeless_indexed = vp_nir_typeless_indexed(nir);
+      cso->indexed_cbufs = vp_nir_indexed_image_cbufs(nir);
+   }
+
+   cso->lp_cso = vp->lp_create_gs_state(pipe, state);
+
+   if (gs_nir) {
+      vp_gs_lower(gs_nir);
+      cso->gs_uses_tex = vp_nir_uses_tex(gs_nir);
+      cso->gs_stores = vp_nir_stores_memory(gs_nir);
+      cso->uses_addr_table = vp_nir_uses_addr_table(gs_nir);
+      const int partners = vp_nir_tex_partners(gs_nir, cso->tex_partners, VP_MAX_TEX_PARTNERS);
+      cso->num_tex_partners = partners > 0 ? (unsigned)partners : 0u;
+      const int pairs = vp_nir_tex_pairs(gs_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
+      cso->num_tex_pairs = pairs > 0 ? (unsigned)pairs : 0u;
+      char *ir = NULL;
+      if (vp_nir_to_llvm_gs(gs_nir, &ir, &cso->gs_info)) {
+         cso->gs_ok = vp_compile_vxbin(ir, VP_STARTUP_GS, vp_nir_uses_sw_abi(gs_nir),
+                                       &cso->vxbin, &cso->vxbin_size);
+         if (!cso->gs_ok)
+            mesa_loge("vortexpipe: GS .vxbin compile failed; its draws run on llvmpipe");
+         else
+            vp_dbg("vortexpipe: compiled GS -> %zu bytes (%s counts, %u invocations, "
+                   "%u vertices out)", cso->vxbin_size,
+                   cso->gs_info.dynamic ? "dynamic" : "static",
+                   cso->gs_info.invocations, cso->gs_info.max_vertices);
+      } else {
+         mesa_logw("vortexpipe: GS NIR->LLVM unavailable; its draws run on llvmpipe");
+      }
+      vp_free_ir(ir);
+      ralloc_free(gs_nir);
+   }
+   return cso;
+}
+
+static void
+vp_bind_gs_state(struct pipe_context *pipe, void *p)
+{
+   struct vp_context *vp  = vp_reg_get(pipe);
+   struct vp_cso     *cso = p;
+   /* The geometry kernel's device address is fixed (VP_STARTUP_GS). */
+   if (vp->cur_gs && vp->cur_gs != cso)
+      vp_cso_evict_module(vp->cur_gs);
+   vp->cur_gs = cso;
+   vp->lp_bind_gs_state(pipe, cso ? cso->lp_cso : NULL);
+}
+
+static void
+vp_delete_gs_state(struct pipe_context *pipe, void *p)
+{
+   struct vp_context *vp  = vp_reg_get(pipe);
+   struct vp_cso     *cso = p;
+   if (vp->cur_gs == cso)
+      vp->cur_gs = NULL;
+   vp_cso_evict_module(cso);
+   vp->lp_delete_gs_state(pipe, cso->lp_cso);
+   vp_free_blob(cso->vxbin);
    FREE(cso);
 }
 
@@ -2266,18 +2377,21 @@ vp_query_fold(struct pipe_context *pipe, struct vp_counting_query *cq)
       pq->stats.c_invocations  += cq->delta[GFX_QC_CLIP_INVOCATIONS];
       pq->stats.c_primitives   += cq->delta[GFX_QC_CLIP_PRIMITIVES];
       pq->stats.cs_invocations += cq->delta[GFX_QC_CS_INVOCATIONS];
+      pq->stats.gs_invocations += cq->delta[GFX_QC_GS_INVOCATIONS];
+      pq->stats.gs_primitives  += cq->delta[GFX_QC_GS_PRIMITIVES];
       /* llvmpipe sums fragment invocations from its per-thread counts. */
       pq->end[0] += cq->delta[GFX_QC_FS_INVOCATIONS];
       break;
+   /* llvmpipe keeps a stream query's counts in its first slot, whichever
+    * stream it watches. */
    case PIPE_QUERY_PRIMITIVES_GENERATED:
-      /* Without a geometry shader every primitive goes to stream 0. */
-      if (cq->index == 0)
-         pq->num_primitives_generated[0] += (unsigned)cq->delta[GFX_QC_PRIMS_GENERATED];
+      if (cq->index < 4)
+         pq->num_primitives_generated[0] += (unsigned)cq->delta[GFX_QC_GENERATED(cq->index)];
       break;
    case PIPE_QUERY_SO_STATISTICS:
-      if (cq->index == 0) {
-         pq->num_primitives_written[0]   += (unsigned)cq->delta[GFX_QC_XFB_WRITTEN];
-         pq->num_primitives_generated[0] += (unsigned)cq->delta[GFX_QC_XFB_NEEDED];
+      if (cq->index < 4) {
+         pq->num_primitives_written[0]   += (unsigned)cq->delta[GFX_QC_WRITTEN(cq->index)];
+         pq->num_primitives_generated[0] += (unsigned)cq->delta[GFX_QC_NEEDED(cq->index)];
       }
       break;
    default:
@@ -4884,6 +4998,14 @@ vp_poly_mode(unsigned fill)
         : SETUP_POLY_FILL;
 }
 
+/* A topology whose primitives carry adjacent vertices. */
+static bool
+vp_prim_adjacency(enum mesa_prim mode)
+{
+   return mode == MESA_PRIM_LINES_ADJACENCY || mode == MESA_PRIM_LINE_STRIP_ADJACENCY ||
+          mode == MESA_PRIM_TRIANGLES_ADJACENCY || mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY;
+}
+
 /* The primitive a draw's (list-expanded) vertices make: lines and points as
  * themselves, and triangles in a non-fill polygon mode as one primitive per edge
  * or vertex. */
@@ -4895,6 +5017,8 @@ vp_prim_type(const struct vp_rast_cso *r, enum mesa_prim mode)
       return SETUP_PRIM_POINT;
    case MESA_PRIM_LINES:
    case MESA_PRIM_LINE_STRIP:
+   case MESA_PRIM_LINES_ADJACENCY:
+   case MESA_PRIM_LINE_STRIP_ADJACENCY:
       return SETUP_PRIM_LINE;
    default:
       if (r && (vp_poly_mode(r->fill_front) != SETUP_POLY_FILL ||
@@ -4942,6 +5066,7 @@ vp_rast_state_make(const struct vp_context *vp, uint32_t cull_mode,
    const struct vp_rast_cso *r = vp->cur_rast;
    struct vp_rast_state rs = { 0 };
    rs.prim_type  = vp_prim_type(r, mode);
+   rs.adjacency  = vp_prim_adjacency(mode);
    /* Smooth lines fade into alpha single-sampled only; with samples, sample
     * coverage antialiases them as rectangles, as llvmpipe draws them. */
    const bool smooth = r && r->line_smooth && !r->multisample;
@@ -4971,7 +5096,7 @@ vp_rast_state_make(const struct vp_context *vp, uint32_t cull_mode,
       rs.rast |= GFX_FS_RAST_PACK(r->line_stipple_pattern, r->line_stipple_factor + 1, false);
       /* A strip's segments carry the counter on, restarting where primitive
        * restart begins a new run. */
-      rs.stipple_strip = mode == MESA_PRIM_LINE_STRIP;
+      rs.stipple_strip = mode == MESA_PRIM_LINE_STRIP || mode == MESA_PRIM_LINE_STRIP_ADJACENCY;
       rs.strip_heads = rs.stipple_strip ? strip_heads : 0;
    }
    rs.cull_mode  = cull_mode;
@@ -5277,10 +5402,25 @@ vp_prim_verts(enum mesa_prim mode)
    case MESA_PRIM_LINES:
    case MESA_PRIM_LINE_STRIP:
       return 2u;
+   case MESA_PRIM_LINES_ADJACENCY:
+   case MESA_PRIM_LINE_STRIP_ADJACENCY:
+      return 4u;
+   case MESA_PRIM_TRIANGLES_ADJACENCY:
+   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY:
+      return 6u;
    default:
       return 3u;
    }
 }
+
+/* Vertices of a primitive's own, without the adjacent ones it carries. */
+static unsigned
+vp_prim_own_verts(enum mesa_prim mode)
+{
+   const unsigned n = vp_prim_verts(mode);
+   return vp_prim_adjacency(mode) ? n / 2u : n;
+}
+
 
 /* Topology translation: expand a triangle strip/fan or line strip into a flat
  * u32 LIST index array (source vertex indices in list order) and upload it to
@@ -5303,9 +5443,12 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
                        uint64_t *out_heads)
 {
    const unsigned count = draws[0].count;
-   const bool lines = info->mode == MESA_PRIM_LINE_STRIP;
+   const bool lines = info->mode == MESA_PRIM_LINE_STRIP ||
+                      info->mode == MESA_PRIM_LINE_STRIP_ADJACENCY;
    const bool list = info->mode == MESA_PRIM_TRIANGLES || info->mode == MESA_PRIM_LINES ||
-                     info->mode == MESA_PRIM_POINTS;
+                     info->mode == MESA_PRIM_POINTS ||
+                     info->mode == MESA_PRIM_LINES_ADJACENCY ||
+                     info->mode == MESA_PRIM_TRIANGLES_ADJACENCY;
    const unsigned per = vp_prim_verts(info->mode);   /* vertices per emitted primitive */
    *out_tris = 0;
    if (count < per)
@@ -5366,7 +5509,44 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
 
    uint32_t w = 0;
    unsigned run = 0;              /* first position of the current run */
-   for (unsigned pos = 0; pos < count; pos++) {
+   if (info->mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) {
+      /* Each run whole: triangle i of the run is its vertices 2i, 2i+2, 2i+4
+       * with the adjacent ones between and after, in the order the
+       * specification lists them, which keeps the strip's winding. That order
+       * does not depend on the provoking-vertex mode, and a geometry shader
+       * reads it as given; drawn without one in last-vertex mode, every other
+       * triangle is rotated to put its provoking vertex, 2i+4, where flat
+       * inputs read it, as llvmpipe draws it. */
+      const bool rot_last = provoking_last && !vp->cur_gs;
+      for (unsigned pos = 0; pos <= count; pos++) {
+         if (pos < count && !(restart && VP_RAW_INDEX(pos) == restart_index))
+            continue;
+         const unsigned n = pos - run;
+         #define E(k) VP_SRC_VERT(run + (k))
+         if (n >= 6) {
+            uint32_t idx[6];
+            idx[0] = E(1); idx[2] = E(0); idx[4] = E(2); idx[3] = E(4);
+            for (unsigned i = 0; i + 5 < n; i += 2) {
+               idx[1] = idx[0];
+               idx[0] = idx[2];
+               idx[2] = idx[4];
+               idx[4] = idx[3];
+               idx[3] = E(i + ((i + 7 < n) ? 6 : 5));
+               idx[5] = E(i + 3);
+               static const unsigned keep[6] = { 0, 1, 2, 3, 4, 5 };
+               static const unsigned last_order[6] = { 2, 1, 0, 5, 4, 3 };
+               static const unsigned rot_first[6] = { 0, 5, 4, 3, 2, 1 };
+               const unsigned *o = !(i & 2) ? keep : rot_last ? last_order : rot_first;
+               for (unsigned k = 0; k < 6; k++)
+                  u32[w++] = idx[o[k]];
+            }
+         }
+         #undef E
+         run = pos + 1;
+      }
+   }
+   for (unsigned pos = 0; pos < count && info->mode != MESA_PRIM_TRIANGLE_STRIP_ADJACENCY;
+        pos++) {
       if (restart && VP_RAW_INDEX(pos) == restart_index) {
          run = pos + 1;
          continue;
@@ -5384,11 +5564,12 @@ vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
       }
       if (lines) {                   /* (i, i+1): the last vertex is i+1 */
          if (in_run == per - 1) {
-            heads[w / 64u] |= 1u << ((w / 2u) & 31u);
+            const unsigned seg = w / per;
+            heads[seg / 32u] |= 1u << (seg & 31u);
             cut |= w != 0;
          }
-         u32[w++] = VP_SRC_VERT(pos - 1);
-         u32[w++] = VP_SRC_VERT(pos);
+         for (unsigned k = per; k-- > 0;)
+            u32[w++] = VP_SRC_VERT(pos - k);
          continue;
       }
       /* Each triangle keeps the facing Vulkan defines for it and puts its
@@ -5474,32 +5655,55 @@ vp_render_condition_mem(struct pipe_context *pipe, struct pipe_resource *buffer,
 static void
 vp_count_draw(struct vp_context *vp, const struct pipe_draw_info *info,
               unsigned vertices, unsigned count, uint64_t assembled, unsigned views,
-              bool xfb)
+              bool xfb, const struct vp_gs_info *gs)
 {
    if (vp->queries_disabled)
       return;
    const uint64_t inst = (uint64_t)info->instance_count * views;
    const uint64_t prims = (assembled ? assembled
       : (uint64_t)u_decomposed_prims_for_vertices(info->mode, count)) * inst;
-   if (xfb)
-      vp->host_qc[GFX_QC_XFB_NEEDED] += prims;
    vp->host_qc[GFX_QC_IA_VERTICES]      += (uint64_t)vertices * inst;
    vp->host_qc[GFX_QC_VS_INVOCATIONS]   += (uint64_t)vertices * inst;
    vp->host_qc[GFX_QC_IA_PRIMITIVES]    += prims;
-   vp->host_qc[GFX_QC_PRIMS_GENERATED]  += prims;
-   vp->host_qc[GFX_QC_CLIP_INVOCATIONS] += prims;
-   vp->host_qc[GFX_QC_CLIP_PRIMITIVES]  += prims;
+   /* A geometry shader with static counts emits a known number of primitives
+    * per invocation; stream 0's reach the clipper. Otherwise the device counts
+    * them as it orders them. */
+   uint64_t out = prims;
+   if (gs) {
+      const uint64_t threads = prims * gs->invocations;
+      vp->host_qc[GFX_QC_GS_INVOCATIONS] += threads;
+      out = 0;
+      if (!gs->dynamic) {
+         for (unsigned st = 0; st < 4; st++) {
+            const uint64_t made = threads * (uint64_t)gs->static_prims[st];
+            vp->host_qc[GFX_QC_GS_PRIMITIVES] += made;
+            if (st != 0)
+               vp->host_qc[GFX_QC_GENERATED(st)] += made;
+            if (st != 0 && xfb && ((gs->layout.xfb_streams >> st) & 1u))
+               vp->host_qc[GFX_QC_NEEDED(st)] += made;
+         }
+         out = threads * (uint64_t)gs->static_prims[0];
+         xfb = xfb && (gs->layout.xfb_streams & 1u);
+      } else {
+         xfb = false;
+      }
+   }
+   if (xfb)
+      vp->host_qc[GFX_QC_XFB_NEEDED] += out;
+   vp->host_qc[GFX_QC_PRIMS_GENERATED]  += out;
+   vp->host_qc[GFX_QC_CLIP_INVOCATIONS] += out;
+   vp->host_qc[GFX_QC_CLIP_PRIMITIVES]  += out;
 }
 
-/* Gather the vertex stage's bound constant buffers for vp_raster_draw: its own
- * table, since the VS overlays vertex meanings on the arg-block slots the
- * compute path uses for constant buffers. With `resident` clear only the
- * buffers are mapped. A storage image the device cannot address fails the
- * gather with *why set to VP_CPU_SPARSE. Released, mapped or not, by
+/* Gather a vertex or geometry stage's bound constant buffers for
+ * vp_raster_draw: its own table, since the stage overlays its meanings on the
+ * arg-block slots the compute path uses for constant buffers. With `resident`
+ * clear only the buffers are mapped. A storage image the device cannot address
+ * fails the gather with *why set to VP_CPU_SPARSE. Released, mapped or not, by
  * vp_vs_consts_release. */
 static bool
 vp_vs_consts_gather(struct pipe_context *pipe, struct vp_context *vp, const struct vp_cso *vs,
-                    bool resident, struct vp_fs_consts *c,
+                    bool geom, bool resident, struct vp_fs_consts *c,
                     struct pipe_transfer *xfer[GFX_FS_DESC_SLOTS], enum vp_cpu_reason *why)
 {
    bool ok = true;
@@ -5507,19 +5711,24 @@ vp_vs_consts_gather(struct pipe_context *pipe, struct vp_context *vp, const stru
    c->descs     = vs->descs;
    c->num_descs = vs->num_descs;
    c->uses_addr_table = vs->uses_addr_table;
+   struct pipe_resource *const *cbuf = geom ? vp->gs_cbuf : vp->vs_cbuf;
+   const unsigned *cbuf_off = geom ? vp->gs_cbuf_off : vp->vs_cbuf_off;
+   const unsigned *cbuf_sz = geom ? vp->gs_cbuf_sz : vp->vs_cbuf_sz;
+   const bool uses_tex = geom ? vs->gs_uses_tex : vs->vs_uses_tex;
    for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
       xfer[i] = NULL;
-      if (!vp->vs_cbuf[i] || !vp->vs_cbuf_sz[i])
+      if (!cbuf[i] || !cbuf_sz[i])
          continue;
-      void *m = pipe_buffer_map(pipe, vp->vs_cbuf[i], PIPE_MAP_READ, &xfer[i]);
+      void *m = pipe_buffer_map(pipe, cbuf[i], PIPE_MAP_READ, &xfer[i]);
       if (!m) { xfer[i] = NULL; continue; }
-      c->data[i] = (const uint8_t *)m + vp->vs_cbuf_off[i];
-      c->size[i] = vp->vs_cbuf_sz[i];
-      if ((vs->vs_uses_tex || vs->typeless_indexed) && resident && ok &&
+      c->data[i] = (const uint8_t *)m + cbuf_off[i];
+      c->size[i] = cbuf_sz[i];
+      if ((uses_tex || vs->typeless_indexed) && resident && ok &&
           !vp_build_tex_heap(pipe, vp, vs->descs, vs->num_descs, (int)i,
-                             c->data[i], c->size[i], vs->vs_uses_tex,
+                             c->data[i], c->size[i], uses_tex,
                              vs->typeless_indexed, &c->heap[i])) {
-         mesa_loge("vortexpipe: vertex shader textures could not be made resident");
+         mesa_loge("vortexpipe: %s shader textures could not be made resident",
+                   geom ? "geometry" : "vertex");
          ok = false;
       }
    }
@@ -5574,13 +5783,13 @@ vp_xfb_active(const struct vp_context *vp)
 /* The buffers a draw with vertex shader `vs` captures into: bound, and written
  * by the shader. */
 static unsigned
-vp_xfb_mask(const struct vp_context *vp, const struct vp_cso *vs)
+vp_xfb_mask(const struct vp_context *vp, const struct vp_vs_layout *lay)
 {
    unsigned bound = 0;
    for (unsigned b = 0; b < vp->num_so_targets; b++)
       if (vp->so_targets[b])
          bound |= 1u << b;
-   return vs ? bound & vs->vs_layout.xfb_mask : 0u;
+   return lay ? bound & lay->xfb_mask : 0u;
 }
 
 /* Bring the filled sizes the device holds into the targets' internal offsets,
@@ -5633,13 +5842,18 @@ vp_stream_output_target_offset(struct pipe_stream_output_target *target)
  * the filled sizes it starts from. False when the state cannot be made
  * resident. */
 static bool
-vp_xfb_params_make(struct vp_context *vp, const struct vp_cso *vs, unsigned per,
-                   uint64_t query_block, struct vp_xfb_params *x)
+vp_xfb_params_make(struct vp_context *vp, const struct vp_vs_layout *lay, unsigned per,
+                   unsigned group, uint64_t query_block, struct vp_xfb_params *x)
 {
    memset(x, 0, sizeof *x);
-   x->mask = vp_xfb_mask(vp, vs);
+   x->mask = vp_xfb_mask(vp, lay);
    if (!x->mask)
       return true;
+   x->streams = lay->xfb_streams;
+   for (unsigned b = 0; b < 4; b++) {
+      x->stride[b] = lay->xfb_stride[b];
+      x->buffer_stream[b] = lay->xfb_buffer_stream[b];
+   }
    if (!vp->xfb_state) {
       const uint32_t zero[8] = { 0 };
       uint64_t addr = 0;
@@ -5661,6 +5875,7 @@ vp_xfb_params_make(struct vp_context *vp, const struct vp_cso *vs, unsigned per,
       x->size[b] = MIN2(t->buffer_size, total - off);
    }
    x->per = per;
+   x->group = group;
    x->query_block = query_block;
    x->state = vp->xfb_state;
    x->parity = vp->xfb_parity;
@@ -5668,13 +5883,14 @@ vp_xfb_params_make(struct vp_context *vp, const struct vp_cso *vs, unsigned per,
    return true;
 }
 
-/* A device draw captured: its sizes are now the device's, in the other half. */
+/* A device draw captured, in `flips` steps that each moved the sizes to the
+ * other half: they are now the device's. */
 static void
-vp_xfb_committed(struct vp_context *vp, const struct vp_xfb_params *x)
+vp_xfb_committed(struct vp_context *vp, const struct vp_xfb_params *x, unsigned flips)
 {
    if (!x->mask)
       return;
-   vp->xfb_parity ^= 1u;
+   vp->xfb_parity ^= flips & 1u;
    vp->xfb_upload = false;
    vp->xfb_dev_ahead = true;
 }
@@ -5698,6 +5914,7 @@ vp_xfb_before_llvmpipe(struct vp_context *vp)
  * that did run and *captured whether one of them captured. */
 static bool
 vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso *vs,
+                 struct vp_cso *gs, struct vp_gs_params *gsp,
                  const struct pipe_draw_info *info, unsigned drawid_offset,
                  const struct pipe_draw_start_count_bias *draws, uint32_t count,
                  bool indexed, const struct vp_vertex_input *vin, uint64_t index_dev,
@@ -5708,11 +5925,22 @@ vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso
 {
    *drawn_views = 0;
    *captured = false;
-   struct vp_fs_consts vs_consts;
-   struct pipe_transfer *xfer[GFX_FS_DESC_SLOTS];
-   bool ok = vp_vs_consts_gather(pipe, vp, vs, true, &vs_consts, xfer, why);
+   struct vp_fs_consts vs_consts, gs_consts;
+   struct pipe_transfer *xfer[GFX_FS_DESC_SLOTS], *gxfer[GFX_FS_DESC_SLOTS] = { NULL };
+   bool ok = vp_vs_consts_gather(pipe, vp, vs, false, true, &vs_consts, xfer, why);
+   memset(&gs_consts, 0, sizeof gs_consts);
+   if (gs) {
+      ok = vp_vs_consts_gather(pipe, vp, gs, true, ok, &gs_consts, gxfer, why) && ok;
+      gsp->consts = &gs_consts;
+   }
+   const struct vp_vs_layout *lay = gs ? &gs->gs_info.layout : &vs->vs_layout;
+   if (gs)
+      gsp->query_block = rs->query_block;
    struct vp_xfb_params xfbp;
-   if (ok && !vp_xfb_params_make(vp, vs, vp_prim_verts(info->mode), rs->query_block, &xfbp)) {
+   if (ok && !vp_xfb_params_make(vp, lay,
+                                 gs ? gs->gs_info.out_verts : vp_prim_own_verts(info->mode),
+                                 gs ? gs->gs_info.out_verts : vp_prim_verts(info->mode),
+                                 rs->query_block, &xfbp)) {
       mesa_loge("vortexpipe: transform-feedback buffers could not be made resident");
       ok = false;
    }
@@ -5731,26 +5959,63 @@ vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso
                           0, NULL, NULL, rs, vmask ? v : 0u, drawid_offset,
                           info->index_size ? draws[0].index_bias : (int32_t)draws[0].start,
                           false, false, false, vports, NULL, &vs_consts, NULL,
-                          xfb_pending ? &xfbp : NULL, cond);
+                          xfb_pending ? &xfbp : NULL, gs ? gsp : NULL, cond);
       if (ok && xfb_pending) {
-         vp_xfb_committed(vp, &xfbp);
+         vp_xfb_committed(vp, &xfbp,
+                          gs ? vp_gs_batches(&gs->gs_info, lay->stride, gsp->in_prims) : 1u);
          xfb_pending = false;
          *captured = true;
       }
       if (ok) {
-         vp_count_draw(vp, info, vertices, count, assembled, 1u, xfb_counts);
+         vp_count_draw(vp, info, vertices, count, assembled, 1u, xfb_counts,
+                       gs ? &gs->gs_info : NULL);
          *drawn_views |= vmask ? (uint8_t)(1u << v) : 0u;
       }
       if (!vmask)
          break;
    }
    vp_vs_consts_release(pipe, &vs_consts, xfer);
+   vp_vs_consts_release(pipe, &gs_consts, gxfer);
    if (ok) {
       vp->draws_device++;
-      vp_dbg("vortexpipe: draw_vbo -> Vortex VS only (%u verts x %u instances, nothing "
-             "rasterized)", count, info->instance_count);
+      vp_dbg("vortexpipe: draw_vbo -> Vortex %s only (%u verts x %u instances, nothing "
+             "rasterized)", gs ? "VS+GS" : "VS", count, info->instance_count);
    }
    return ok;
+}
+
+/* Whether the bound geometry shader runs on the device for a draw of `mode`
+ * with vertex shader `vs`; *why says what keeps it off. */
+static bool
+vp_gs_draw_ok(const struct vp_context *vp, const struct vp_cso *vs, const struct vp_cso *gs,
+              enum mesa_prim mode, enum vp_cpu_reason *why)
+{
+   const struct vp_gs_info *gi = &gs->gs_info;
+   *why = VP_CPU_GS;
+   if (!gs->gs_ok || !gs->vxbin || !vp_gs_batch_fits(gi, gi->layout.stride))
+      return false;
+   if (vp_prim_verts(mode) != gi->in_verts) {
+      *why = VP_CPU_TOPOLOGY;
+      return false;
+   }
+   /* A built-in input the vertex shader does not write has no record slot to
+    * read. */
+   const struct vp_vs_layout *vl = &vs->vs_layout;
+   if (((gi->inputs & VP_GS_IN_PSIZE) && vl->psize_off < 0) ||
+       ((gi->inputs & VP_GS_IN_CLIP) && !vl->clip_present) ||
+       ((gi->inputs & VP_GS_IN_CULL) && !vl->cull_count))
+      return false;
+   return true;
+}
+
+/* The bound vertex shader's record offsets a geometry shader reads its
+ * built-in inputs from. */
+static uint64_t
+vp_gs_inputs(const struct vp_vs_layout *vl)
+{
+   return VP_GS_INPUTS_PACK(vl->psize_off > 0 ? (unsigned)vl->psize_off : 0u,
+                            vl->clip_present ? vl->clip_off : 0u,
+                            vl->cull_count ? vl->cull_off : 0u);
 }
 
 static void
@@ -5763,6 +6028,7 @@ vp_draw_vbo(struct pipe_context *pipe,
 {
    struct vp_context *vp = vp_reg_get(pipe);
    struct vp_cso     *vs = vp->cur_vs;
+   struct vp_cso     *gs = vp->cur_gs;
    /* The views of a multiview pass llvmpipe still has to draw, 0 for all. */
    uint8_t lp_views = 0;
    /* The device captured this draw before part of it failed. */
@@ -5866,9 +6132,13 @@ vp_draw_vbo(struct pipe_context *pipe,
     * is list-native); lists draw as they are. */
    bool expand_strip = info->mode == MESA_PRIM_TRIANGLE_STRIP ||
                    info->mode == MESA_PRIM_TRIANGLE_FAN ||
-                   info->mode == MESA_PRIM_LINE_STRIP;
+                   info->mode == MESA_PRIM_LINE_STRIP ||
+                   info->mode == MESA_PRIM_LINE_STRIP_ADJACENCY ||
+                   info->mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY;
    bool list_mode = info->mode == MESA_PRIM_TRIANGLES || info->mode == MESA_PRIM_LINES ||
-                    info->mode == MESA_PRIM_POINTS;
+                    info->mode == MESA_PRIM_POINTS ||
+                    info->mode == MESA_PRIM_LINES_ADJACENCY ||
+                    info->mode == MESA_PRIM_TRIANGLES_ADJACENCY;
    /* Primitive restart is resolved in that same translation -- the cut lands in
     * the index list the front end consumes, so the device never sees a restart
     * index. On a list it drops the primitive the restart leaves incomplete and
@@ -5907,6 +6177,11 @@ vp_draw_vbo(struct pipe_context *pipe,
       else if (!list_mode && !expand_strip)
          why = VP_CPU_TOPOLOGY;
    }
+   /* A geometry shader runs on the device between the vertex kernel and
+    * setup, or the whole draw runs on llvmpipe, which runs it too. */
+   if (simple && gs && !vp_gs_draw_ok(vp, vs, gs, info->mode, &why))
+      simple = false;
+   const struct vp_gs_info *gsi = gs ? &gs->gs_info : NULL;
 
    if (simple) {
       /* Vertices past the last complete primitive start none: the input
@@ -5950,13 +6225,16 @@ vp_draw_vbo(struct pipe_context *pipe,
        * its primitives count as needed by a stream query. A shader whose
        * capture the vertex kernel cannot carry leaves the device only while
        * capture is active. */
+      /* The last stage before rasterization: its records are the ones setup,
+       * the fragment stage and the capture read. */
+      const struct vp_vs_layout *lay = gs ? &gs->gs_info.layout : &vs->vs_layout;
       const bool xfb_on = vp_xfb_active(vp);
-      if (xfb_on && vs->vs_layout.xfb_unsupported) {
+      if (xfb_on && lay->xfb_unsupported) {
          why = VP_CPU_XFB;
          goto llvmpipe;
       }
-      const bool xfb_counts = xfb_on && vs->vs_layout.xfb_mask != 0;
-      const unsigned xfb_mask = vp_xfb_mask(vp, vs);
+      const bool xfb_counts = xfb_on && lay->xfb_mask != 0;
+      const unsigned xfb_mask = vp_xfb_mask(vp, lay);
 
       vp_cpu_sync(pipe, vp);
 
@@ -6022,7 +6300,7 @@ vp_draw_vbo(struct pipe_context *pipe,
        * within their rectangle on the device. */
       struct vp_viewports vports;
       memset(&vports, 0, sizeof vports);
-      vports.count = (vs->vs_layout.vpi_off >= 0) ? MAX2(vp->vp_count, 1u) : 1u;
+      vports.count = (lay->vpi_off >= 0) ? MAX2(vp->vp_count, 1u) : 1u;
       const bool sc_on = vp->cur_rast && vp->cur_rast->scissor;
       /* Gallium reduces minDepth/maxDepth to scale/translate. Under Vulkan's
        * [0,w] clip z the range is translate..translate+scale; under the [-w,w]
@@ -6056,26 +6334,50 @@ vp_draw_vbo(struct pipe_context *pipe,
          }
       }
 
-      /* A vertex shader writing gl_Layer into a layered framebuffer draws every
-       * layer in one pass, each primitive into the layer it selects. A
+      /* A last pre-raster stage writing gl_Layer into a layered framebuffer draws
+       * every layer in one pass, each primitive into the layer it selects. A
        * multiview pass cannot write gl_Layer; it draws once per view. */
-      const unsigned fb_layers = (!vp->fb_viewmask && vs->vs_layout.layer_off >= 0)
+      const unsigned fb_layers = (!vp->fb_viewmask && lay->layer_off >= 0)
                                ? MAX2(util_framebuffer_get_num_layers(&vp->fb_state), 1u) : 1u;
       uint32_t layer_rows = 0;
       vports.layer_max = fb_layers - 1u;
+      /* The primitives the rasterizer sees: the geometry shader's output
+       * strips, split into lists, or the draw's own. */
+      const enum mesa_prim rast_mode = gs ? (enum mesa_prim)gs->gs_info.out_prim : info->mode;
+      const uint64_t rast_heads = gs ? 0u : strip_heads;
+      /* The geometry kernel's view of the draw: its input primitives, every
+       * instance's, as the list the vertex kernel shades. */
+      struct vp_gs_params gsp;
+      memset(&gsp, 0, sizeof gsp);
+      if (gs) {
+         const uint32_t per_inst = count / gs->gs_info.in_verts;
+         gsp.vxbin      = gs->vxbin;
+         gsp.vxbin_size = gs->vxbin_size;
+         gsp.module_io  = &gs->vx_module;
+         gsp.kernel_io  = &gs->vx_kernel;
+         gsp.post_io    = &gs->vx_kernel_post;
+         gsp.info       = &gs->gs_info;
+         gsp.in_prims   = per_inst * info->instance_count;
+         gsp.inst_prims = info->instance_count > 1 ? per_inst : 0u;
+         gsp.inputs     = vp_gs_inputs(&vs->vs_layout);
+      }
 
       /* Culling every face and discarding the rasterizer both leave nothing to
        * rasterize. The vertex stage still runs for its side effects -- memory
        * stores and the capture -- as a batch of its own, without the front end
        * or a fragment shader; a draw without side effects is only counted. */
-      const bool polygons = info->mode != MESA_PRIM_POINTS && info->mode != MESA_PRIM_LINES &&
-                            info->mode != MESA_PRIM_LINE_STRIP;
+      const bool polygons = u_reduced_prim(rast_mode) == MESA_PRIM_TRIANGLES;
       if (vp->cur_rast && ((polygons && vp->cur_rast->cull_face == PIPE_FACE_FRONT_AND_BACK) ||
                            vp->cur_rast->rasterizer_discard)) {
-         if (!vs->vs_stores && !xfb_mask) {
+         /* A geometry shader whose counts are not static has to run for an
+          * open query to count what it emits. */
+         const bool gs_counts = gs && gs->gs_info.dynamic && vp->n_open_counting_queries &&
+                                !vp->queries_disabled;
+         if (!vs->vs_stores && !(gs && gs->gs_stores) && !xfb_mask && !gs_counts) {
             vp_dbg("vortexpipe: draw_vbo -> no primitive survives, nothing drawn");
             vp_count_draw(vp, info, vertices, count, assembled,
-                          vp->fb_viewmask ? util_bitcount(vp->fb_viewmask) : 1u, xfb_counts);
+                          vp->fb_viewmask ? util_bitcount(vp->fb_viewmask) : 1u, xfb_counts,
+                          gsi);
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
             if (ibuf) vx_buffer_release(ibuf);
             return;
@@ -6084,12 +6386,13 @@ vp_draw_vbo(struct pipe_context *pipe,
          if (vin_ok) {
             const struct vp_rast_state rs = vp_rast_state_make(vp, vp_cull_mode(vp->cur_rast),
                                                                slot_zmin, slot_zmax,
-                                                               vports.count, info->mode,
+                                                               vports.count, rast_mode,
                                                                pipe->screen->caps.max_point_size,
-                                                               strip_heads);
+                                                               rast_heads);
             uint8_t drawn_views = 0;
             why = VP_CPU_DEVICE_ERROR;
-            drew = vp_draw_vs_batch(pipe, vp, vs, info, drawid_offset, draws, count, indexed,
+            drew = vp_draw_vs_batch(pipe, vp, vs, gs, &gsp, info, drawid_offset, draws, count,
+                                    indexed,
                                     vs->vs_layout.needs_vertex_input ? &vin : NULL,
                                     index_dev, &rs, &vports, vertices, assembled,
                                     xfb_counts, &cond, &drawn_views, &xfb_captured, &why);
@@ -6298,9 +6601,9 @@ vp_draw_vbo(struct pipe_context *pipe,
                            && !(fs && fs->fs_writes_memory && !fs->fs_early_tests);
          }
          const struct vp_rast_state rs = vp_rast_state_make(vp, cull_mode, slot_zmin, slot_zmax,
-                                                            vports.count, info->mode,
+                                                            vports.count, rast_mode,
                                                             pipe->screen->caps.max_point_size,
-                                                            strip_heads);
+                                                            rast_heads);
          vp_dbg("vortexpipe: rast halfz=%d near_clip=%d zkill=[%d,%d] zclamp=[%d,%d] "
                 "zslots=%u bias=%d provoke=%u", rs.halfz, !rs.near_clip_off, rs.z.zkill_lo,
                 rs.z.zkill_hi, rs.z.zclamp_lo, rs.z.zclamp_hi, rs.zslots,
@@ -6535,9 +6838,16 @@ vp_draw_vbo(struct pipe_context *pipe,
             drew = false;
          }
          /* Same gather for the vertex stage, which needs its own table. */
-         struct vp_fs_consts vs_consts;
+         struct vp_fs_consts vs_consts, gs_consts;
          struct pipe_transfer *vscbxfer[GFX_FS_DESC_SLOTS] = { NULL };
-         drew = vp_vs_consts_gather(pipe, vp, vs, drew, &vs_consts, vscbxfer, &why) && drew;
+         struct pipe_transfer *gscbxfer[GFX_FS_DESC_SLOTS] = { NULL };
+         drew = vp_vs_consts_gather(pipe, vp, vs, false, drew, &vs_consts, vscbxfer, &why) && drew;
+         memset(&gs_consts, 0, sizeof gs_consts);
+         if (gs) {
+            drew = vp_vs_consts_gather(pipe, vp, gs, true, drew, &gs_consts, gscbxfer, &why) &&
+                   drew;
+            gsp.consts = &gs_consts;
+         }
          if (drew && !vp_storage_images_addressable(vp, fs->descs, fs->num_descs,
                                                     fs->indexed_cbufs,
                                                     fs_consts.data, fs_consts.size)) {
@@ -6565,7 +6875,11 @@ vp_draw_vbo(struct pipe_context *pipe,
             const unsigned replays = vmask ? 8u : 1u;
             /* The capture runs in the first replay only: one draw, captured once. */
             struct vp_xfb_params xfbp;
-            const bool xfb_ok = vp_xfb_params_make(vp, vs, vp_prim_verts(info->mode),
+            const bool xfb_ok = vp_xfb_params_make(vp, lay,
+                                                   gs ? gs->gs_info.out_verts
+                                                      : vp_prim_own_verts(info->mode),
+                                                   gs ? gs->gs_info.out_verts
+                                                      : vp_prim_verts(info->mode),
                                                    rs.query_block, &xfbp);
             if (!xfb_ok) {
                mesa_loge("vortexpipe: transform-feedback buffers could not be made "
@@ -6594,6 +6908,7 @@ vp_draw_vbo(struct pipe_context *pipe,
                   if (use_mrt)
                      vp_mrt_bind_targets(&mrt, vc);
                }
+               gsp.query_block = rs.query_block;
                drew = vp_raster_draw(pipe->screen, vp->dev, vp->raster_pool,
                                      vs->vxbin, vs->vxbin_size,
                                      &vs->vx_module, &vs->vx_kernel,
@@ -6614,14 +6929,17 @@ vp_draw_vbo(struct pipe_context *pipe,
                                      fs_sw_raster, &vports,
                                      &fs_consts, &vs_consts,
                                      use_mrt ? &mrt : NULL,
-                                     xfb_pending ? &xfbp : NULL, &cond);
+                                     xfb_pending ? &xfbp : NULL,
+                                     gs ? &gsp : NULL, &cond);
                if (drew && xfb_pending) {
-                  vp_xfb_committed(vp, &xfbp);
+                  vp_xfb_committed(vp, &xfbp,
+                                   gs ? vp_gs_batches(&gs->gs_info, gs->gs_info.layout.stride,
+                                                      gsp.in_prims) : 1u);
                   xfb_pending = false;
                   xfb_captured = true;
                }
                if (drew)
-                  vp_count_draw(vp, info, vertices, count, assembled, 1u, xfb_counts);
+                  vp_count_draw(vp, info, vertices, count, assembled, 1u, xfb_counts, gsi);
                if (drew)
                   drawn_views |= vmask ? (uint8_t)(1u << v) : 0u;
                if (!drew) {
@@ -6644,6 +6962,7 @@ vp_draw_vbo(struct pipe_context *pipe,
          free((void *)fs_consts.pairs);
          vp_tex_partners_free(&fs_consts.partners);
          vp_vs_consts_release(pipe, &vs_consts, vscbxfer);
+         vp_vs_consts_release(pipe, &gs_consts, gscbxfer);
          if (drew || views_done) {
             /* An attachment rendered in place has changed under any copy of it,
              * and the resident planes are ahead of their attachments -- also
@@ -6703,7 +7022,7 @@ vp_draw_vbo(struct pipe_context *pipe,
        * llvmpipe handles instancing. STRICT refuses it, since llvmpipe still
        * rasterizes. */
       if (vin_ok && !dev_indexed && info->instance_count == 1 &&
-          info->start_instance == 0 && !vp_strict_mode() && !xfb_on) {
+          info->start_instance == 0 && !vp_strict_mode() && !xfb_on && !gs) {
          vx_buffer_h vsbuf  = NULL;
          uint64_t    vsaddr = 0;
          if (vp_launch_vs(pipe->screen, vp->dev, vs->vxbin, vs->vxbin_size,
@@ -8148,6 +8467,9 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    vp->lp_create_vs_state      = pipe->create_vs_state;
    vp->lp_bind_vs_state        = pipe->bind_vs_state;
    vp->lp_delete_vs_state      = pipe->delete_vs_state;
+   vp->lp_create_gs_state      = pipe->create_gs_state;
+   vp->lp_bind_gs_state        = pipe->bind_gs_state;
+   vp->lp_delete_gs_state      = pipe->delete_gs_state;
    vp->lp_draw_vbo             = pipe->draw_vbo;
    vp->lp_create_fs_state      = pipe->create_fs_state;
    vp->lp_bind_fs_state        = pipe->bind_fs_state;
@@ -8235,6 +8557,9 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    pipe->create_vs_state      = vp_create_vs_state;
    pipe->bind_vs_state        = vp_bind_vs_state;
    pipe->delete_vs_state      = vp_delete_vs_state;
+   pipe->create_gs_state      = vp_create_gs_state;
+   pipe->bind_gs_state        = vp_bind_gs_state;
+   pipe->delete_gs_state      = vp_delete_gs_state;
    pipe->draw_vbo             = vp_draw_vbo;
    pipe->render_condition     = vp_render_condition;
    pipe->render_condition_mem = vp_render_condition_mem;

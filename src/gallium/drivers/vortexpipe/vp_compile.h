@@ -27,6 +27,9 @@ extern "C" {
  * embedded front end already occupies 0x80200000). */
 #define VP_STARTUP_FS  0x80000000ull
 #define VP_STARTUP_VS  0x80400000ull
+/* The geometry shader's kernel, which runs between the vertex kernel and the
+ * front end in the same draw. */
+#define VP_STARTUP_GS  0x80600000ull
 /* link_gfx_sw: co-compile the gfx_v2 §5 software-fallback C ABI
  * ($VORTEX_HOME/sw/gfx/gfx_sw_abi.cpp) into the kernel so the FS's
  * gfx_tex_sample_sw / gfx_om_fragment_sw calls resolve and inline (the divergent

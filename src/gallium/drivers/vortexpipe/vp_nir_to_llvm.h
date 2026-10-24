@@ -39,10 +39,13 @@ struct vp_vs_layout {
    int      psize_off;                  /* gl_PointSize's byte offset, -1 if unwritten */
    int      vpi_off;                    /* gl_ViewportIndex's byte offset, -1 if unwritten */
    int      layer_off;                  /* gl_Layer's byte offset, -1 if unwritten */
+   int      primid_off;                 /* gl_PrimitiveID's byte offset, -1 if unwritten */
    /* Transform feedback: the buffers the shader captures into on vertex stream
     * 0 (bit b = XfbBuffer b) and each one's XfbStride in bytes. */
    unsigned xfb_mask;
    unsigned xfb_stride[4];
+   unsigned xfb_buffer_stream[4];       /* the vertex stream each buffer captures */
+   unsigned xfb_streams;                /* the streams captured */
    /* The shader has a transform-feedback output the kernel cannot capture. */
    bool     xfb_unsupported;
 };
@@ -154,8 +157,9 @@ void vp_free_ir(char *ir);
  * buffer device address is the buffer's host mapping -- and the kernel maps it
  * onto that memory's resident device copy through this table. */
 #define VP_ARG_BDA       (VP_ARG_VS_FIRSTVTX + 1)
-/* Vertex stage: the device address of the draw's struct vp_xfb_draw, 0 when the
- * draw captures nothing. Read only by a shader with transform-feedback outputs. */
+/* Vertex and geometry stages: the device address of the draw's gfx_xfb_desc_t, 0
+ * when the draw captures nothing. Read only by a shader with transform-feedback
+ * outputs. */
 #define VP_ARG_VS_XFB    (VP_ARG_BDA + 1)
 /* Compute stage, ray-tracing launch: the device address of the launch's scratch
  * and the bytes of it each hardware thread owns. A ray-tracing pipeline keeps
@@ -165,27 +169,16 @@ void vp_free_ir(char *ir);
 #define VP_ARG_SCRATCH_STRIDE (VP_ARG_SCRATCH + 1)
 #define VP_ARG_SLOTS          (VP_ARG_SCRATCH_STRIDE + 1)
 
-/* A capturing draw's transform-feedback state, as its vertex kernel reads it.
+/* A capturing draw's transform-feedback state (gfx_xfb_desc_t), as the
+ * capturing kernel reads it.
  *
  * Thread gid of the vertex kernel shades vertex gid % per of primitive gid / per
  * in API primitive order, so its vertex goes to byte off + gid * stride of each
- * buffer, a closed form needing no scan. A primitive is written only when every
- * captured buffer has room for all of it; primitives all have `per` vertices,
- * so that holds for the first W of them and none after. The filled sizes are
- * device words: the draw reads them at off_rd, and its thread 0 writes the
- * advanced ones to off_wr, a different pair, so no thread reads a word another
- * writes. */
-struct vp_xfb_draw {
-   uint64_t base[4];        /* device address of each bound range */
-   uint32_t size[4];        /* bytes in each bound range */
-   uint64_t off_rd;         /* device address of the uint32_t[4] filled sizes */
-   uint64_t off_wr;         /* ... and of the four the draw leaves behind */
-   uint64_t query_block;    /* GFX_QC_* counters, 0 when no query counts */
-   uint32_t prims;          /* primitives in the draw, every instance */
-   uint32_t per;            /* vertices per primitive: 1, 2 or 3 */
-   uint32_t mask;           /* buffers captured into: written by the shader, bound */
-   uint32_t pad;
-};
+ * buffer, a closed form needing no scan. A geometry kernel captures each
+ * primitive as it completes, primitive k of thread g being g * stream_prims + k
+ * of its stream when the counts are static; otherwise gs_post captures them at
+ * the offsets the scan gave the thread. Thread 0 of the vertex kernel, of a
+ * geometry kernel with static counts, or the scan, commits the sizes. */
 #define VP_XFB_BASE     0u
 #define VP_XFB_SIZE     32u
 #define VP_XFB_OFF_RD   48u
@@ -194,6 +187,8 @@ struct vp_xfb_draw {
 #define VP_XFB_PRIMS    72u
 #define VP_XFB_PER      76u
 #define VP_XFB_MASK     80u
+#define VP_XFB_STREAM_PRIMS 104u
+#define VP_XFB_GROUP    124u
 
 /* Vertex and fragment stages: the same translation table, in the slot after the
  * constant-buffer bases of the stage's descriptor table (GFX_FS_DESC_SLOTS of
@@ -286,6 +281,85 @@ struct vp_vs_fetch_key {
 bool vp_nir_to_llvm_vs(struct nir_shader *nir, char **out_ir,
                        struct vp_vs_layout *out_vs,
                        const struct vp_vs_fetch_key *fetch);
+
+/* Geometry stage. One kernel thread runs one invocation of one input
+ * primitive: thread g of a batch is invocation g % invocations of input
+ * primitive prim_base + g / invocations, so threads run in the order the
+ * specification gives the primitives they emit. A thread reads its input
+ * vertices from the vertex records of its primitive -- the draw's vertices are
+ * shaded once per expanded list position, so input primitive p is records
+ * p * in_verts .. p * in_verts + in_verts - 1 -- and writes the vertices it
+ * emits on stream s to records (g * nregions + region(s)) * max_vertices + j of
+ * its own output, in the vertex record layout (struct vp_gs_info::layout).
+ *
+ * Each vertex that completes a primitive on the rasterized stream (0) appends
+ * that primitive to the thread's list (pipe_list_entry_t), a triangle strip
+ * split into triangles that keep their winding and put the provoking vertex
+ * where flat inputs read it. With static_prims >= 0 every invocation emits
+ * exactly that many, so thread g's k-th primitive is entry g * static_prims + k
+ * of the draw's list and nothing has to be ordered after the shader; otherwise
+ * the thread writes its entries at g * max_prims + k of a staging list and its
+ * primitive count per region at counts[g * nregions + region]. */
+struct vp_gs_info {
+   struct vp_vs_layout layout;   /* the output record layout */
+   unsigned in_prim;             /* MESA_PRIM_* the shader takes */
+   unsigned in_verts;            /* vertices per input primitive */
+   unsigned out_prim;            /* MESA_PRIM_* the shader emits */
+   unsigned out_verts;           /* vertices per emitted primitive: 1, 2 or 3 */
+   unsigned max_vertices;        /* OutputVertices */
+   unsigned invocations;         /* Invocations */
+   unsigned stream_mask;         /* streams the shader emits to */
+   unsigned nregions;            /* output regions per thread: one per stream */
+   unsigned max_prims;           /* most primitives one invocation emits */
+   int      static_prims[4];     /* per stream: primitives every invocation emits, or -1 */
+   bool     dynamic;             /* some stream's count is not static */
+   /* The non-generic vertex outputs the shader reads (VP_GS_IN_*). */
+   unsigned inputs;
+};
+
+/* The staged lists of a geometry thread whose counts are not static: one
+ * region of max_prims entries per emitted stream of lines or triangles, which
+ * gs_post copies to the dense list or captures; points need none. */
+static inline unsigned
+vp_gs_staged_regions(const struct vp_gs_info *gi)
+{
+   return gi->out_verts > 1 ? gi->nregions : 1u;
+}
+
+#define VP_GS_IN_PSIZE (1u << 0)
+#define VP_GS_IN_CLIP  (1u << 1)
+#define VP_GS_IN_CULL  (1u << 2)
+
+/* Translate a geometry shader (nir_lower_gs_intrinsics already applied with
+ * per-stream decomposed-primitive counts) and describe it in *info. A shader
+ * whose counts are not static gets a second entry, "gs_post": thread g copies
+ * its staged primitives to the dense list at the offset the device-wide scan of
+ * the counts gave it (points, which need no staging, are made from their
+ * records). */
+bool vp_nir_to_llvm_gs(struct nir_shader *nir, char **out_ir, struct vp_gs_info *info);
+
+/* The geometry kernel's arg block (i64 slots). The descriptor table and the
+ * transform-feedback descriptor ride the slots the vertex stage gives them. */
+#define VP_GS_ARG_VSREC      0   /* the draw's vertex records */
+#define VP_GS_ARG_VSTRIDE    1   /* their stride, bytes */
+#define VP_GS_ARG_OUT        2   /* the batch's output records */
+#define VP_GS_ARG_LIST       3   /* the primitive list (static) or staging list */
+#define VP_GS_ARG_COUNTS     4   /* per-thread primitive counts (not static) */
+#define VP_GS_ARG_THREADS    5   /* threads in the batch */
+#define VP_GS_ARG_PRIM_BASE  6   /* the batch's first input primitive */
+#define VP_GS_ARG_INST_PRIMS 7   /* input primitives per instance, 0 = one instance */
+#define VP_GS_ARG_INPUTS     9   /* VP_GS_INPUTS_PACK of the vertex records */
+#define VP_GS_ARG_VIEW       10  /* gl_ViewIndex */
+#define VP_GS_ARG_PROVOKE    11  /* flat inputs take a primitive's last vertex */
+#define VP_GS_ARG_OFFSETS    13  /* not static: the scanned counts (gs_post) */
+#define VP_GS_ARG_DENSE      14  /* not static: the dense primitive list (gs_post) */
+#define VP_GS_ARG_SLOTS      16
+
+/* Where gl_PointSize, gl_ClipDistance and gl_CullDistance sit in the vertex
+ * records a geometry shader reads, as bytes from a record's start. */
+#define VP_GS_INPUTS_PACK(psize, clip, cull) \
+   ((uint64_t)((psize) & 0xffffu) | ((uint64_t)((clip) & 0xffffu) << 16) | \
+    ((uint64_t)((cull) & 0xffffu) << 32))
 
 /* Vertex stage: how many vertex invocations the draw actually has. Warps and
  * CTAs are filled, so more threads launch than that, and a thread past the end

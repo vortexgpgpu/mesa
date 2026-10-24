@@ -482,6 +482,13 @@ struct vp_cso {
     * transform-feedback outputs, which a draw captures once however it is
     * replayed, so it cannot tell the two apart. */
    bool     vs_stores;
+   /* Geometry shaders: the translated kernel's description (vxbin is the
+    * kernel), whether translation succeeded, and the shader's memory stores
+    * and texture use, as vs_stores and vs_uses_tex describe them. */
+   struct vp_gs_info gs_info;
+   bool     gs_ok;
+   bool     gs_stores;
+   bool     gs_uses_tex;
    unsigned tex_desc_cbuf[VX_TEX_STAGE_COUNT];
    unsigned tex_desc_offset[VX_TEX_STAGE_COUNT];
    /* Each TEX stage's sampler descriptor: its texture's own unless the op
@@ -502,6 +509,7 @@ struct vp_cso {
     * evicts the previously-resident one (vp_bind_vs_state / vp_bind_fs_state). */
    vx_module_h vx_module;
    vx_kernel_h vx_kernel;
+   vx_kernel_h vx_kernel_post;   /* a geometry module's gs_post entry */
    /* Per-unit SW routing baked into a fragment shader at compile time (from
     * device caps + VORTEXPIPE_FORCE_SW). The draw path reads this to build +
     * pass the resident SW descriptors the FS was compiled to expect. */
@@ -697,6 +705,7 @@ enum vp_cpu_reason {
                             * intersection stage, or interleaved queries */
    VP_CPU_FORCED,          /* $VORTEXPIPE_FORCE_LLVMPIPE */
    VP_CPU_TRACE_BARRIER,   /* a ray-query trace open at a workgroup barrier */
+   VP_CPU_GS,              /* geometry shader the device cannot run, or a batch too large */
    VP_CPU_REASON_COUNT
 };
 
@@ -751,6 +760,7 @@ struct vp_context {
                                         unsigned offset);
    struct vp_cso *cur_cso;                /* bound compute state */
    struct vp_cso *cur_vs;                 /* bound vertex shader */
+   struct vp_cso *cur_gs;                 /* bound geometry shader */
    struct vp_cso *cur_fs;                 /* bound fragment shader */
    /* Holder of the VP_STARTUP_FS device address. Compute kernels and fragment
     * shaders link at that one base, so exactly one image occupies it and the
@@ -803,6 +813,11 @@ struct vp_context {
    struct pipe_resource *vs_cbuf[GFX_FS_DESC_SLOTS];
    unsigned              vs_cbuf_off[GFX_FS_DESC_SLOTS];
    unsigned              vs_cbuf_sz[GFX_FS_DESC_SLOTS];
+   /* Geometry-stage constant buffers, the same way: its table rides
+    * VP_ARG_DESC of the geometry kernel's arg block. */
+   struct pipe_resource *gs_cbuf[GFX_FS_DESC_SLOTS];
+   unsigned              gs_cbuf_off[GFX_FS_DESC_SLOTS];
+   unsigned              gs_cbuf_sz[GFX_FS_DESC_SLOTS];
    /* Raw compute shader buffers bound via set_shader_buffers (distinct from
     * the descriptor-set SSBOs, which live in the set-0 blob at cbuf[1]).
     * lavapipe binds internal buffers here — e.g. the RT trace-ray command
@@ -828,6 +843,10 @@ struct vp_context {
                                const struct pipe_shader_state *);
    void  (*lp_bind_vs_state)(struct pipe_context *, void *);
    void  (*lp_delete_vs_state)(struct pipe_context *, void *);
+   void *(*lp_create_gs_state)(struct pipe_context *,
+                               const struct pipe_shader_state *);
+   void  (*lp_bind_gs_state)(struct pipe_context *, void *);
+   void  (*lp_delete_gs_state)(struct pipe_context *, void *);
    void  (*lp_draw_vbo)(struct pipe_context *,
                         const struct pipe_draw_info *,
                         unsigned drawid_offset,

@@ -239,11 +239,12 @@ struct vp_tr {
    LLVMValueRef   first_vertex;   /* i32 gl_BaseVertex (firstVertex / vertexOffset) */
    LLVMValueRef   out_base;     /* iptr output-buffer device address */
    unsigned       out_stride;   /* bytes per output vertex record */
-   /* Transform feedback: the draw's struct vp_xfb_draw (iptr, 0 = not
+   /* Transform feedback: the draw's gfx_xfb_desc_t (iptr, 0 = not
     * capturing), and the block every path out of the shader ends in, where the
     * capture runs once the outputs are final. NULL for a shader with no
     * transform-feedback outputs. */
    LLVMValueRef   xfb_desc;
+   const nir_xfb_info *xfb_info;
    LLVMBasicBlockRef vs_exit;
    LLVMValueRef   attr_table;   /* iptr addr of the {base,stride}[] table */
    /* fragment-shader state (is_fs only) */
@@ -354,6 +355,7 @@ struct vp_tr {
     * varying record (rast_vary_t::vp_layer); -1 when the shader does not read
     * them. */
    int            fs_vpi_off, fs_layer_off;
+   int            fs_primid_off;   /* gl_PrimitiveID's input slot, from rast_vary_t::prim_id */
    /* gl_FrontFacing arrives as an intrinsic, not a variable, so it has no slot
     * of its own. One is reserved past the declared inputs and filled by the
     * wrapper, which is where the primitive record is in scope. */
@@ -371,6 +373,22 @@ struct vp_tr {
    LLVMValueRef   fs_clip;
    LLVMValueRef   fs_provoke;
    LLVMValueRef   fs_rast;
+   /* geometry-shader state (is_gs only) */
+   bool           is_gs;
+   struct vp_gs_info *gs_info;
+   LLVMValueRef   gs_thread;    /* i32 thread of the batch */
+   LLVMValueRef   gs_inv;       /* i32 gl_InvocationID */
+   LLVMValueRef   gs_prim_in;   /* i32 gl_PrimitiveIDIn */
+   LLVMValueRef   gs_in_base;   /* iptr: vertex 0 of the input primitive's records */
+   LLVMValueRef   gs_in_stride; /* iptr: bytes between input vertex records */
+   LLVMValueRef   gs_in_psize, gs_in_clip, gs_in_cull;  /* iptr: offsets in a vertex record */
+   LLVMValueRef   gs_cur;       /* iptr: the outputs of the vertex being formed */
+   LLVMValueRef   gs_out_base;  /* iptr: the thread's first output record */
+   LLVMValueRef   gs_rec0;      /* i32: the index of that record in the batch */
+   LLVMValueRef   gs_rec_base;  /* iptr: the batch's first output record */
+   LLVMValueRef   gs_list;      /* iptr: the thread's first primitive-list entry */
+   LLVMValueRef   gs_counts;    /* iptr: the thread's per-region primitive counts */
+   LLVMValueRef   gs_provoke_last; /* i1: flat inputs take a primitive's last vertex */
    bool           ok;
 };
 
@@ -1153,6 +1171,8 @@ vp_deref_by_location(const struct vp_tr *t, nir_deref_instr *d)
       return false;
    return (t->is_vs && root->data.mode == nir_var_shader_out) ||
           (t->is_fs && root->data.mode == nir_var_shader_in) ||
+          (t->is_gs && (root->data.mode == nir_var_shader_out ||
+                        root->data.mode == nir_var_shader_in)) ||
           (root->data.mode == nir_var_function_temp && vp_type_has_struct(root->type));
 }
 
@@ -2074,6 +2094,40 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
    }
 }
 
+/* Where geometry input `v` sits in a vertex record: the position at the
+ * start, a generic varying in its location's slot as the fragment stage finds
+ * it, and the point size and clip and cull distances where the bound vertex
+ * shader put them, which the draw passes in (VP_GS_ARG_INPUTS). NULL for an
+ * input no vertex shader output can feed. */
+static LLVMValueRef
+emit_gs_input_offset(struct vp_tr *t, const nir_variable *v)
+{
+   const unsigned loc = v->data.location;
+   const unsigned frac = 4u * v->data.location_frac;
+   const int slot = vp_vary_slot(loc);
+   if (slot >= 0)
+      return vp_iptr_const(t, 16u * (unsigned)slot + frac);
+   LLVMValueRef base;
+   unsigned at;
+   if (loc == VARYING_SLOT_PSIZ) {
+      t->gs_info->inputs |= VP_GS_IN_PSIZE;
+      base = t->gs_in_psize;
+      at = 0;
+   } else if (loc == VARYING_SLOT_CLIP_DIST0 || loc == VARYING_SLOT_CLIP_DIST1) {
+      t->gs_info->inputs |= VP_GS_IN_CLIP;
+      base = t->gs_in_clip;
+      at = 16u * (loc - VARYING_SLOT_CLIP_DIST0);
+   } else if (loc == VARYING_SLOT_CULL_DIST0 || loc == VARYING_SLOT_CULL_DIST1) {
+      t->gs_info->inputs |= VP_GS_IN_CULL;
+      base = t->gs_in_cull;
+      at = 16u * (loc - VARYING_SLOT_CULL_DIST0);
+   } else {
+      mesa_logw("vortexpipe: geometry input at location %u has no vertex record slot", loc);
+      return NULL;
+   }
+   return LLVMBuildAdd(t->b, base, vp_iptr_const(t, at + frac), "gsinoff");
+}
+
 /* A NIR deref resolves to an i32 byte address, stored in component 0
  * of its SSA def. function_temp vars are LLVM allocas; shader_out
  * vars address into the per-vertex output record. */
@@ -2113,7 +2167,10 @@ emit_deref(struct vp_tr *t, nir_deref_instr *d)
          struct vp_var *e = vp_var_find(t, v);
          if (!e || e->out_off < 0) { VP_FAIL(t); return; }
          LLVMValueRef off = vp_iptr_const(t, (unsigned)e->out_off);
-         if (t->is_vs) {
+         if (t->is_gs) {
+            /* The vertex being formed: EmitVertex copies it to its record. */
+            addr = LLVMBuildAdd(t->b, t->gs_cur, off, "gsout");
+         } else if (t->is_vs) {
             /* vertex shader: out_base + vraw * stride + slot_offset. The output
              * slot is the sequential global id (vraw), not the index-resolved
              * vid, so an indexed draw writes records[0..count) in draw order for
@@ -2136,6 +2193,12 @@ emit_deref(struct vp_tr *t, nir_deref_instr *d)
          /* vertex shader input: load_deref fetches it by location
           * (emit_vs_fetch), so the deref carries no address. */
          addr = vp_iptr_const(t, 0);
+      } else if (v->data.mode == nir_var_shader_in && t->is_gs) {
+         /* geometry shader input: the variable in the first input vertex's
+          * record; the per-vertex index (the outer array) steps records. */
+         LLVMValueRef off = emit_gs_input_offset(t, v);
+         if (!off) { VP_FAIL(t); return; }
+         addr = LLVMBuildAdd(t->b, t->gs_in_base, off, "gsin");
       } else if (v->data.mode == nir_var_uniform) {
          /* a combined image-sampler handle. gfx-v1 binds a single
           * texture to TEX stage 0 through DCRs, so the deref carries
@@ -2154,6 +2217,14 @@ emit_deref(struct vp_tr *t, nir_deref_instr *d)
       LLVMValueRef base = ssa_get(t, d->parent.ssa->index, 0);
       LLVMValueRef idx  = ssa_get(t, d->arr.index.ssa->index, 0);
       if (!base || !idx) { VP_FAIL(t); return; }
+      nir_deref_instr *parent = nir_deref_instr_parent(d);
+      if (t->is_gs && parent->deref_type == nir_deref_type_var &&
+          parent->var->data.mode == nir_var_shader_in) {
+         /* A geometry input's vertex index selects a vertex record. */
+         addr = LLVMBuildAdd(t->b, base,
+            LLVMBuildMul(t->b, vp_to_iptr(t, idx), t->gs_in_stride, ""), "gsvtx");
+         break;
+      }
       const unsigned stride = vp_deref_by_location(t, d) ? vp_io_bytes(d->type)
                                                          : glsl_bytes(d->type);
       LLVMValueRef off = LLVMBuildMul(t->b, vp_to_iptr(t, idx),
@@ -2828,10 +2899,34 @@ emit_bary_combine(struct vp_tr *t, LLVMValueRef *const wt, const LLVMValueRef a[
    return LLVMBuildFAdd(t->b, a[0], LLVMBuildFAdd(t->b, d1, d2, ""), "interp");
 }
 
+static void emit_gs_emit_vertex(struct vp_tr *t, nir_intrinsic_instr *in);
+static void emit_gs_set_counts(struct vp_tr *t, nir_intrinsic_instr *in);
+
 static void
 emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
 {
    switch (in->intrinsic) {
+   case nir_intrinsic_emit_vertex_with_counter:
+      if (!t->is_gs) { VP_FAIL(t); break; }
+      emit_gs_emit_vertex(t, in);
+      break;
+   /* A strip ends where the next vertex's per-primitive count restarts, which
+    * the lowering keeps; nothing is written at the end itself. */
+   case nir_intrinsic_end_primitive_with_counter:
+      if (!t->is_gs) { VP_FAIL(t); break; }
+      break;
+   case nir_intrinsic_set_vertex_and_primitive_count:
+      if (!t->is_gs) { VP_FAIL(t); break; }
+      emit_gs_set_counts(t, in);
+      break;
+   case nir_intrinsic_load_primitive_id:
+      if (!t->is_gs) { VP_FAIL(t); break; }
+      ssa_set(t, in->def.index, 0, t->gs_prim_in);
+      break;
+   case nir_intrinsic_load_invocation_id:
+      if (!t->is_gs) { VP_FAIL(t); break; }
+      ssa_set(t, in->def.index, 0, t->gs_inv);
+      break;
    case nir_intrinsic_load_workgroup_id:
    case nir_intrinsic_load_local_invocation_id:
    case nir_intrinsic_load_num_workgroups: {
@@ -6820,7 +6915,7 @@ emit_cfg(struct vp_tr *t, nir_function_impl *impl,
  * in @llvm.used so it survives --gc-sections: the device dispatches by
  * address, so nothing references the kernel statically. */
 static void
-emit_kernel_annotation(struct vp_tr *t, LLVMValueRef fn)
+emit_kernel_annotation(struct vp_tr *t, LLVMValueRef *fns, unsigned nfns)
 {
    const char *tag = "vortex.kernel";
    const char *file = "vortexpipe";
@@ -6839,24 +6934,27 @@ emit_kernel_annotation(struct vp_tr *t, LLVMValueRef fn)
 
    LLVMTypeRef elem_fields[5] = { t->ptr, t->ptr, t->ptr, t->i32, t->ptr };
    LLVMTypeRef elem_ty = LLVMStructTypeInContext(t->ctx, elem_fields, 5, false);
-   LLVMValueRef elem_vals[5] = {
-      fn, tag_g, file_g,
-      LLVMConstInt(t->i32, 0, false),
-      LLVMConstNull(t->ptr),
-   };
-   LLVMValueRef elem = LLVMConstNamedStruct(elem_ty, elem_vals, 5);
+   LLVMValueRef elems[2];
+   assert(nfns <= ARRAY_SIZE(elems));
+   for (unsigned i = 0; i < nfns; i++) {
+      LLVMValueRef elem_vals[5] = {
+         fns[i], tag_g, file_g,
+         LLVMConstInt(t->i32, 0, false),
+         LLVMConstNull(t->ptr),
+      };
+      elems[i] = LLVMConstNamedStruct(elem_ty, elem_vals, 5);
+   }
 
-   LLVMValueRef arr = LLVMConstArray2(elem_ty, &elem, 1);
-   LLVMValueRef g = LLVMAddGlobal(t->mod, LLVMArrayType(elem_ty, 1),
+   LLVMValueRef arr = LLVMConstArray2(elem_ty, elems, nfns);
+   LLVMValueRef g = LLVMAddGlobal(t->mod, LLVMArrayType(elem_ty, nfns),
                                   "llvm.global.annotations");
    LLVMSetInitializer(g, arr);
    LLVMSetLinkage(g, LLVMAppendingLinkage);
    LLVMSetSection(g, "llvm.metadata");
 
-   /* @llvm.used = appending global [1 x ptr] [ptr @fn] -> SHF_GNU_RETAIN. */
-   LLVMValueRef used_elem = fn;
-   LLVMValueRef used_arr = LLVMConstArray2(t->ptr, &used_elem, 1);
-   LLVMValueRef used_g = LLVMAddGlobal(t->mod, LLVMArrayType(t->ptr, 1),
+   /* @llvm.used = appending global [n x ptr] [ptr @fn...] -> SHF_GNU_RETAIN. */
+   LLVMValueRef used_arr = LLVMConstArray2(t->ptr, fns, nfns);
+   LLVMValueRef used_g = LLVMAddGlobal(t->mod, LLVMArrayType(t->ptr, nfns),
                                        "llvm.used");
    LLVMSetInitializer(used_g, used_arr);
    LLVMSetLinkage(used_g, LLVMAppendingLinkage);
@@ -6972,7 +7070,7 @@ vs_scan_outputs(struct vp_tr *t, struct nir_shader *nir,
    if (out_vs) {
       out_vs->stride = t->out_stride;
       out_vs->nslots = end;
-      out_vs->psize_off = out_vs->vpi_off = out_vs->layer_off = -1;
+      out_vs->psize_off = out_vs->vpi_off = out_vs->layer_off = out_vs->primid_off = -1;
       for (unsigned i = 0; i < t->nvars; i++) {
          const unsigned loc = t->vars[i].var->data.location;
          if (loc == VARYING_SLOT_PSIZ)
@@ -6981,6 +7079,8 @@ vs_scan_outputs(struct vp_tr *t, struct nir_shader *nir,
             out_vs->vpi_off = t->vars[i].out_off;
          else if (loc == VARYING_SLOT_LAYER)
             out_vs->layer_off = t->vars[i].out_off;
+         else if (loc == VARYING_SLOT_PRIMITIVE_ID)
+            out_vs->primid_off = t->vars[i].out_off;
       }
       vs_scan_clip_cull(t, nir, out_vs);
    }
@@ -7016,12 +7116,14 @@ vs_scan_xfb(struct vp_tr *t, const struct nir_shader *nir, struct vp_vs_layout *
    const nir_xfb_info *xfb = nir->xfb_info;
    if (out_vs) {
       out_vs->xfb_mask = 0;
+      out_vs->xfb_streams = 0;
       out_vs->xfb_unsupported = false;
       memset(out_vs->xfb_stride, 0, sizeof out_vs->xfb_stride);
+      memset(out_vs->xfb_buffer_stream, 0, sizeof out_vs->xfb_buffer_stream);
    }
    if (!xfb || !xfb->output_count)
       return false;
-   unsigned mask = 0;
+   unsigned mask = 0, streams = 0;
    for (unsigned i = 0; i < xfb->output_count; i++) {
       const nir_xfb_output_info *o = &xfb->outputs[i];
       /* Only a geometry shader emits to another vertex stream, and a 16-bit
@@ -7031,18 +7133,29 @@ vs_scan_xfb(struct vp_tr *t, const struct nir_shader *nir, struct vp_vs_layout *
          if ((o->component_mask >> c) & 1u)
             placed &= vs_out_comp_off(t, o->location, c) >= 0;
       }
-      if (o->buffer >= 4 || xfb->buffer_to_stream[o->buffer] != 0 || o->high_16bits ||
-          !xfb->buffers[o->buffer].stride || !placed) {
+      if (o->buffer >= 4 || (!t->is_gs && xfb->buffer_to_stream[o->buffer] != 0) ||
+          o->high_16bits || !xfb->buffers[o->buffer].stride || !placed) {
          if (out_vs)
             out_vs->xfb_unsupported = true;
          return false;
       }
       mask |= 1u << o->buffer;
+      streams |= 1u << xfb->buffer_to_stream[o->buffer];
+   }
+   /* Lines and triangles go to vertex stream 0 alone
+    * (transformFeedbackStreamsLinesTriangles). */
+   if (t->is_gs && util_bitcount(streams) > 1 && t->gs_info->out_verts != 1) {
+      if (out_vs)
+         out_vs->xfb_unsupported = true;
+      return false;
    }
    if (out_vs) {
       out_vs->xfb_mask = mask;
-      for (unsigned b = 0; b < 4; b++)
+      out_vs->xfb_streams = streams;
+      for (unsigned b = 0; b < 4; b++) {
          out_vs->xfb_stride[b] = (mask >> b) & 1u ? xfb->buffers[b].stride : 0u;
+         out_vs->xfb_buffer_stream[b] = (mask >> b) & 1u ? xfb->buffer_to_stream[b] : 0u;
+      }
    }
    return true;
 }
@@ -7097,10 +7210,11 @@ xfb_addr_field(struct vp_tr *t, LLVMValueRef d, unsigned off)
    return t->iptr == t->i64 ? v : LLVMBuildTrunc(t->b, v, t->i32, "");
 }
 
-/* Transform-feedback capture (struct vp_xfb_draw): each thread copies its
- * vertex's captured components from its record into every buffer with room for
- * its whole primitive, at the closed-form slot gid * stride past the filled
- * size; thread 0 then commits the advanced sizes and the written count. */
+/* Transform-feedback capture (gfx_xfb_desc_t): each thread whose vertex is
+ * one of its primitive's own copies the vertex's captured components from its
+ * record into every buffer with room for the whole primitive, at its
+ * closed-form slot past the filled size; thread 0 then commits the advanced
+ * sizes and the written count. */
 static void
 emit_vs_xfb(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
 {
@@ -7116,7 +7230,27 @@ emit_vs_xfb(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
    LLVMValueRef per  = emit_load_i32(t, addk(t, d, VP_XFB_PER));
    LLVMValueRef mask = emit_load_i32(t, addk(t, d, VP_XFB_MASK));
    LLVMValueRef off_rd = xfb_addr_field(t, d, VP_XFB_OFF_RD);
-   LLVMValueRef prim = LLVMBuildUDiv(t->b, gid, per, "xfb_prim");
+   /* The thread's record is vertex k of its primitive's group. An adjacency
+    * group captures only the primitive's own vertices: the middle two of a
+    * line's four, the even three of a triangle's six. */
+   LLVMValueRef group = emit_load_i32(t, addk(t, d, VP_XFB_GROUP));
+   LLVMValueRef prim = LLVMBuildUDiv(t->b, gid, group, "xfb_prim");
+   LLVMValueRef k = LLVMBuildSub(t->b, gid, LLVMBuildMul(t->b, prim, group, ""), "xfb_k");
+   LLVMValueRef one = LLVMConstInt(t->i32, 1, false);
+   LLVMValueRef g4 = LLVMBuildICmp(t->b, LLVMIntEQ, group, LLVMConstInt(t->i32, 4, false), "");
+   LLVMValueRef g6 = LLVMBuildICmp(t->b, LLVMIntEQ, group, LLVMConstInt(t->i32, 6, false), "");
+   LLVMValueRef km1 = LLVMBuildSub(t->b, k, one, "");
+   LLVMValueRef j = LLVMBuildSelect(t->b, g4, km1,
+                       LLVMBuildSelect(t->b, g6, LLVMBuildLShr(t->b, k, one, ""), k, ""),
+                       "xfb_j");
+   LLVMValueRef own = LLVMBuildSelect(t->b, g4,
+      LLVMBuildICmp(t->b, LLVMIntULT, km1, LLVMConstInt(t->i32, 2, false), ""),
+      LLVMBuildSelect(t->b, g6,
+         LLVMBuildICmp(t->b, LLVMIntEQ, LLVMBuildAnd(t->b, k, one, ""),
+                       LLVMConstInt(t->i32, 0, false), ""),
+         LLVMConstInt(LLVMInt1TypeInContext(t->ctx), 1, false), ""),
+      "xfb_own");
+   LLVMValueRef slot = LLVMBuildAdd(t->b, LLVMBuildMul(t->b, prim, per, ""), j, "xfb_slot");
    /* The vertex count up to the end of this thread's primitive, in 64 bits: a
     * buffer may be 4 GiB, past which an RV32 product would wrap. */
    LLVMValueRef endv = LLVMBuildZExt(t->b,
@@ -7150,11 +7284,12 @@ emit_vs_xfb(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
          continue;
       LLVMBasicBlockRef bb_w = LLVMAppendBasicBlockInContext(t->ctx, fn, "xfb_write");
       LLVMBasicBlockRef bb_n = LLVMAppendBasicBlockInContext(t->ctx, fn, "xfb_next");
-      LLVMBuildCondBr(t->b, LLVMBuildAnd(t->b, fits_all, live[b], ""), bb_w, bb_n);
+      LLVMBuildCondBr(t->b, LLVMBuildAnd(t->b, LLVMBuildAnd(t->b, fits_all, live[b], ""),
+                                         own, ""), bb_w, bb_n);
       LLVMPositionBuilderAtEnd(t->b, bb_w);
       LLVMValueRef dst = LLVMBuildAdd(t->b, xfb_addr_field(t, d, VP_XFB_BASE + 8u * b),
          LLVMBuildAdd(t->b, vp_to_iptr(t, off[b]),
-                      LLVMBuildMul(t->b, vp_to_iptr(t, gid),
+                      LLVMBuildMul(t->b, vp_to_iptr(t, slot),
                                    vp_iptr_const(t, xfb->buffers[b].stride), ""), ""),
          "xfb_dst");
       for (unsigned i = 0; i < xfb->output_count; i++) {
@@ -7212,6 +7347,418 @@ emit_vs_xfb(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
    emit_counter_add(t, fn, xfb_addr_field(t, d, VP_XFB_QUERY), GFX_QC_XFB_WRITTEN, w);
    LLVMBuildBr(t->b, bb_end);
    LLVMPositionBuilderAtEnd(t->b, bb_end);
+}
+
+static void emit_counter_add(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef block,
+                             unsigned slot, LLVMValueRef n);
+static LLVMValueRef xfb_addr_field(struct vp_tr *t, LLVMValueRef d, unsigned off);
+
+/* Whether geometry-stage buffer b captures vertex stream `stream`. */
+static bool
+gs_xfb_buffer(const struct vp_tr *t, unsigned b, unsigned stream)
+{
+   const struct vp_vs_layout *l = &t->gs_info->layout;
+   return ((l->xfb_mask >> b) & 1u) && l->xfb_buffer_stream[b] == stream;
+}
+
+/* Capture one primitive of a geometry stream: its `per` records (batch record
+ * indices `recs`, from the batch's first record at rec_base) become primitive
+ * `n` of the stream in every buffer that captures it, when all of them have
+ * room for it. Leaves the builder where both paths join. */
+static void
+emit_gs_xfb_prim(struct vp_tr *t, LLVMValueRef rec_base, unsigned stream, LLVMValueRef n,
+                 const LLVMValueRef *recs)
+{
+   const nir_xfb_info *xfb = t->xfb_info;
+   const unsigned per = t->gs_info->out_verts;
+   const LLVMValueRef d = t->xfb_desc;
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_on  = LLVMAppendBasicBlockInContext(t->ctx, fn, "gsxfb_on");
+   LLVMBasicBlockRef bb_end = LLVMAppendBasicBlockInContext(t->ctx, fn, "gsxfb_end");
+   LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntNE, d, LLVMConstNull(t->iptr), ""),
+                   bb_on, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_on);
+   LLVMValueRef mask = emit_load_i32(t, addk(t, d, VP_XFB_MASK));
+   LLVMValueRef off_rd = xfb_addr_field(t, d, VP_XFB_OFF_RD);
+   LLVMValueRef endv = LLVMBuildZExt(t->b,
+      LLVMBuildMul(t->b, LLVMBuildAdd(t->b, n, LLVMConstInt(t->i32, 1, false), ""),
+                   LLVMConstInt(t->i32, per, false), ""), t->i64, "gsxfb_endv");
+   LLVMValueRef live[4] = { NULL }, off[4] = { NULL };
+   LLVMValueRef fits_all = LLVMConstInt(LLVMInt1TypeInContext(t->ctx), 1, false);
+   for (unsigned b = 0; b < 4; b++) {
+      if (!gs_xfb_buffer(t, b, stream))
+         continue;
+      live[b] = LLVMBuildICmp(t->b, LLVMIntNE,
+                              LLVMBuildAnd(t->b, mask, LLVMConstInt(t->i32, 1u << b, false), ""),
+                              LLVMConstInt(t->i32, 0, false), "");
+      off[b] = emit_load_i32(t, addk(t, off_rd, 4u * b));
+      LLVMValueRef size = emit_load_i32(t, addk(t, d, VP_XFB_SIZE + 4u * b));
+      LLVMValueRef need = LLVMBuildAdd(t->b, LLVMBuildZExt(t->b, off[b], t->i64, ""),
+         LLVMBuildMul(t->b, endv, LLVMConstInt(t->i64, xfb->buffers[b].stride, false), ""), "");
+      LLVMValueRef fits = LLVMBuildICmp(t->b, LLVMIntULE, need,
+                                        LLVMBuildZExt(t->b, size, t->i64, ""), "");
+      fits_all = LLVMBuildAnd(t->b, fits_all,
+                              LLVMBuildOr(t->b, LLVMBuildNot(t->b, live[b], ""), fits, ""), "");
+   }
+   for (unsigned b = 0; b < 4; b++) {
+      if (!live[b])
+         continue;
+      LLVMBasicBlockRef bb_w = LLVMAppendBasicBlockInContext(t->ctx, fn, "gsxfb_write");
+      LLVMBasicBlockRef bb_n = LLVMAppendBasicBlockInContext(t->ctx, fn, "gsxfb_next");
+      LLVMBuildCondBr(t->b, LLVMBuildAnd(t->b, fits_all, live[b], ""), bb_w, bb_n);
+      LLVMPositionBuilderAtEnd(t->b, bb_w);
+      const unsigned stride = xfb->buffers[b].stride;
+      LLVMValueRef dst0 = LLVMBuildAdd(t->b, xfb_addr_field(t, d, VP_XFB_BASE + 8u * b),
+         LLVMBuildAdd(t->b, vp_to_iptr(t, off[b]),
+            LLVMBuildMul(t->b, vp_to_iptr(t, n), vp_iptr_const(t, per * stride), ""), ""), "");
+      for (unsigned v = 0; v < per; v++) {
+         LLVMValueRef rec = LLVMBuildAdd(t->b, rec_base,
+            LLVMBuildMul(t->b, vp_to_iptr(t, recs[v]), vp_iptr_const(t, t->out_stride), ""), "");
+         LLVMValueRef dst = addk(t, dst0, v * stride);
+         for (unsigned i = 0; i < xfb->output_count; i++) {
+            const nir_xfb_output_info *o = &xfb->outputs[i];
+            if (o->buffer != b)
+               continue;
+            unsigned k = 0;
+            for (unsigned c = 0; c < 4; c++) {
+               if (!(o->component_mask & (1u << c)))
+                  continue;
+               const unsigned src = (unsigned)vs_out_comp_off(t, o->location, c);
+               emit_store_i32(t, addk(t, dst, o->offset + 4u * k++),
+                              emit_load_i32(t, addk(t, rec, src)));
+            }
+         }
+      }
+      LLVMBuildBr(t->b, bb_n);
+      LLVMPositionBuilderAtEnd(t->b, bb_n);
+   }
+   LLVMBuildBr(t->b, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_end);
+}
+
+/* Static counts: thread 0 of the batch commits its capture -- each stream
+ * writes the primitives its batch makes (VP_XFB_STREAM_PRIMS) that every one
+ * of its buffers has room for -- and counts them written. */
+static void
+emit_gs_xfb_commit(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
+{
+   const struct vp_vs_layout *l = &t->gs_info->layout;
+   const unsigned per = t->gs_info->out_verts;
+   const LLVMValueRef d = t->xfb_desc;
+   LLVMBasicBlockRef bb_c   = LLVMAppendBasicBlockInContext(t->ctx, fn, "gsxfb_commit");
+   LLVMBasicBlockRef bb_end = LLVMAppendBasicBlockInContext(t->ctx, fn, "gsxfb_done");
+   LLVMBuildCondBr(t->b, LLVMBuildAnd(t->b,
+         LLVMBuildICmp(t->b, LLVMIntNE, d, LLVMConstNull(t->iptr), ""),
+         LLVMBuildICmp(t->b, LLVMIntEQ, t->gs_thread, LLVMConstInt(t->i32, 0, false), ""), ""),
+      bb_c, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_c);
+   LLVMValueRef mask = emit_load_i32(t, addk(t, d, VP_XFB_MASK));
+   LLVMValueRef off_rd = xfb_addr_field(t, d, VP_XFB_OFF_RD);
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef live[4] = { NULL }, off[4] = { NULL }, w[4] = { NULL };
+   for (unsigned b = 0; b < 4; b++) {
+      if (!((l->xfb_mask >> b) & 1u))
+         continue;
+      live[b] = LLVMBuildICmp(t->b, LLVMIntNE,
+                              LLVMBuildAnd(t->b, mask, LLVMConstInt(t->i32, 1u << b, false), ""),
+                              zero, "");
+      off[b] = emit_load_i32(t, addk(t, off_rd, 4u * b));
+   }
+   for (unsigned st = 0; st < 4; st++) {
+      if (!((l->xfb_streams >> st) & 1u))
+         continue;
+      w[st] = emit_load_i32(t, addk(t, d, VP_XFB_STREAM_PRIMS + 4u * st));
+      for (unsigned b = 0; b < 4; b++) {
+         if (!live[b] || l->xfb_buffer_stream[b] != st)
+            continue;
+         LLVMValueRef size = emit_load_i32(t, addk(t, d, VP_XFB_SIZE + 4u * b));
+         LLVMValueRef room = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntULE, off[b], size, ""),
+                                             LLVMBuildSub(t->b, size, off[b], ""), zero, "");
+         LLVMValueRef fit = LLVMBuildUDiv(t->b, room,
+            LLVMConstInt(t->i32, per * xfb->buffers[b].stride, false), "");
+         w[st] = LLVMBuildSelect(t->b, LLVMBuildAnd(t->b, live[b],
+                                    LLVMBuildICmp(t->b, LLVMIntULT, fit, w[st], ""), ""),
+                                 fit, w[st], "");
+      }
+   }
+   LLVMValueRef off_wr = xfb_addr_field(t, d, VP_XFB_OFF_WR);
+   for (unsigned b = 0; b < 4; b++) {
+      LLVMValueRef v = live[b]
+         ? LLVMBuildSelect(t->b, live[b],
+              LLVMBuildAdd(t->b, off[b], LLVMBuildMul(t->b, w[l->xfb_buffer_stream[b]],
+                 LLVMConstInt(t->i32, per * xfb->buffers[b].stride, false), ""), ""),
+              off[b], "")
+         : emit_load_i32(t, addk(t, off_rd, 4u * b));
+      emit_store_i32(t, addk(t, off_wr, 4u * b), v);
+   }
+   for (unsigned st = 0; st < 4; st++) {
+      if (w[st])
+         emit_counter_add(t, fn, xfb_addr_field(t, d, VP_XFB_QUERY), GFX_QC_WRITTEN(st), w[st]);
+   }
+   LLVMBuildBr(t->b, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_end);
+}
+
+/* The output region of vertex stream `stream`: its rank among the streams the
+ * shader emits to. */
+static unsigned
+gs_region(const struct vp_gs_info *gi, unsigned stream)
+{
+   return util_bitcount(gi->stream_mask & ((1u << stream) - 1u));
+}
+
+/* EmitStreamVertex: the vertex being formed goes to the stream's next record,
+ * and a vertex that completes a primitive appends it to the thread's list of
+ * its stream: with static counts, the rasterized stream's, which setup reads;
+ * otherwise the staged list of each stream gs_post reads -- the rasterized one
+ * and every captured strip stream -- one region of max_prims entries per
+ * stream. A strip's vertices take consecutive records -- an incomplete one is
+ * overwritten by the next strip -- so the primitive's other vertices are the
+ * records just before this one. */
+static void
+emit_gs_emit_vertex(struct vp_tr *t, nir_intrinsic_instr *in)
+{
+   const struct vp_gs_info *gi = t->gs_info;
+   const unsigned stream = nir_intrinsic_stream_id(in);
+   if (!(gi->stream_mask & (1u << stream))) {
+      VP_FAIL(t);
+      return;
+   }
+   const unsigned a = gs_region(gi, stream);
+   LLVMValueRef count = ssa_get(t, in->src[0].ssa->index, 0);
+   if (!count) { VP_FAIL(t); return; }
+   LLVMValueRef local = LLVMBuildAdd(t->b, count,
+      LLVMConstInt(t->i32, a * gi->max_vertices, false), "gsvtx");
+   LLVMValueRef rec = LLVMBuildAdd(t->b, t->gs_out_base,
+      LLVMBuildMul(t->b, vp_to_iptr(t, local), vp_iptr_const(t, t->out_stride), ""), "gsrec");
+   for (unsigned w = 0; w < t->out_stride / 4u; w++)
+      emit_store_i32(t, addk(t, rec, 4u * w), emit_load_i32(t, addk(t, t->gs_cur, 4u * w)));
+
+   /* A static count captures the primitive as it completes; otherwise
+    * gs_post does once the scan has placed it. */
+   const bool captured = (gi->layout.xfb_streams >> stream) & 1u;
+   const bool capture = t->xfb_desc && !gi->dynamic && captured;
+   const bool listed = gi->dynamic ? gi->out_verts > 1 && (stream == 0 || captured)
+                                   : stream == 0;
+   if (!capture && !listed)
+      return;
+   /* The record's index in the batch, which setup and the fragment stage
+    * address records by. */
+   LLVMValueRef r = LLVMBuildAdd(t->b, t->gs_rec0, local, "gsr");
+   LLVMValueRef k = ssa_get(t, in->src[3].ssa->index, 0);
+   if (!k) { VP_FAIL(t); return; }
+   /* Its place in the stream: thread g's k-th primitive of the stream's
+    * static count. */
+   LLVMValueRef n = capture
+      ? LLVMBuildAdd(t->b, LLVMBuildMul(t->b, t->gs_thread,
+           LLVMConstInt(t->i32, (unsigned)MAX2(gi->static_prims[stream], 0), false), ""), k, "")
+      : NULL;
+   LLVMValueRef entry = LLVMBuildAdd(t->b, t->gs_list,
+      LLVMBuildMul(t->b, vp_to_iptr(t, LLVMBuildAdd(t->b, k,
+         LLVMConstInt(t->i32, gi->dynamic ? a * gi->max_prims : 0u, false), "")),
+         vp_iptr_const(t, sizeof(pipe_list_entry_t)), ""), "gsent");
+   LLVMValueRef one = LLVMConstInt(t->i32, 1, false), two = LLVMConstInt(t->i32, 2, false);
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   /* gl_PrimitiveID, which the primitive takes from its provoking vertex. */
+   const int pid = gi->layout.primid_off;
+   #define GS_PRIMID(rec) (pid < 0 ? zero : emit_load_i32(t, LLVMBuildAdd(t->b, t->gs_out_base, \
+      LLVMBuildAdd(t->b, LLVMBuildMul(t->b, vp_to_iptr(t, LLVMBuildSub(t->b, (rec), t->gs_rec0, "")), \
+         vp_iptr_const(t, t->out_stride), ""), vp_iptr_const(t, (unsigned)MAX2(pid, 0)), ""), "")))
+   if (gi->out_verts == 1) {
+      if (listed) {
+         emit_store_i32(t, entry, r);
+         emit_store_i32(t, addk(t, entry, offsetof(pipe_list_entry_t, aux)), GS_PRIMID(r));
+      }
+      if (capture)
+         emit_gs_xfb_prim(t, t->gs_rec_base, stream, n, &r);
+      return;
+   }
+   LLVMValueRef c = ssa_get(t, in->src[1].ssa->index, 0);
+   if (!c) { VP_FAIL(t); return; }
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_put = LLVMAppendBasicBlockInContext(t->ctx, fn, "gs_prim");
+   LLVMBasicBlockRef bb_end = LLVMAppendBasicBlockInContext(t->ctx, fn, "gs_prim_end");
+   LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntUGE, c,
+                                       LLVMConstInt(t->i32, gi->out_verts - 1u, false), ""),
+                   bb_put, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_put);
+   LLVMValueRef r1 = LLVMBuildSub(t->b, r, one, "");
+   if (gi->out_verts == 2) {
+      if (capture) {
+         const LLVMValueRef recs[2] = { r1, r };
+         emit_gs_xfb_prim(t, t->gs_rec_base, stream, n, recs);
+      }
+      if (listed) {
+         emit_store_i32(t, entry, r1);
+         emit_store_i32(t, addk(t, entry, 4), r);
+         emit_store_i32(t, addk(t, entry, 8), r);
+         /* The first segment of each strip restarts a stipple counter. */
+         LLVMValueRef id = GS_PRIMID(LLVMBuildSelect(t->b, t->gs_provoke_last, r, r1, ""));
+         emit_store_i32(t, addk(t, entry, offsetof(pipe_list_entry_t, aux)),
+                        LLVMBuildOr(t->b, LLVMBuildAnd(t->b, id,
+                                       LLVMConstInt(t->i32, PIPE_LIST_AUX_MASK, false), ""),
+                           LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, c, one, ""),
+                                           LLVMConstInt(t->i32, PIPE_LIST_HEAD, false), zero, ""),
+                           "gsaux"));
+      }
+   } else {
+      /* Odd triangles of a strip are wound back the way the strip's first one
+       * runs, the provoking vertex first or last. */
+      LLVMValueRef r2 = LLVMBuildSub(t->b, r, two, "");
+      LLVMValueRef odd = LLVMBuildTrunc(t->b, LLVMBuildSub(t->b, c, two, ""),
+                                        LLVMInt1TypeInContext(t->ctx), "gsodd");
+      LLVMValueRef last = t->gs_provoke_last;
+      LLVMValueRef w0 = LLVMBuildSelect(t->b, odd, LLVMBuildSelect(t->b, last, r1, r2, ""), r2, "");
+      LLVMValueRef w1 = LLVMBuildSelect(t->b, odd, LLVMBuildSelect(t->b, last, r2, r, ""), r1, "");
+      LLVMValueRef w2 = LLVMBuildSelect(t->b, odd, LLVMBuildSelect(t->b, last, r, r1, ""), r, "");
+      if (capture) {
+         const LLVMValueRef recs[3] = { w0, w1, w2 };
+         emit_gs_xfb_prim(t, t->gs_rec_base, stream, n, recs);
+      }
+      if (listed) {
+         emit_store_i32(t, entry, w0);
+         emit_store_i32(t, addk(t, entry, 4), w1);
+         emit_store_i32(t, addk(t, entry, 8), w2);
+         emit_store_i32(t, addk(t, entry, offsetof(pipe_list_entry_t, aux)),
+                        LLVMBuildAnd(t->b, GS_PRIMID(LLVMBuildSelect(t->b, last, w2, w0, "")),
+                                     LLVMConstInt(t->i32, PIPE_LIST_AUX_MASK, false), ""));
+      }
+   }
+   #undef GS_PRIMID
+   LLVMBuildBr(t->b, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_end);
+}
+
+/* The final counts: a stream whose count is not static records its decomposed
+ * primitive count for the scan that orders the threads' lists. */
+static void
+emit_gs_set_counts(struct vp_tr *t, nir_intrinsic_instr *in)
+{
+   const struct vp_gs_info *gi = t->gs_info;
+   const unsigned stream = nir_intrinsic_stream_id(in);
+   if (!gi->dynamic || !(gi->stream_mask & (1u << stream)))
+      return;
+   LLVMValueRef n = ssa_get(t, in->src[2].ssa->index, 0);
+   if (!n) { VP_FAIL(t); return; }
+   emit_store_i32(t, addk(t, t->gs_counts, 4u * gs_region(gi, stream)), n);
+}
+
+/* gs_post: thread g's staged primitives on the rasterized stream go to the
+ * dense list from the offset the scan gave the thread, so the list holds every
+ * thread's primitives in thread order; and every captured stream's primitives
+ * are captured at the same offsets of their stream. */
+static LLVMValueRef
+emit_gs_post(struct vp_tr *t)
+{
+   const struct vp_gs_info *gi = t->gs_info;
+   LLVMTypeRef p1[1] = { t->ptr };
+   LLVMValueRef fn = LLVMAddFunction(t->mod, "gs_post",
+      LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), p1, 1, false));
+   LLVMValueRef arg = LLVMGetParam(fn, 0);
+   LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(t->ctx, fn, "entry");
+   LLVMBasicBlockRef go    = LLVMAppendBasicBlockInContext(t->ctx, fn, "go");
+   LLVMBasicBlockRef end   = LLVMAppendBasicBlockInContext(t->ctx, fn, "end");
+   LLVMPositionBuilderAtEnd(t->b, entry);
+   #define POST_ARG(slot) \
+      LLVMBuildLoad2(t->b, t->i64, LLVMBuildGEP2(t->b, t->i64, arg, \
+         (LLVMValueRef[]){ LLVMConstInt(t->i32, (slot), false) }, 1, ""), "")
+   #define POST_ARGP(slot) \
+      (t->iptr == t->i64 ? POST_ARG(slot) : LLVMBuildTrunc(t->b, POST_ARG(slot), t->i32, ""))
+   LLVMValueRef g = LLVMBuildAdd(t->b,
+      LLVMBuildMul(t->b, emit_csr_read(t, VX_CSR_CTA_BLOCK_ID_X, "bid"),
+                   emit_csr_read(t, VX_CSR_CTA_BLOCK_DIM_X, "bdim"), ""),
+      emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X, "tid"), "g");
+   LLVMValueRef nthreads = LLVMBuildTrunc(t->b, POST_ARG(VP_GS_ARG_THREADS), t->i32, "");
+   LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntULT, g, nthreads, ""), go, end);
+
+   LLVMPositionBuilderAtEnd(t->b, go);
+   const unsigned entry_bytes = sizeof(pipe_list_entry_t);
+   LLVMValueRef rec_base = POST_ARGP(VP_GS_ARG_OUT);
+   LLVMValueRef cells = LLVMBuildMul(t->b, vp_to_iptr(t, g), vp_iptr_const(t, 4u * gi->nregions), "");
+   LLVMValueRef counts = LLVMBuildAdd(t->b, POST_ARGP(VP_GS_ARG_COUNTS), cells, "");
+   LLVMValueRef offsets = LLVMBuildAdd(t->b, POST_ARGP(VP_GS_ARG_OFFSETS), cells, "");
+   LLVMValueRef dense_base = POST_ARGP(VP_GS_ARG_DENSE);
+   LLVMValueRef staged0 = LLVMBuildAdd(t->b, POST_ARGP(VP_GS_ARG_LIST),
+      LLVMBuildMul(t->b, vp_to_iptr(t, g),
+                   vp_iptr_const(t, entry_bytes * vp_gs_staged_regions(gi) * gi->max_prims),
+                   ""),
+      "staged");
+   LLVMValueRef rec0 = LLVMBuildMul(t->b, g,
+      LLVMConstInt(t->i32, gi->nregions * gi->max_vertices, false), "rec0");
+   if (t->xfb_info && gi->layout.xfb_mask)
+      t->xfb_desc = POST_ARGP(VP_ARG_VS_XFB);
+
+   for (unsigned st = 0; st < 4; st++) {
+      if (!(gi->stream_mask & (1u << st)))
+         continue;
+      const bool listed = st == 0;
+      const bool capture = t->xfb_desc && ((gi->layout.xfb_streams >> st) & 1u);
+      if (!listed && !capture)
+         continue;
+      const unsigned a = gs_region(gi, st);
+      LLVMValueRef staged = addk(t, staged0, entry_bytes * a * gi->max_prims);
+      LLVMValueRef cnt = emit_load_i32(t, addk(t, counts, 4u * a));
+      LLVMValueRef off = emit_load_i32(t, addk(t, offsets, 4u * a));
+      LLVMBasicBlockRef pre  = LLVMGetInsertBlock(t->b);
+      LLVMBasicBlockRef head = LLVMAppendBasicBlockInContext(t->ctx, fn, "head");
+      LLVMBasicBlockRef body = LLVMAppendBasicBlockInContext(t->ctx, fn, "body");
+      LLVMBasicBlockRef next = LLVMAppendBasicBlockInContext(t->ctx, fn, "next");
+      LLVMBuildBr(t->b, head);
+      LLVMPositionBuilderAtEnd(t->b, head);
+      LLVMValueRef k = LLVMBuildPhi(t->b, t->i32, "k");
+      LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntULT, k, cnt, ""), body, next);
+
+      LLVMPositionBuilderAtEnd(t->b, body);
+      LLVMValueRef n = LLVMBuildAdd(t->b, off, k, "n");
+      LLVMValueRef recs[3];
+      if (gi->out_verts == 1) {
+         recs[0] = LLVMBuildAdd(t->b, rec0,
+            LLVMBuildAdd(t->b, k, LLVMConstInt(t->i32, a * gi->max_vertices, false), ""), "");
+      } else {
+         LLVMValueRef src = LLVMBuildAdd(t->b, staged,
+            LLVMBuildMul(t->b, vp_to_iptr(t, k), vp_iptr_const(t, entry_bytes), ""), "");
+         for (unsigned v = 0; v < gi->out_verts; v++)
+            recs[v] = emit_load_i32(t, addk(t, src, 4u * v));
+      }
+      if (listed) {
+         LLVMValueRef dst = LLVMBuildAdd(t->b, dense_base,
+            LLVMBuildMul(t->b, vp_to_iptr(t, n), vp_iptr_const(t, entry_bytes), ""), "");
+         if (gi->out_verts == 1) {
+            for (unsigned w = 0; w < 3; w++)
+               emit_store_i32(t, addk(t, dst, 4u * w), recs[0]);
+            /* A point's gl_PrimitiveID is its one vertex's. */
+            LLVMValueRef id = LLVMConstInt(t->i32, 0, false);
+            if (gi->layout.primid_off >= 0)
+               id = LLVMBuildAnd(t->b, emit_load_i32(t, LLVMBuildAdd(t->b, rec_base,
+                       LLVMBuildAdd(t->b, LLVMBuildMul(t->b, vp_to_iptr(t, recs[0]),
+                                                       vp_iptr_const(t, t->out_stride), ""),
+                                    vp_iptr_const(t, (unsigned)gi->layout.primid_off), ""), "")),
+                                 LLVMConstInt(t->i32, PIPE_LIST_AUX_MASK, false), "");
+            emit_store_i32(t, addk(t, dst, offsetof(pipe_list_entry_t, aux)), id);
+         } else {
+            LLVMValueRef src = LLVMBuildAdd(t->b, staged,
+               LLVMBuildMul(t->b, vp_to_iptr(t, k), vp_iptr_const(t, entry_bytes), ""), "");
+            for (unsigned w = 0; w < entry_bytes / 4u; w++)
+               emit_store_i32(t, addk(t, dst, 4u * w), emit_load_i32(t, addk(t, src, 4u * w)));
+         }
+      }
+      if (capture)
+         emit_gs_xfb_prim(t, rec_base, st, n, recs);
+      LLVMValueRef k1 = LLVMBuildAdd(t->b, k, LLVMConstInt(t->i32, 1, false), "");
+      LLVMBasicBlockRef latch = LLVMGetInsertBlock(t->b);
+      LLVMBuildBr(t->b, head);
+      LLVMValueRef kin[2] = { LLVMConstInt(t->i32, 0, false), k1 };
+      LLVMBasicBlockRef kbb[2] = { pre, latch };
+      LLVMAddIncoming(k, kin, kbb, 2);
+      LLVMPositionBuilderAtEnd(t->b, next);
+   }
+   LLVMBuildBr(t->b, end);
+
+   LLVMPositionBuilderAtEnd(t->b, end);
+   LLVMBuildRetVoid(t->b);
+   #undef POST_ARGP
+   #undef POST_ARG
+   return fn;
 }
 
 /* Whether the shader calls interpolateAtOffset/AtSample/AtCentroid. */
@@ -7285,7 +7832,7 @@ fs_scan_io(struct vp_tr *t, struct nir_shader *nir)
    unsigned off = 0;
    t->fs_pos_off = -1;
    t->fs_pntc_off = -1;
-   t->fs_vpi_off = t->fs_layer_off = -1;
+   t->fs_vpi_off = t->fs_layer_off = t->fs_primid_off = -1;
    nir_foreach_shader_in_variable(var, nir) {
       if (t->nvars >= VP_MAXV) { VP_FAIL(t); return; }
       /* gl_FragCoord is a system value wearing an input's clothes. It takes a
@@ -7300,6 +7847,8 @@ fs_scan_io(struct vp_tr *t, struct nir_shader *nir)
          t->fs_vpi_off = (int)off;
       } else if (var->data.location == VARYING_SLOT_LAYER) {
          t->fs_layer_off = (int)off;
+      } else if (var->data.location == VARYING_SLOT_PRIMITIVE_ID) {
+         t->fs_primid_off = (int)off;
       } else if (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
                  var->data.location == VARYING_SLOT_CLIP_DIST1) {
          clip_elem = 4 * (int)(var->data.location - VARYING_SLOT_CLIP_DIST0) +
@@ -8108,6 +8657,12 @@ emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef vary,
          emit_store_i32(t, addk(t, in_addr, (unsigned)t->fs_layer_off),
                         LLVMBuildLShr(t->b, vl, LLVMConstInt(t->i32, 16, false), "layer"));
    }
+
+   /* gl_PrimitiveID: the primitive's, as setup numbered it or the geometry
+    * stage wrote it. */
+   if (t->fs_primid_off >= 0)
+      emit_store_i32(t, addk(t, in_addr, (unsigned)t->fs_primid_off),
+                     emit_load_i32(t, addk(t, vary, (unsigned)offsetof(rast_vary_t, prim_id))));
 
    if (t->fs_pos_off >= 0) {
       LLVMValueRef slot = addk(t, in_addr, (unsigned)t->fs_pos_off);
@@ -9734,7 +10289,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
                     unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
                     uint8_t srgb_mask, const uint8_t *int_fmt, unsigned zfmt,
                     unsigned ms_flags, const struct vp_vs_fetch_key *vs_fetch,
-                    bool device_scratch)
+                    bool device_scratch, struct vp_gs_info *gs_info)
 {
    if (out_ir)
       *out_ir = NULL;
@@ -9784,6 +10339,11 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    t.ok    = true;
    t.is_vs = (nir->info.stage == MESA_SHADER_VERTEX);
    t.is_fs = (nir->info.stage == MESA_SHADER_FRAGMENT);
+   t.is_gs = (nir->info.stage == MESA_SHADER_GEOMETRY);
+   t.xfb_info = nir->xfb_info;
+   if (t.is_gs && !gs_info)
+      return false;
+   t.gs_info = t.is_gs ? gs_info : NULL;
    t.vs_fetch = t.is_vs ? vs_fetch : NULL;
    /* Per-unit SW routing (FS only). */
    t.sw_tex    = (t.is_fs && routing && routing->sw_tex);
@@ -10046,6 +10606,103 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       emit_stage_bda_table(&t, nir);
    }
 
+   /* Geometry-shader prologue: the output record layout, the thread's input
+    * primitive and invocation, and where its records and list entries go. */
+   if (t.is_gs) {
+      struct vp_gs_info *gi = gs_info;
+      vs_scan_outputs(&t, nir, &gi->layout);
+      LLVMValueRef bid  = emit_csr_read(&t, VX_CSR_CTA_BLOCK_ID_X, "bid");
+      LLVMValueRef bdim = emit_csr_read(&t, VX_CSR_CTA_BLOCK_DIM_X, "bdim");
+      LLVMValueRef tid  = emit_csr_read(&t, VX_CSR_CTA_THREAD_ID_X, "tid");
+      LLVMValueRef g = LLVMBuildAdd(t.b, LLVMBuildMul(t.b, bid, bdim, ""), tid, "gsthread");
+      #define GS_ARG(slot, name) \
+         LLVMBuildLoad2(t.b, t.i64, LLVMBuildGEP2(t.b, t.i64, t.arg, \
+            (LLVMValueRef[]){ LLVMConstInt(t.i32, (slot), false) }, 1, ""), name)
+      #define GS_ARG32(slot, name) LLVMBuildTrunc(t.b, GS_ARG(slot, name "64"), t.i32, name)
+      #define GS_ARGP(slot, name) \
+         (t.iptr == t.i64 ? GS_ARG(slot, name) : GS_ARG32(slot, name))
+      LLVMValueRef nthreads = GS_ARG32(VP_GS_ARG_THREADS, "gsthreads");
+      LLVMBasicBlockRef go_bb  = LLVMAppendBasicBlockInContext(t.ctx, fn, "gs_go");
+      LLVMBasicBlockRef end_bb = LLVMAppendBasicBlockInContext(t.ctx, fn, "gs_end");
+      LLVMBuildCondBr(t.b, LLVMBuildICmp(t.b, LLVMIntULT, g, nthreads, ""), go_bb, end_bb);
+      LLVMPositionBuilderAtEnd(t.b, end_bb);
+      LLVMBuildRetVoid(t.b);
+      LLVMPositionBuilderAtEnd(t.b, go_bb);
+      t.gs_thread = g;
+      LLVMValueRef ninv = LLVMConstInt(t.i32, gi->invocations, false);
+      t.gs_inv = gi->invocations > 1 ? LLVMBuildURem(t.b, g, ninv, "gsinv")
+                                     : LLVMConstInt(t.i32, 0, false);
+      LLVMValueRef p = gi->invocations > 1 ? LLVMBuildUDiv(t.b, g, ninv, "") : g;
+      p = LLVMBuildAdd(t.b, p, GS_ARG32(VP_GS_ARG_PRIM_BASE, "gsprimbase"), "gsprim");
+      /* gl_PrimitiveIDIn counts the input primitives of one instance. */
+      LLVMValueRef ip = GS_ARG32(VP_GS_ARG_INST_PRIMS, "gsinstprims");
+      LLVMValueRef ip0 = LLVMBuildICmp(t.b, LLVMIntEQ, ip, LLVMConstInt(t.i32, 0, false), "");
+      t.gs_prim_in = LLVMBuildSelect(t.b, ip0, p,
+         LLVMBuildURem(t.b, p, LLVMBuildSelect(t.b, ip0, LLVMConstInt(t.i32, 1, false), ip, ""),
+                       ""), "gsprimin");
+      t.gs_in_stride = GS_ARGP(VP_GS_ARG_VSTRIDE, "gsvstride");
+      t.gs_in_base = LLVMBuildAdd(t.b, GS_ARGP(VP_GS_ARG_VSREC, "gsvsrec"),
+         LLVMBuildMul(t.b, LLVMBuildMul(t.b, vp_to_iptr(&t, p),
+                                        vp_iptr_const(&t, gi->in_verts), ""),
+                      t.gs_in_stride, ""), "gsinbase");
+      LLVMValueRef inputs = GS_ARG(VP_GS_ARG_INPUTS, "gsinputs");
+      LLVMValueRef m16 = LLVMConstInt(t.i64, 0xffff, false);
+      LLVMValueRef in_off[3];
+      for (unsigned k = 0; k < 3; k++) {
+         LLVMValueRef f = LLVMBuildAnd(t.b, LLVMBuildLShr(t.b, inputs,
+                                       LLVMConstInt(t.i64, 16u * k, false), ""), m16, "");
+         in_off[k] = t.iptr == t.i64 ? f : LLVMBuildTrunc(t.b, f, t.i32, "");
+      }
+      t.gs_in_psize = in_off[0];
+      t.gs_in_clip  = in_off[1];
+      t.gs_in_cull  = in_off[2];
+      t.gs_rec0 = LLVMBuildMul(t.b, g,
+         LLVMConstInt(t.i32, gi->nregions * gi->max_vertices, false), "gsrec0");
+      t.gs_out_base = LLVMBuildAdd(t.b, GS_ARGP(VP_GS_ARG_OUT, "gsout"),
+         LLVMBuildMul(t.b, vp_to_iptr(&t, t.gs_rec0), vp_iptr_const(&t, t.out_stride), ""),
+         "gsoutbase");
+      const unsigned entries = gi->dynamic ? vp_gs_staged_regions(gi) * gi->max_prims
+                             : (gi->static_prims[0] > 0 ? (unsigned)gi->static_prims[0] : 0u);
+      t.gs_list = LLVMBuildAdd(t.b, GS_ARGP(VP_GS_ARG_LIST, "gslist"),
+         LLVMBuildMul(t.b, vp_to_iptr(&t, g),
+                      vp_iptr_const(&t, sizeof(pipe_list_entry_t) * entries), ""),
+         "gslistbase");
+      t.gs_counts = LLVMBuildAdd(t.b, GS_ARGP(VP_GS_ARG_COUNTS, "gscounts"),
+         LLVMBuildMul(t.b, vp_to_iptr(&t, g), vp_iptr_const(&t, 4u * gi->nregions), ""),
+         "gscountbase");
+      t.view_index = GS_ARG32(VP_GS_ARG_VIEW, "view");
+      t.gs_provoke_last = LLVMBuildICmp(t.b, LLVMIntNE, GS_ARG(VP_GS_ARG_PROVOKE, "provoke64"),
+                                        LLVMConstInt(t.i64, 0, false), "gsprovokelast");
+      {
+         /* The vertex being formed, in the entry block so every path sees one. */
+         LLVMBasicBlockRef cur = LLVMGetInsertBlock(t.b);
+         LLVMValueRef first = LLVMGetFirstInstruction(t.entry);
+         if (first)
+            LLVMPositionBuilderBefore(t.b, first);
+         else
+            LLVMPositionBuilderAtEnd(t.b, t.entry);
+         LLVMValueRef rec = LLVMBuildAlloca(t.b,
+            LLVMArrayType(t.i32, MAX2(t.out_stride / 4u, 1u)), "gsvertex");
+         LLVMSetAlignment(rec, 16);
+         LLVMPositionBuilderAtEnd(t.b, cur);
+         t.gs_cur = LLVMBuildPtrToInt(t.b, rec, t.iptr, "gscur");
+      }
+      t.gs_rec_base = GS_ARGP(VP_GS_ARG_OUT, "gsrecbase");
+      if (vs_scan_xfb(&t, nir, &gi->layout)) {
+         t.xfb_desc = GS_ARGP(VP_ARG_VS_XFB, "xfb");
+         /* With static counts the kernel commits the capture as it ends. */
+         if (!gi->dynamic)
+            t.vs_exit = LLVMAppendBasicBlockInContext(t.ctx, fn, "gs_exit");
+      }
+      LLVMValueRef d64 = GS_ARG(VP_ARG_DESC, "gsdesc64");
+      #undef GS_ARGP
+      #undef GS_ARG32
+      #undef GS_ARG
+      t.arg = LLVMBuildIntToPtr(t.b, d64, t.ptr, "gsdesc");
+      t.cbuf = t.arg;
+      emit_stage_bda_table(&t, nir);
+   }
+
    /* Fragment-shader prologue: assign varying/output slots. fs_main's
     * two ptr params are the per-pixel interpolated-varyings input and
     * the colour-output area; the wrapper (emit_fs_wrapper) fills them. */
@@ -10070,7 +10727,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    /* Compute-shader prologue: the workgroup's shared-memory base, read
     * once so load/store_shared can address it. CSR-read is i32; widen
     * to iptr so address arithmetic against it has matching widths. */
-   if (!t.is_vs && !t.is_fs) {
+   if (!t.is_vs && !t.is_fs && !t.is_gs) {
       t.lmem_base = vp_to_iptr(&t,
          emit_csr_read(&t, VX_CSR_CTA_LMEM_ADDR, "lmem"));
       /* Its constant buffers -- push constants and every descriptor set's blob
@@ -10098,7 +10755,10 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       emit_cfg(&t, impl, fn, LLVMGetInsertBlock(t.b));
       if (t.ok && t.vs_exit) {
          LLVMPositionBuilderAtEnd(t.b, t.vs_exit);
-         emit_vs_xfb(&t, fn, nir->xfb_info);
+         if (t.is_gs)
+            emit_gs_xfb_commit(&t, fn, nir->xfb_info);
+         else
+            emit_vs_xfb(&t, fn, nir->xfb_info);
          LLVMBuildRetVoid(t.b);
       }
 
@@ -10121,7 +10781,11 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
        * it by name (kernel_main -> "main"). The KMU launches __vx_cta_entry,
        * which brings up the C environment and dispatches to the kernel
        * address it reads from VX_CSR_CTA_ENTRY. */
-      emit_kernel_annotation(&t, kfn);
+      LLVMValueRef fns[2] = { kfn, NULL };
+      unsigned nfns = 1;
+      if (t.is_gs && t.gs_info->dynamic)
+         fns[nfns++] = emit_gs_post(&t);
+      emit_kernel_annotation(&t, fns, nfns);
    }
 
    char *err = NULL;
@@ -10130,7 +10794,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    if (ok) {
       vp_dbg("vortexpipe: vp_nir_to_llvm: translated %s shader to a "
              "Vortex kernel module",
-             t.is_vs ? "vertex" : t.is_fs ? "fragment" : "compute");
+             t.is_vs ? "vertex" : t.is_fs ? "fragment" : t.is_gs ? "geometry" : "compute");
       char *ir = LLVMPrintModuleToString(t.mod);
       if (getenv("VORTEXPIPE_DEBUG_IR"))
          fprintf(stderr, "=== vortexpipe: generated LLVM IR ===\n%s"
@@ -10169,7 +10833,7 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
 {
    return vp_nir_to_llvm_impl(nir, out_ir, out_vs, routing, samples, bgra_mask,
                               wide_mask, srgb_mask, int_fmt, zfmt, ms_flags, NULL,
-                              device_scratch);
+                              device_scratch, NULL);
 }
 
 bool
@@ -10178,7 +10842,45 @@ vp_nir_to_llvm_vs(struct nir_shader *nir, char **out_ir,
                   const struct vp_vs_fetch_key *fetch)
 {
    return vp_nir_to_llvm_impl(nir, out_ir, out_vs, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
-                              0, fetch, false);
+                              0, fetch, false, NULL);
+}
+
+static unsigned
+vp_gs_prim_verts(unsigned prim)
+{
+   return prim == MESA_PRIM_POINTS ? 1u
+        : (prim == MESA_PRIM_LINES || prim == MESA_PRIM_LINE_STRIP) ? 2u : 3u;
+}
+
+bool
+vp_nir_to_llvm_gs(struct nir_shader *nir, char **out_ir, struct vp_gs_info *info)
+{
+   memset(info, 0, sizeof *info);
+   if (!nir || nir->info.stage != MESA_SHADER_GEOMETRY)
+      return false;
+   info->in_prim      = nir->info.gs.input_primitive;
+   info->in_verts     = nir->info.gs.vertices_in;
+   info->out_prim     = nir->info.gs.output_primitive;
+   info->out_verts    = vp_gs_prim_verts(info->out_prim);
+   info->max_vertices = nir->info.gs.vertices_out;
+   info->invocations  = MAX2(nir->info.gs.invocations, 1u);
+   info->stream_mask  = nir->info.gs.active_stream_mask;
+   info->nregions     = MAX2(util_bitcount(info->stream_mask), 1u);
+   info->max_prims    = info->max_vertices >= info->out_verts
+                      ? info->max_vertices - (info->out_verts - 1u) : 0u;
+   int vtx[4], prm[4], dec[4];
+   nir_gs_count_vertices_and_primitives(nir, vtx, prm, dec, 4);
+   for (unsigned s = 0; s < 4; s++) {
+      info->static_prims[s] = (info->stream_mask & (1u << s)) ? dec[s] : 0;
+      if (info->static_prims[s] < 0)
+         info->dynamic = true;
+   }
+   if (!info->in_verts || !info->max_vertices) {
+      mesa_logw("vortexpipe: geometry shader with no input or output vertices");
+      return false;
+   }
+   return vp_nir_to_llvm_impl(nir, out_ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
+                              0, NULL, false, info);
 }
 
 void

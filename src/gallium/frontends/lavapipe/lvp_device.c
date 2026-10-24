@@ -761,9 +761,8 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
     * lavapipe inherits llvmpipe's advertised feature set, but llvmpipe
     * implements a number of optional Vulkan features purely in CPU
     * software that the Vortex on-device graphics pipeline does NOT
-    * implement. vp_raster is a fixed VS -> raster -> FS SIMT pipeline: it
-    * has no geometry/tessellation/mesh/task stages, and transform feedback
-    * has vertex stream 0 only. Advertising the missing stages and streams as
+    * implement. vp_raster is a VS -> GS -> raster -> FS SIMT pipeline: it
+    * has no tessellation/mesh/task stages. Advertising the missing stages as
     * supported is dishonest -- an app (or the eventual dEQP-VK CTS run) that
     * enables one would silently drop to an llvmpipe CPU fallback rather than
     * run on Vortex, defeating the point of the device.
@@ -786,23 +785,14 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
       const char *dev_name =
          pdevice->pscreen->get_name(pdevice->pscreen);
       if (dev_name && !strncmp(dev_name, "vortexpipe", 10)) {
-         /* No geometry or tessellation stages in the vp_raster pipeline. */
-         features->geometryShader              = false;
+         /* No tessellation stages in the vp_raster pipeline. */
          features->tessellationShader          = false;
-         features->multiviewGeometryShader     = false;
          features->multiviewTessellationShader = false;
          /* No mesh / task pipeline on device. */
          features->taskShader                  = false;
          features->meshShader                  = false;
          features->meshShaderQueries           = false;
          features->multiviewMeshShader         = false;
-         /* Transform feedback captures vertex stream 0, from the vertex
-          * shader; the other streams come from a geometry shader. */
-         features->geometryStreams             = false;
-         /* A non-zero vertex stream is produced only by a geometry shader,
-          * which the device does not have, so the query can never be asked
-          * about one. The stream-0 query still works. */
-         features->primitivesGeneratedQueryWithNonZeroStreams = false;
          /* 64-bit integer atomics are the device's .D atomics: native on a
           * 64-bit device, register pairs (the AMO64 extension) on a 32-bit
           * one, with compare-and-swap as amocas.d. The screen reports whether

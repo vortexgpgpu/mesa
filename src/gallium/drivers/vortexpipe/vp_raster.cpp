@@ -22,6 +22,8 @@
 #include "vp_launch.h"           /* struct vp_vertex_input (folded-in VS stage) */
 #include "vp_compile.h"          /* VP_STARTUP_VS link base */
 
+#include <array>
+#include <deque>
 #include <vector>
 #include <new>
 #include <stdio.h>
@@ -83,15 +85,17 @@ static_assert(offsetof(vortex::graphics::rast_prim_t, attribs.z) == 44 &&
               offsetof(vortex::graphics::rast_prim_t, attribs.w1) == 152 &&
               offsetof(vortex::graphics::rast_prim_t, facing) == 212,
               "rast_prim_t plane offsets moved");
-static_assert(offsetof(struct vp_xfb_draw, base) == VP_XFB_BASE &&
-              offsetof(struct vp_xfb_draw, size) == VP_XFB_SIZE &&
-              offsetof(struct vp_xfb_draw, off_rd) == VP_XFB_OFF_RD &&
-              offsetof(struct vp_xfb_draw, off_wr) == VP_XFB_OFF_WR &&
-              offsetof(struct vp_xfb_draw, query_block) == VP_XFB_QUERY &&
-              offsetof(struct vp_xfb_draw, prims) == VP_XFB_PRIMS &&
-              offsetof(struct vp_xfb_draw, per) == VP_XFB_PER &&
-              offsetof(struct vp_xfb_draw, mask) == VP_XFB_MASK,
-              "the vertex kernel reads struct vp_xfb_draw at these offsets");
+static_assert(offsetof(gfx_xfb_desc_t, base) == VP_XFB_BASE &&
+              offsetof(gfx_xfb_desc_t, size) == VP_XFB_SIZE &&
+              offsetof(gfx_xfb_desc_t, off_rd) == VP_XFB_OFF_RD &&
+              offsetof(gfx_xfb_desc_t, off_wr) == VP_XFB_OFF_WR &&
+              offsetof(gfx_xfb_desc_t, query_block) == VP_XFB_QUERY &&
+              offsetof(gfx_xfb_desc_t, prims) == VP_XFB_PRIMS &&
+              offsetof(gfx_xfb_desc_t, per) == VP_XFB_PER &&
+              offsetof(gfx_xfb_desc_t, mask) == VP_XFB_MASK &&
+              offsetof(gfx_xfb_desc_t, stream_prims) == VP_XFB_STREAM_PRIMS &&
+              offsetof(gfx_xfb_desc_t, group) == VP_XFB_GROUP,
+              "the capturing kernels read gfx_xfb_desc_t at these offsets");
 static_assert(VP_RAST_PRIM_STRIDE == sizeof(vortex::graphics::rast_prim_t),
               "RASTER primitive stride must be the whole rast_prim_t record");
 
@@ -181,7 +185,7 @@ vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev, const struct vp_tex_pa
 /* One entry per row of the layout table in vp_raster_pool_ensure. Named because
  * the table and the array have to agree and a bare literal in two places is one
  * edit away from silently truncating the pool. */
-#define VP_RASTER_POOL_BUFS 18
+#define VP_RASTER_POOL_BUFS 16
 
 struct vp_raster_pool {
    vx_buffer_h bufs[VP_RASTER_POOL_BUFS];
@@ -193,7 +197,7 @@ struct vp_raster_pool {
    /* The device's shared front end (vp_frontend_get); borrowed, not owned. */
    vx_module_h fe_module;
    vx_kernel_h k_setup, k_binning, k_resolve, k_blit, k_blit_raw, k_clear, k_texel_copy,
-               k_tex_pack;
+               k_tex_pack, k_scan;
    /* SW sampler / output-merger: small resident descriptors the FS reads
     * (tex via arg[1], om via arg[2]) when the unit is routed to software;
     * created once, rewritten per draw. */
@@ -209,7 +213,7 @@ struct vp_raster_pool {
    /* Its per-viewport depth bounds (vp_zbounds[SETUP_MAX_VIEWPORTS]). */
    vx_buffer_h ztab_buf;
    uint64_t    ztab_dev;
-   /* A capturing draw's struct vp_xfb_draw. */
+   /* A capturing draw's gfx_xfb_desc_t. */
    vx_buffer_h xfb_buf;
    uint64_t    xfb_dev;
 };
@@ -243,11 +247,11 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
  * eviction: it stays resident until the device goes away. */
 enum vp_frontend_kernel {
    VP_FE_SETUP, VP_FE_BINNING, VP_FE_RESOLVE, VP_FE_BLIT, VP_FE_BLIT_RAW, VP_FE_CLEAR,
-   VP_FE_TEXEL_COPY, VP_FE_TEX_PACK, VP_FE_COUNT,
+   VP_FE_TEXEL_COPY, VP_FE_TEX_PACK, VP_FE_SCAN, VP_FE_COUNT,
 };
 static const char *const vp_frontend_kernels[VP_FE_COUNT] = {
    "setup_k", "binning_k", "msaa_resolve_k", "blit_k", "blit_raw_k", "clear_k",
-   "texel_copy_k", "tex_pack_k",
+   "texel_copy_k", "tex_pack_k", "scan_k",
 };
 struct vp_frontend {
    vx_device_h dev;
@@ -333,6 +337,7 @@ vp_pool_module(vx_device_h dev, struct vp_raster_pool *pool)
    pool->k_clear      = f.k[VP_FE_CLEAR];
    pool->k_texel_copy = f.k[VP_FE_TEXEL_COPY];
    pool->k_tex_pack   = f.k[VP_FE_TEX_PACK];
+   pool->k_scan       = f.k[VP_FE_SCAN];
    pool->fe_module    = f.module;
    return true;
 }
@@ -366,8 +371,6 @@ vp_pool_ensure(vx_device_h dev, struct vp_raster_pool *pool,
    const uint32_t RWP = VX_MEM_READ | VX_MEM_WRITE | VX_MEM_PHYS;   /* RASTER-read */
    pipe_arg_t &a = pool->addr;
    struct { uint64_t bytes; uint64_t *addr; uint32_t flags; } spec[] = {
-      { (uint64_t)P_max * PRIM_SZ,                 &a.slot_prim_addr, W   },
-      { (uint64_t)P_max * BBOX_SZ,                 &a.slot_bbox_addr, W   },
       { (uint64_t)NT * 4,                          &a.keep_addr,      W   },
       { (uint64_t)(NT + 1) * 4,                    &a.offset_addr,    W   },
       { (uint64_t)T * 4,                           &a.tsum_addr,      W   },
@@ -819,6 +822,345 @@ vp_omstate_fill(gfx_sw_omstate_t *st, const struct vp_om_params *om,
    st->depth_format = om->depth_format;
 }
 
+/* A device draw stage's resident descriptor-table set: the table and every
+ * buffer behind it that the draw owns. */
+struct vp_stage_bufs {
+   /* The table itself, kept until the queue has drained: the upload reads it
+    * when the queue runs. */
+   uint64_t    table[VP_DESC_TABLE_SLOTS];
+   vx_buffer_h desc_buf;
+   vx_buffer_h cbuf_bufs[GFX_FS_DESC_SLOTS];
+   vx_buffer_h heap_bufs[GFX_FS_DESC_SLOTS];
+   void       *heap_stage[GFX_FS_DESC_SLOTS];
+   vx_buffer_h res_bufs[VP_MAX_DESCS];       /* borrowed from the screen */
+   uint8_t    *desc_stage[GFX_FS_DESC_SLOTS];
+   vx_buffer_h pair_buf;
+   vx_buffer_h partner_buf;
+   void       *partner_stage;
+};
+
+static void
+vp_stage_bufs_release(struct vp_stage_bufs *sb)
+{
+   if (sb->desc_buf) vx_buffer_release(sb->desc_buf);
+   for (vx_buffer_h b : sb->cbuf_bufs)
+      if (b) vx_buffer_release(b);
+   for (vx_buffer_h b : sb->heap_bufs)
+      if (b) vx_buffer_release(b);
+   for (void *h : sb->heap_stage)
+      free(h);
+   for (uint8_t *st : sb->desc_stage)
+      free(st);
+   if (sb->pair_buf) vx_buffer_release(sb->pair_buf);
+   if (sb->partner_buf) vx_buffer_release(sb->partner_buf);
+   free(sb->partner_stage);
+}
+
+/* A descriptor the draw's shaders write, brought home after the draw. */
+struct vp_writeback {
+   vx_buffer_h buf;
+   uint64_t    host;
+   uint32_t    off;
+   uint32_t    size;
+};
+
+/* A range the draw's shaders may store to, imported or not: copies built from
+ * its bytes go stale with the draw. */
+struct vp_written {
+   uint64_t host;
+   uint32_t size;
+};
+
+#define VP_STAGE_CHECK(call, what)                                      \
+   do {                                                                 \
+      vx_result_t _r = (call);                                          \
+      if (_r != VX_SUCCESS) {                                           \
+         mesa_loge("vortexpipe: raster: %s failed (%s)", (what),        \
+                   vx_result_string(_r));                               \
+         return false;                                                  \
+      }                                                                 \
+   } while (0)
+
+/* Build the resident descriptor table of a non-fragment draw stage -- its
+ * constant buffers uploaded, each UBO/SSBO/image/acceleration-structure
+ * descriptor relocated to the resource's device copy, then the
+ * i64[VP_DESC_TABLE_SLOTS] table of their device bases -- and return its device
+ * address in *out_dev. Such a stage overlays its own meanings on the arg-block
+ * slots compute uses for constant buffers, so it reaches them only through this
+ * table, handed to it in VP_ARG_DESC. Always built, zero-filled when the stage
+ * binds nothing, so its table reads never dereference a null pointer. */
+static bool
+vp_stage_table_build(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
+                     const struct vp_fs_consts *c, const struct vp_bda *bda,
+                     struct vp_as_ctx **asc, struct vp_writeback *wb, uint32_t *n_wb,
+                     uint32_t max_wb, struct vp_written *wr, uint32_t *n_wr,
+                     uint32_t max_wr, struct vp_stage_bufs *sb, uint64_t *out_dev)
+{
+   const uint32_t VP_JIT_BUF_PTR = 0u, VP_JIT_BUF_SIZE = 8u;
+   const uint32_t VP_JIT_IMG_BASE = 0u;
+   uint64_t *table = sb->table;
+   table[VP_DESC_SLOT_BDA] = c && c->uses_addr_table ? bda->dev_addr : 0;
+   if (c && !vp_tex_partners_upload(dev, q, &c->partners, &sb->partner_buf,
+                                    &sb->partner_stage, &table[VP_DESC_SLOT_PARTNER]))
+      return false;
+   if (c && c->num_pairs) {
+      const uint32_t pbytes = c->num_pairs * (uint32_t)sizeof(gfx_sw_texstate_t);
+      VP_STAGE_CHECK(vx_buffer_create(dev, pbytes, 0, &sb->pair_buf), "vx_buffer_create(tex pairs)");
+      VP_STAGE_CHECK(vx_buffer_address(sb->pair_buf, &table[VP_DESC_SLOT_TEXPAIR]),
+                     "vx_buffer_address(tex pairs)");
+      VP_STAGE_CHECK(vx_enqueue_write(q, sb->pair_buf, 0, c->pairs, pbytes, 0, NULL, NULL),
+                     "vx_enqueue_write(tex pairs)");
+   }
+   for (uint32_t i = 0; c && i < GFX_FS_DESC_SLOTS; i++) {
+      if (!c->data[i] || !c->size[i])
+         continue;
+      const void *upload = c->data[i];
+      bool has_desc = false;
+      for (uint32_t d = 0; d < c->num_descs && d < VP_MAX_DESCS; d++)
+         if ((c->descs[d].kind == VP_DESC_BUFFER ||
+              c->descs[d].kind == VP_DESC_IMAGE ||
+              c->descs[d].kind == VP_DESC_AS) &&
+             c->descs[d].cbuf_index == i) { has_desc = true; break; }
+      if (has_desc) {
+         sb->desc_stage[i] = (uint8_t *)malloc(c->size[i]);
+         if (!sb->desc_stage[i]) { mesa_loge("vortexpipe: raster: stage desc OOM"); return false; }
+         memcpy(sb->desc_stage[i], c->data[i], c->size[i]);
+         for (uint32_t d = 0; d < c->num_descs && d < VP_MAX_DESCS; d++) {
+            if (c->descs[d].cbuf_index != i)
+               continue;
+            if (c->descs[d].kind == VP_DESC_AS) {
+               /* Acceleration structure, as the fragment stage relocates it:
+                * the relocation is the structure's own, not the stage's, so
+                * every stage shares the one context and a structure bound to
+                * several is brought across once. */
+               const uint32_t aoff = c->descs[d].offset;
+               if (aoff + 8u > c->size[i]) {
+                  continue;
+               }
+               uint8_t *slot = sb->desc_stage[i] + aoff;
+               uint64_t tlas_host = 0;
+               memcpy(&tlas_host, slot, sizeof tlas_host);
+               if (!tlas_host) {
+                  continue;
+               }
+               if (!*asc) {
+                  *asc = vp_as_begin(dev, q, vp_screen_has_rtu(screen));
+                  if (!*asc) {
+                     mesa_loge("vortexpipe: raster: no acceleration-structure context");
+                     return false;
+                  }
+               }
+               const uint64_t tlas_dev = vp_as_relocate(*asc, tlas_host);
+               if (!vp_as_ok(*asc)) {
+                  mesa_loge("vortexpipe: raster: acceleration-structure copy failed");
+                  return false;
+               }
+               memcpy(slot, &tlas_dev, sizeof tlas_dev);
+               continue;
+            }
+            if (c->descs[d].kind == VP_DESC_IMAGE) {
+               /* Storage image, as the fragment stage relocates it: resident,
+                * so a store through this descriptor lands in the one device
+                * copy of its bytes that every other path -- the other stages,
+                * the translation table -- reads and brings home. */
+               const uint32_t ioff = c->descs[d].offset;
+               if (ioff + sizeof(struct lp_descriptor) > c->size[i]) {
+                  continue;
+               }
+               uint8_t *slot = sb->desc_stage[i] + ioff;
+               uint64_t img_host = 0;
+               memcpy(&img_host, slot + VP_JIT_IMG_BASE, sizeof img_host);
+               const uint32_t isize = vp_desc_image_bytes(slot);
+               if (!img_host || !isize) {
+                  continue;
+               }
+               vp_desc_image_stamp_format(slot);
+               uint32_t ires_off = 0;
+               uint64_t idev = vp_screen_resident_addr(screen,
+                                                       (const void *)(uintptr_t)img_host,
+                                                       isize, &sb->res_bufs[d],
+                                                       &ires_off);
+               if (!idev) {
+                  mesa_loge("vortexpipe: raster: no device memory for a stage image");
+                  return false;
+               }
+               if (!vp_screen_resident_upload(screen, q,
+                                              (const void *)(uintptr_t)img_host, isize))
+                  return false;
+               memcpy(slot + VP_JIT_IMG_BASE, &idev, sizeof idev);
+               if (c->descs[d].writable && *n_wr < max_wr) {
+                  wr[*n_wr].host = img_host;
+                  wr[*n_wr].size = isize;
+                  (*n_wr)++;
+               }
+               if (c->descs[d].writable && *n_wb < max_wb &&
+                   !vp_screen_resident_shared(screen, (const void *)(uintptr_t)img_host, isize)) {
+                  wb[*n_wb].buf  = sb->res_bufs[d];
+                  wb[*n_wb].host = img_host;
+                  wb[*n_wb].off  = ires_off;
+                  wb[*n_wb].size = isize;
+                  (*n_wb)++;
+               }
+               continue;
+            }
+            if (c->descs[d].kind != VP_DESC_BUFFER) {
+               continue;
+            }
+            uint32_t off = c->descs[d].offset;
+            if (off + VP_JIT_BUF_SIZE + 4u > c->size[i])
+               continue;
+            uint64_t host_ptr = 0; uint32_t num_elems = 0;
+            memcpy(&host_ptr,  sb->desc_stage[i] + off + VP_JIT_BUF_PTR,  sizeof host_ptr);
+            memcpy(&num_elems, sb->desc_stage[i] + off + VP_JIT_BUF_SIZE, sizeof num_elems);
+            uint32_t rsz = num_elems * (c->descs[d].elem_bytes
+                                        ? c->descs[d].elem_bytes : 1u);
+            if (!host_ptr || !rsz)
+               continue;
+            /* Resident, as the fragment stage's; the handle is borrowed. */
+            uint32_t res_off = 0;
+            uint64_t res_dev = vp_screen_resident_addr(screen,
+                                                       (const void *)(uintptr_t)host_ptr,
+                                                       rsz, &sb->res_bufs[d], &res_off);
+            if (!res_dev) {
+               mesa_loge("vortexpipe: raster: no device memory for a stage resource");
+               return false;
+            }
+            if (!vp_screen_resident_upload(screen, q, (const void *)(uintptr_t)host_ptr, rsz))
+               return false;
+            memcpy(sb->desc_stage[i] + off + VP_JIT_BUF_PTR, &res_dev, sizeof res_dev);
+            if (c->descs[d].writable && *n_wr < max_wr) {
+               wr[*n_wr].host = host_ptr;
+               wr[*n_wr].size = rsz;
+               (*n_wr)++;
+            }
+            if (c->descs[d].writable && *n_wb < max_wb &&
+                !vp_screen_resident_shared(screen, (const void *)(uintptr_t)host_ptr, rsz)) {
+               wb[*n_wb].buf  = sb->res_bufs[d];
+               wb[*n_wb].host = host_ptr;
+               wb[*n_wb].off  = res_off;
+               wb[*n_wb].size = rsz;
+               (*n_wb)++;
+            }
+         }
+         upload = sb->desc_stage[i];
+      }
+      VP_STAGE_CHECK(vx_buffer_create(dev, c->size[i], 0, &sb->cbuf_bufs[i]),
+                     "vx_buffer_create(stage cbuf)");
+      uint64_t cb_dev = 0;
+      VP_STAGE_CHECK(vx_buffer_address(sb->cbuf_bufs[i], &cb_dev),
+                     "vx_buffer_address(stage cbuf)");
+      VP_STAGE_CHECK(vx_enqueue_write(q, sb->cbuf_bufs[i], 0, upload, c->size[i], 0, NULL, NULL),
+                     "vx_enqueue_write(stage cbuf)");
+      if (!vp_desc_sideband_upload(dev, q, &c->heap[i], c->size[i],
+                                   &sb->heap_bufs[i], &sb->heap_stage[i],
+                                   &table[VP_DESC_SLOT_SIDEBAND + i]))
+         return false;
+      table[i] = cb_dev;
+   }
+   VP_STAGE_CHECK(vx_buffer_create(dev, sizeof(sb->table), 0, &sb->desc_buf),
+                  "vx_buffer_create(stage desc)");
+   VP_STAGE_CHECK(vx_buffer_address(sb->desc_buf, out_dev), "vx_buffer_address(stage desc)");
+   VP_STAGE_CHECK(vx_enqueue_write(q, sb->desc_buf, 0, table, sizeof(sb->table), 0, NULL, NULL),
+                  "vx_enqueue_write(stage desc)");
+   return true;
+}
+
+#undef VP_STAGE_CHECK
+
+/* The memory one batch of geometry threads may hold: its records, lists and
+ * counts. A draw with more input primitives runs as several batches, each
+ * drained through the front end before the next one's geometry kernel. */
+#define VP_GS_BATCH_BYTES (32u << 20)
+
+/* The bytes one geometry thread needs: its output records, then its list
+ * entries -- staged and dense when its counts are not static -- and counts. */
+static uint64_t
+vp_gs_thread_bytes(const struct vp_gs_info *gi, uint32_t stride)
+{
+   const uint64_t rec = (uint64_t)gi->nregions * gi->max_vertices * stride;
+   if (gi->dynamic)
+      return rec + (vp_gs_staged_regions(gi) + 1u) * gi->max_prims * sizeof(pipe_list_entry_t) +
+             8u * gi->nregions;
+   return rec + (uint64_t)MAX2(gi->static_prims[0], 0) * sizeof(pipe_list_entry_t);
+}
+
+extern "C" bool
+vp_gs_batch_fits(const struct vp_gs_info *gi, uint32_t stride)
+{
+   return vp_gs_thread_bytes(gi, stride) * gi->invocations <= VP_GS_BATCH_BYTES;
+}
+
+/* Threads per batch: whole input primitives (every invocation of each). */
+static uint32_t
+vp_gs_batch_threads(const struct vp_gs_info *gi, uint32_t stride)
+{
+   const uint64_t per_prim = vp_gs_thread_bytes(gi, stride) * gi->invocations;
+   const uint64_t prims = MAX2(VP_GS_BATCH_BYTES / MAX2(per_prim, (uint64_t)1), (uint64_t)1);
+   return (uint32_t)MIN2(prims * gi->invocations, (uint64_t)UINT32_MAX / 2u);
+}
+
+extern "C" uint32_t
+vp_gs_batches(const struct vp_gs_info *gi, uint32_t stride, uint32_t in_prims)
+{
+   const uint32_t in_batch = MAX2(vp_gs_batch_threads(gi, stride) / gi->invocations, 1u);
+   return (in_prims + in_batch - 1u) / in_batch;
+}
+
+/* Where the ordering of a batch whose counts are not static keeps its parts,
+ * as byte offsets in one buffer. */
+struct vp_gs_scan_layout {
+   uint64_t staged;    /* pipe_list_entry_t[batch * max_prims]: each thread's own */
+   uint64_t counts;    /* uint32[batch * nregions] */
+   uint64_t offsets;   /* uint32[batch * nregions]: their exclusive scan */
+   uint64_t part;      /* uint32[G * nregions] */
+   uint64_t totals;    /* uint32[nregions]: primitives per region */
+   uint64_t scratch;   /* uint32[G * 2 * T] */
+   uint64_t dense;     /* pipe_list_entry_t[batch * max_prims]: in thread order */
+   uint64_t bytes;
+};
+
+static struct vp_gs_scan_layout
+vp_gs_scan_layout_make(const struct vp_gs_info *gi, uint32_t batch, uint32_t G, uint32_t T)
+{
+   struct vp_gs_scan_layout l = {};
+   const uint64_t list = (uint64_t)batch * gi->max_prims * sizeof(pipe_list_entry_t);
+   const uint64_t cnt = (uint64_t)batch * gi->nregions * 4u;
+   uint64_t at = 0;
+   l.staged  = at; at += list * vp_gs_staged_regions(gi);
+   l.counts  = at; at += cnt;
+   l.offsets = at; at += cnt;
+   l.part    = at; at += (uint64_t)G * gi->nregions * 4u;
+   l.totals  = at; at += 4u * PIPE_SCAN_MAX_LANES;
+   l.scratch = at; at += (uint64_t)G * 2u * T * 4u;
+   l.dense   = (at + 15u) & ~(uint64_t)15u;
+   l.bytes   = l.dense + list + 16u;
+   return l;
+}
+
+/* The query counters a batch's scan adds its totals to: every emitted
+ * primitive to the geometry primitives, and each stream's to its generated
+ * primitives -- stream 0's, which are rasterized, also to the clipper's. */
+static void
+vp_gs_scan_queries(const struct vp_gs_info *gi, uint64_t query_block, pipe_scan_arg_t *sa)
+{
+   sa->query_addr = query_block;
+   sa->query_sum = GFX_QC_GS_PRIMITIVES;
+   for (unsigned q = 0; q < 3; q++)
+      sa->query_lane[q] = ~0u;
+   unsigned lane = 0;
+   for (unsigned st = 0; st < 4; st++) {
+      if (!(gi->stream_mask & (1u << st)))
+         continue;
+      const unsigned sh = 8u * lane++;
+      const uint32_t gen = st == 0 ? GFX_QC_PRIMS_GENERATED : GFX_QC_STREAM(st, 0);
+      sa->query_lane[0] = (sa->query_lane[0] & ~(0xffu << sh)) | (gen << sh);
+      if (st == 0) {
+         sa->query_lane[1] = (sa->query_lane[1] & ~(0xffu << sh)) | (GFX_QC_CLIP_INVOCATIONS << sh);
+         sa->query_lane[2] = (sa->query_lane[2] & ~(0xffu << sh)) | (GFX_QC_CLIP_PRIMITIVES << sh);
+      }
+   }
+}
+
 extern "C" bool
 vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                struct vp_raster_pool *pool,
@@ -844,9 +1186,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                const struct vp_fs_consts *vs_consts,
                const struct vp_mrt_params *mrt,
                const struct vp_xfb_params *xfb,
+               const struct vp_gs_params *gs,
                const struct vp_dev_args *pred)
 {
-   const bool vs_only = fs_vxbin == NULL;
    /* A draw targeting >1 colour attachment exports once per attachment, and the
     * merger carries per-attachment state selected by the attachment index the
     * export address carries. Whether that is legal depends on depth/stencil
@@ -883,21 +1225,42 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    /* A polygon drawn as lines or points takes one primitive per edge or vertex
     * of each triangle, so its count is the vertex count. Primitives do not
     * cross instances: a partial one at the end of each is dropped. */
-   const uint32_t inst_prims = rs->prim_type == SETUP_PRIM_LINE ? verts_per_instance / 2
+   const uint32_t lper = rs->adjacency ? 4u : 2u, tper = rs->adjacency ? 6u : 3u;
+   const uint32_t inst_prims = rs->prim_type == SETUP_PRIM_LINE ? verts_per_instance / lper
                              : rs->prim_type == SETUP_PRIM_POINT ? verts_per_instance
-                             : rs->prim_type == SETUP_PRIM_POLYGON ? verts_per_instance / 3 * 3
-                             : verts_per_instance / 3;
-   const uint32_t num_tris = inst_prims * inst_count;
-   if (num_tris == 0) {
+                             : rs->prim_type == SETUP_PRIM_POLYGON ? verts_per_instance / tper * 3
+                             : verts_per_instance / tper;
+   /* With a geometry stage, setup reads the records the geometry kernel writes
+    * (rl) through its primitive list: every thread's static count of
+    * primitives on the rasterized stream, three per triangle drawn as lines or
+    * points. */
+   const struct vp_gs_info *gi = gs ? gs->info : NULL;
+   const struct vp_vs_layout *rl = gs ? &gi->layout : layout;
+   const uint32_t poly = rs->prim_type == SETUP_PRIM_POLYGON ? 3u : 1u;
+   const bool gs_dyn = gs && gi->dynamic;
+   /* Primitives each geometry thread puts on the rasterized stream (0):
+    * exactly, with static counts, or at most. */
+   const uint32_t gs_per = !gs || !(gi->stream_mask & 1u) ? 0u
+                         : gs_dyn ? gi->max_prims : (uint32_t)MAX2(gi->static_prims[0], 0);
+   const uint32_t gs_threads = gs ? gs->in_prims * gi->invocations : 0u;
+   /* Threads per batch: whole input primitives whose records, lists and counts
+    * fit VP_GS_BATCH_BYTES. */
+   const uint32_t gs_batch = gs ? vp_gs_batch_threads(gi, rl->stride) : 0u;
+   const uint64_t num_tris64 = !gs ? (uint64_t)inst_prims * inst_count
+                             : (uint64_t)gs_threads * gs_per * poly;
+   if (num_tris64 > UINT32_MAX) {
+      mesa_logw("vortexpipe: raster: draw makes more than 2^32 primitives");
+      return false;
+   }
+   const uint32_t num_tris = (uint32_t)num_tris64;
+   if (num_tris == 0 && !gs) {
       mesa_logw("vortexpipe: raster: draw has no complete primitive");
       return false;
    }
-   /* RASTER numbers a pass's records with a VX_RASTER_PID_BITS pid, at most
-    * GFX_RASTER_MAX_PRIMS of them, and a front-end pass of PIPE_PASS_MAX_PRIMS
-    * primitives stays within that. A larger draw runs as consecutive passes over
-    * its primitive ranges, in draw order. */
-   const uint32_t pass_tris  = MIN2(num_tris, (uint32_t)PIPE_PASS_MAX_PRIMS);
-   const uint32_t num_passes = (num_tris + PIPE_PASS_MAX_PRIMS - 1) / PIPE_PASS_MAX_PRIMS;
+   /* Nothing reaches the rasterizer without a fragment kernel, nor from a
+    * geometry stage that emits nothing to rasterize: the batch is then the
+    * shader stages alone, run for their side effects. */
+   const bool vs_only = fs_vxbin == NULL || num_tris == 0;
    if (!pool) {
       mesa_loge("vortexpipe: raster: no front-end pool");
       return false;
@@ -916,6 +1279,15 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    const uint32_t bin_rows = (height + BIN - 1) / BIN;
    const uint32_t num_bins = bin_cols * bin_rows;
    const uint32_t MS       = SETUP_MAX_SUB;
+   /* RASTER numbers a pass's records with a VX_RASTER_PID_BITS pid, at most
+    * GFX_RASTER_MAX_PRIMS of them, and a front-end pass of PIPE_PASS_MAX_PRIMS
+    * primitives stays within that. A larger draw runs as consecutive passes over
+    * its primitive ranges, in draw order; a polygon drawn as lines or points
+    * keeps a triangle's three primitives in one pass. */
+   const uint32_t pass_cap  = PIPE_PASS_MAX_PRIMS / poly * poly;
+   const uint32_t pass_tris = MIN2(gs ? (uint32_t)MIN2((uint64_t)gs_batch * gs_per * poly,
+                                                       (uint64_t)pass_cap)
+                                      : num_tris, pass_cap);
    const uint32_t P_max    = pass_tris * MS;         /* worst-case kept prims of a pass */
 
    /* keys[] holds one (bin,prim) entry per coarse 128 px bin a prim's bbox
@@ -938,6 +1310,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
     * (pool- / context-owned); only the per-draw VS-output + vertex-input
     * buffers are owned here. */
    vx_buffer_h vsbuf = NULL, tbuf = NULL, fabuf = NULL;
+   /* The geometry stage's records and primitive list. */
+   vx_buffer_h gsbuf = NULL, plbuf = NULL, scanbuf = NULL, gxbuf = NULL;
    /* Borrowed from the screen's residency table -- one per distinct vertex
     * buffer, resident for the resource's life rather than the draw's. */
    vx_buffer_h vbufs_dev[VP_MAX_VERTEX_ATTRIBS] = { NULL };
@@ -950,39 +1324,23 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    vx_buffer_h fs_heap_bufs[GFX_FS_DESC_SLOTS] = { NULL };  /* per-set bindless texture heap */
    void *fs_heap_stage[GFX_FS_DESC_SLOTS] = { NULL };     /* and its host staging */
    vx_buffer_h fs_pair_buf = NULL;                          /* separate texture/sampler pairs */
-   vx_buffer_h vs_pair_buf = NULL;
-   vx_buffer_h fs_partner_buf = NULL, vs_partner_buf = NULL; /* texture partner tables */
-   void *fs_partner_stage = NULL, *vs_partner_stage = NULL;
-   /* The same set for the vertex stage. The VS overlays its own meanings on
-    * arg-block slots 0-4, so it reaches its constant buffers only through its
-    * own table, handed to it in VP_ARG_DESC. */
-   vx_buffer_h vs_desc_buf = NULL;
-   vx_buffer_h vs_cbuf_bufs[GFX_FS_DESC_SLOTS] = { NULL };
-   vx_buffer_h vs_heap_bufs[GFX_FS_DESC_SLOTS] = { NULL };  /* per-set bindless texture heap */
-   void *vs_heap_stage[GFX_FS_DESC_SLOTS] = { NULL };     /* and its host staging */
-   vx_buffer_h vs_res_bufs[VP_MAX_DESCS] = { NULL };  /* borrowed from the screen */
-   uint8_t    *vs_desc_stage[GFX_FS_DESC_SLOTS] = { NULL };
+   vx_buffer_h fs_partner_buf = NULL;                       /* texture partner tables */
+   void *fs_partner_stage = NULL;
+   /* The same set for the vertex and geometry stages (vp_stage_table_build). */
+   struct vp_stage_bufs vs_bufs = {}, gs_bufs = {};
    vx_buffer_h mrtbuf = NULL;                          /* gfx_sw_omcolor_t[] */
 
    /* Descriptors the shaders write. A store executes against the device copy of
     * the resource, so without a copy back into the host backing the write is
-    * real on device and invisible to the application. Both stages can carry
-    * one, hence room for both stages' descriptor sets, and for the transform
+    * real on device and invisible to the application. Every stage can carry
+    * one, hence room for each stage's descriptor sets, and for the transform
     * feedback buffers. */
-   struct {
-      vx_buffer_h buf;
-      uint64_t    host;
-      uint32_t    off;
-      uint32_t    size;
-   } wb[2 * VP_MAX_DESCS + 4];
+   struct vp_writeback wb[3 * VP_MAX_DESCS + 4];
    uint32_t n_wb = 0;
-   /* Every range either stage may store to, imported or not, and the four
+   /* Every range a stage may store to, imported or not, and the four
     * transform-feedback ranges: copies built from those bytes go stale with
     * the draw. */
-   struct {
-      uint64_t host;
-      uint32_t size;
-   } wr[2 * VP_MAX_DESCS + 4];
+   struct vp_written wr[3 * VP_MAX_DESCS + 4];
    uint32_t n_wr = 0;
 
    /* Acceleration structures the shaders reach, brought across on first use and
@@ -995,7 +1353,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
 
    /* kernels resolved from the residency caches below (the modules persist
     * across draws — caller-owned VS/FS slots + the pool's front end). */
-   vx_kernel_h k_vs = NULL, kbuf = NULL, k_setup = NULL,
+   vx_kernel_h k_vs = NULL, k_gs = NULL, k_gs_post = NULL, kbuf = NULL, k_setup = NULL,
                k_binning = NULL;
 
    {
@@ -1025,6 +1383,20 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                   "vx_module_get_kernel(vs)");
       }
       k_vs = *vs_kernel_io;
+
+      if (gs && *gs->module_io == NULL) {
+         VP_CHECK(vx_module_load_bytes(dev, gs->vxbin, gs->vxbin_size, gs->module_io),
+                  "vx_module_load_bytes(gs)");
+         VP_CHECK(vx_module_get_kernel(*gs->module_io, "main", gs->kernel_io),
+                  "vx_module_get_kernel(gs)");
+         if (gs->info->dynamic)
+            VP_CHECK(vx_module_get_kernel(*gs->module_io, "gs_post", gs->post_io),
+                     "vx_module_get_kernel(gs_post)");
+      }
+      k_gs = gs ? *gs->kernel_io : NULL;
+      k_gs_post = gs_dyn ? *gs->post_io : NULL;
+      if (gs_dyn && !vp_pool_module(dev, pool))
+         goto done;
 
       if (!vs_only) {
          if (!vp_pool_module(dev, pool))
@@ -1076,6 +1448,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          goto done;
       }
       pipe_arg_t arg = pool->addr;               /* device addresses */
+      arg.slot_prim_addr = arg.slot_bbox_addr = 0;
       arg.stage      = 0;
       arg.width      = width;
       arg.height     = height;
@@ -1113,31 +1486,61 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       }
       arg.vp_table_addr = pool->vptab_dev;
       arg.vp_count  = vp_count;
-      arg.vpi_off   = vp_count > 1 && layout->vpi_off > 0 ? (uint32_t)layout->vpi_off : 0u;
-      arg.layer_off = layout->layer_off > 0 ? (uint32_t)layout->layer_off : 0u;
+      arg.vpi_off   = vp_count > 1 && rl->vpi_off > 0 ? (uint32_t)rl->vpi_off : 0u;
+      arg.layer_off = rl->layer_off > 0 ? (uint32_t)rl->layer_off : 0u;
       arg.layer_max = vps->layer_max;
       arg.depth_bias  = rs->depth_bias;
       arg.near_clip_off = rs->near_clip_off ? 1u : 0u;
-      arg.cull_dist   = layout->cull_count
-                      ? SETUP_CULL_DIST_PACK(layout->cull_off, layout->cull_count) : 0u;
+      arg.cull_dist   = rl->cull_count
+                      ? SETUP_CULL_DIST_PACK(rl->cull_off, rl->cull_count) : 0u;
       arg.prim_type    = rs->prim_type;
       arg.line_mode    = rs->line_mode;
       arg.poly_front   = rs->poly_front;
       arg.poly_back    = rs->poly_back;
       arg.provoke_last = rs->provoke == 2u;
-      arg.psize_off    = layout->psize_off > 0 ? (uint32_t)layout->psize_off : 0u;
+      arg.psize_off    = rl->psize_off > 0 ? (uint32_t)rl->psize_off : 0u;
       arg.line_width   = rs->line_width;
       arg.point_size   = rs->point_size;
       arg.point_size_max = rs->point_size_max;
       arg.stipple_strip = rs->stipple_strip ? 1u : 0u;
       arg.strip_head_addr = rs->strip_heads;
-      arg.inst_prims   = inst_count > 1 ? inst_prims : 0u;
-      arg.inst_verts   = inst_count > 1 ? verts_per_instance : 0u;
+      arg.inst_prims   = inst_count > 1 && !gs ? inst_prims : 0u;
+      arg.inst_verts   = inst_count > 1 && !gs ? verts_per_instance : 0u;
 
-      /* Setup reads positions straight from the resident VS records; the
-       * fragment stage interpolates its inputs out of the same records. */
-      arg.vsrec_addr = vs_out_dev;
-      arg.vstride    = layout->stride;
+      /* The geometry stage's records and primitive list, which the batch
+       * produces ahead of setup. */
+      uint64_t gs_out_dev = 0, list_dev = 0, scan_dev = 0;
+      struct vp_gs_scan_layout gsl = {};
+      const uint32_t batch = MIN2(gs_batch, gs_threads);
+      if (gs) {
+         const uint64_t rec_bytes = (uint64_t)batch * gi->nregions * gi->max_vertices *
+                                    rl->stride;
+         VP_CHECK(vx_buffer_create(dev, rec_bytes ? rec_bytes : 1, 0, &gsbuf),
+                  "vx_buffer_create(gs records)");
+         VP_CHECK(vx_buffer_address(gsbuf, &gs_out_dev), "vx_buffer_address(gs records)");
+         const uint64_t list_bytes = (uint64_t)batch * gs_per * sizeof(pipe_list_entry_t);
+         VP_CHECK(vx_buffer_create(dev, list_bytes ? list_bytes : 1, 0, &plbuf),
+                  "vx_buffer_create(gs list)");
+         VP_CHECK(vx_buffer_address(plbuf, &list_dev), "vx_buffer_address(gs list)");
+         /* Counts not known until the shader has run are ordered on the device:
+          * staged lists, per-thread counts, their scan and the dense list. */
+         if (gs_dyn) {
+            gsl = vp_gs_scan_layout_make(gi, batch, G, T);
+            VP_CHECK(vx_buffer_create(dev, gsl.bytes, 0, &scanbuf), "vx_buffer_create(gs scan)");
+            VP_CHECK(vx_buffer_address(scanbuf, &scan_dev), "vx_buffer_address(gs scan)");
+         }
+      }
+
+      /* Setup reads positions straight from the resident records of the last
+       * stage before rasterization; the fragment stage interpolates its inputs
+       * out of the same records. */
+      arg.vsrec_addr = gs ? gs_out_dev : vs_out_dev;
+      arg.vstride    = rl->stride;
+      /* The list setup reads: the geometry kernel's own with static counts,
+       * the dense one gs_post fills otherwise. */
+      arg.prim_index_addr = !gs ? 0u : gs_dyn ? scan_dev + gsl.dense : list_dev;
+      arg.list_aux = gs && rl->primid_off >= 0 ? PIPE_LIST_AUX_PRIMID : PIPE_LIST_AUX_NONE;
+      arg.adjacency = !gs && rs->adjacency;
 
       /* Colour + depth are render-pass-resident (color_dev / depth_dev) and the
        * texture is residency-cached (tex_dev) — all owned + uploaded once by the
@@ -1154,8 +1557,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       uint64_t argblk[GFX_FS_ARG_COUNT] = { 0 };
       argblk[0] = prim_dev;
       argblk[GFX_FS_ARG_VARY]    = arg.vary_addr;
-      argblk[GFX_FS_ARG_VSREC]   = vs_out_dev;
-      argblk[GFX_FS_ARG_VSTRIDE] = layout->stride;
+      argblk[GFX_FS_ARG_VSREC]   = arg.vsrec_addr;
+      argblk[GFX_FS_ARG_VSTRIDE] = rl->stride;
       argblk[GFX_FS_ARG_VIEW] = view_index;
       argblk[GFX_FS_ARG_ZKILL]   = GFX_FS_ZPAIR(rs->z.zkill_lo, rs->z.zkill_hi);
       argblk[GFX_FS_ARG_ZCLAMP]  = GFX_FS_ZPAIR(rs->z.zclamp_lo, rs->z.zclamp_hi);
@@ -1178,8 +1581,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                   "vx_enqueue_write(depth bounds)");
          argblk[GFX_FS_ARG_ZTABLE] = pool->ztab_dev;
       }
-      argblk[GFX_FS_ARG_CLIP]    = layout->clip_present
-                                 ? GFX_FS_CLIP_PACK(layout->clip_off, layout->clip_count) : 0u;
+      argblk[GFX_FS_ARG_CLIP]    = rl->clip_present
+                                 ? GFX_FS_CLIP_PACK(rl->clip_off, rl->clip_count) : 0u;
       argblk[GFX_FS_ARG_PROVOKE] = rs->provoke;
       argblk[GFX_FS_ARG_RAST] = rs->rast;
       argblk[GFX_FS_ARG_SMASK] = rs->sample_mask;
@@ -1531,7 +1934,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * vx_enqueue_draw (async uploads + submit-time arg copy). */
       uint32_t vs_attr_table[VP_ATTR_TABLE_WORDS] = { 0 };
       uint64_t vs_argblk[VP_ARG_SLOTS] = { 0 };
-      struct vp_xfb_draw xfb_draw = {};
+      gfx_xfb_desc_t xfb_draw = {};
+      /* The geometry stage's, one per batch, and where they live. */
+      std::vector<gfx_xfb_desc_t> gs_xfb;
+      uint64_t gx_dev = 0;
       vs_argblk[0] = vs_out_dev;
       if (vin && vin->num_attrs) {
          /* Upload each distinct vertex-buffer resource once; an attribute then
@@ -1594,177 +2000,34 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * dereference a null pointer. Slots 0-4 carry vertex meanings, so without
        * this table a VS UBO read resolves against the attribute table and a
        * push-constant read against the VS output buffer. */
-      uint64_t vs_desc_table[VP_DESC_TABLE_SLOTS] = { 0 };
-      vs_desc_table[VP_DESC_SLOT_BDA] = vs_consts && vs_consts->uses_addr_table ? bda.dev_addr : 0;
-      if (vs_consts && !vp_tex_partners_upload(dev, q, &vs_consts->partners, &vs_partner_buf,
-                                               &vs_partner_stage,
-                                               &vs_desc_table[VP_DESC_SLOT_PARTNER]))
-         goto done;
-      if (vs_consts && vs_consts->num_pairs) {
-         const uint32_t pbytes = vs_consts->num_pairs * (uint32_t)sizeof(gfx_sw_texstate_t);
-         VP_CHECK(vx_buffer_create(dev, pbytes, 0, &vs_pair_buf), "vx_buffer_create(vs tex pairs)");
-         VP_CHECK(vx_buffer_address(vs_pair_buf, &vs_desc_table[VP_DESC_SLOT_TEXPAIR]),
-                  "vx_buffer_address(vs tex pairs)");
-         VP_CHECK(vx_enqueue_write(q, vs_pair_buf, 0, vs_consts->pairs, pbytes, 0, NULL, NULL),
-                  "vx_enqueue_write(vs tex pairs)");
-      }
-      for (uint32_t i = 0; vs_consts && i < GFX_FS_DESC_SLOTS; i++) {
-         if (!vs_consts->data[i] || !vs_consts->size[i])
-            continue;
-         const void *upload = vs_consts->data[i];
-         bool has_desc = false;
-         for (uint32_t d = 0; d < vs_consts->num_descs && d < VP_MAX_DESCS; d++)
-            if ((vs_consts->descs[d].kind == VP_DESC_BUFFER ||
-                 vs_consts->descs[d].kind == VP_DESC_IMAGE ||
-                 vs_consts->descs[d].kind == VP_DESC_AS) &&
-                vs_consts->descs[d].cbuf_index == i) { has_desc = true; break; }
-         if (has_desc) {
-            vs_desc_stage[i] = (uint8_t *)malloc(vs_consts->size[i]);
-            if (!vs_desc_stage[i]) { mesa_loge("vortexpipe: raster: vs desc OOM"); goto done; }
-            memcpy(vs_desc_stage[i], vs_consts->data[i], vs_consts->size[i]);
-            for (uint32_t d = 0; d < vs_consts->num_descs && d < VP_MAX_DESCS; d++) {
-               if (vs_consts->descs[d].cbuf_index != i)
-                  continue;
-               if (vs_consts->descs[d].kind == VP_DESC_AS) {
-                  /* Acceleration structure, as in the fragment loop above: the
-                   * relocation is the structure's own, not the stage's, so both
-                   * stages share the one context and a structure bound to both
-                   * is brought across once. */
-                  const uint32_t aoff = vs_consts->descs[d].offset;
-                  if (aoff + 8u > vs_consts->size[i]) {
-                     continue;
-                  }
-                  uint8_t *slot = vs_desc_stage[i] + aoff;
-                  uint64_t tlas_host = 0;
-                  memcpy(&tlas_host, slot, sizeof tlas_host);
-                  if (!tlas_host) {
-                     continue;
-                  }
-                  if (!asc) {
-                     asc = vp_as_begin(dev, q, vp_screen_has_rtu(screen));
-                     if (!asc) {
-                        mesa_loge("vortexpipe: raster: no acceleration-structure context");
-                        goto done;
-                     }
-                  }
-                  const uint64_t tlas_dev = vp_as_relocate(asc, tlas_host);
-                  if (!vp_as_ok(asc)) {
-                     mesa_loge("vortexpipe: raster: VS acceleration-structure copy failed");
-                     goto done;
-                  }
-                  memcpy(slot, &tlas_dev, sizeof tlas_dev);
-                  continue;
-               }
-               if (vs_consts->descs[d].kind == VP_DESC_IMAGE) {
-                  /* Storage image, as in the fragment loop: resident, so a store
-                   * through this descriptor lands in the one device copy of its
-                   * bytes that every other path -- the other stage, the
-                   * translation table -- reads and brings home. */
-                  const uint32_t ioff = vs_consts->descs[d].offset;
-                  if (ioff + sizeof(struct lp_descriptor) > vs_consts->size[i]) {
-                     continue;
-                  }
-                  uint8_t *slot = vs_desc_stage[i] + ioff;
-                  uint64_t img_host = 0;
-                  memcpy(&img_host, slot + VP_JIT_IMG_BASE, sizeof img_host);
-                  const uint32_t isize = vp_desc_image_bytes(slot);
-                  if (!img_host || !isize) {
-                     continue;
-                  }
-                  vp_desc_image_stamp_format(slot);
-                  uint32_t ires_off = 0;
-                  uint64_t idev = vp_screen_resident_addr(screen,
-                                                          (const void *)(uintptr_t)img_host,
-                                                          isize, &vs_res_bufs[d],
-                                                          &ires_off);
-                  if (!idev) {
-                     mesa_loge("vortexpipe: raster: no device memory for VS image");
-                     goto done;
-                  }
-                  if (!vp_screen_resident_upload(screen, q,
-                                                 (const void *)(uintptr_t)img_host, isize))
-                     goto done;
-                  memcpy(slot + VP_JIT_IMG_BASE, &idev, sizeof idev);
-                  if (vs_consts->descs[d].writable && n_wr < ARRAY_SIZE(wr)) {
-                     wr[n_wr].host = img_host;
-                     wr[n_wr].size = isize;
-                     n_wr++;
-                  }
-                  if (vs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb) &&
-                      !vp_screen_resident_shared(screen, (const void *)(uintptr_t)img_host, isize)) {
-                     wb[n_wb].buf  = vs_res_bufs[d];
-                     wb[n_wb].host = img_host;
-                     wb[n_wb].off  = ires_off;
-                     wb[n_wb].size = isize;
-                     n_wb++;
-                  }
-                  continue;
-               }
-               if (vs_consts->descs[d].kind != VP_DESC_BUFFER) {
-                  continue;
-               }
-               uint32_t off = vs_consts->descs[d].offset;
-               if (off + VP_JIT_BUF_SIZE + 4u > vs_consts->size[i])
-                  continue;
-               uint64_t host_ptr = 0; uint32_t num_elems = 0;
-               memcpy(&host_ptr,  vs_desc_stage[i] + off + VP_JIT_BUF_PTR,  sizeof host_ptr);
-               memcpy(&num_elems, vs_desc_stage[i] + off + VP_JIT_BUF_SIZE, sizeof num_elems);
-               uint32_t rsz = num_elems * (vs_consts->descs[d].elem_bytes
-                                           ? vs_consts->descs[d].elem_bytes : 1u);
-               if (!host_ptr || !rsz)
-                  continue;
-               /* Resident, as in the fragment loop; the handle is borrowed. */
-               uint32_t res_off = 0;
-               uint64_t res_dev = vp_screen_resident_addr(screen,
-                                                          (const void *)(uintptr_t)host_ptr,
-                                                          rsz, &vs_res_bufs[d], &res_off);
-               if (!res_dev) {
-                  mesa_loge("vortexpipe: raster: no device memory for VS resource");
-                  goto done;
-               }
-               if (!vp_screen_resident_upload(screen, q, (const void *)(uintptr_t)host_ptr, rsz))
-                  goto done;
-               memcpy(vs_desc_stage[i] + off + VP_JIT_BUF_PTR, &res_dev, sizeof res_dev);
-               if (vs_consts->descs[d].writable && n_wr < ARRAY_SIZE(wr)) {
-                  wr[n_wr].host = host_ptr;
-                  wr[n_wr].size = rsz;
-                  n_wr++;
-               }
-               if (vs_consts->descs[d].writable && n_wb < ARRAY_SIZE(wb) &&
-                   !vp_screen_resident_shared(screen, (const void *)(uintptr_t)host_ptr, rsz)) {
-                  wb[n_wb].buf  = vs_res_bufs[d];
-                  wb[n_wb].host = host_ptr;
-                  wb[n_wb].off  = res_off;
-                  wb[n_wb].size = rsz;
-                  n_wb++;
-               }
-            }
-            upload = vs_desc_stage[i];
-         }
-         VP_CHECK(vx_buffer_create(dev, vs_consts->size[i], 0, &vs_cbuf_bufs[i]),
-                  "vx_buffer_create(vs_cbuf)");
-         uint64_t cb_dev = 0;
-         VP_CHECK(vx_buffer_address(vs_cbuf_bufs[i], &cb_dev),
-                  "vx_buffer_address(vs_cbuf)");
-         VP_CHECK(vx_enqueue_write(q, vs_cbuf_bufs[i], 0, upload,
-                                   vs_consts->size[i], 0, NULL, NULL),
-                  "vx_enqueue_write(vs_cbuf)");
-         if (!vp_desc_sideband_upload(dev, q, &vs_consts->heap[i], vs_consts->size[i],
-                                      &vs_heap_bufs[i], &vs_heap_stage[i],
-                                      &vs_desc_table[VP_DESC_SLOT_SIDEBAND + i]))
-            goto done;
-         vs_desc_table[i] = cb_dev;
-      }
-      VP_CHECK(vx_buffer_create(dev, sizeof(vs_desc_table), 0, &vs_desc_buf),
-               "vx_buffer_create(vs_desc)");
       uint64_t vs_desc_dev = 0;
-      VP_CHECK(vx_buffer_address(vs_desc_buf, &vs_desc_dev),
-               "vx_buffer_address(vs_desc)");
-      VP_CHECK(vx_enqueue_write(q, vs_desc_buf, 0, vs_desc_table,
-                                sizeof(vs_desc_table), 0, NULL, NULL),
-               "vx_enqueue_write(vs_desc)");
+      if (!vp_stage_table_build(screen, dev, q, vs_consts, &bda, &asc, wb, &n_wb,
+                                ARRAY_SIZE(wb), wr, &n_wr, ARRAY_SIZE(wr), &vs_bufs, &vs_desc_dev))
+         goto done;
       vs_argblk[VP_ARG_VS_COUNT] = total_verts;
       vs_argblk[VP_ARG_DESC] = vs_desc_dev;
+
+      /* The geometry kernel: one thread per invocation of each input
+       * primitive, its constant buffers in a table of its own. */
+      std::array<uint64_t, VP_GS_ARG_SLOTS> gs_argblk{};
+      if (gs) {
+         uint64_t gs_desc_dev = 0;
+         if (!vp_stage_table_build(screen, dev, q, gs->consts, &bda, &asc, wb, &n_wb,
+                                   ARRAY_SIZE(wb), wr, &n_wr, ARRAY_SIZE(wr), &gs_bufs, &gs_desc_dev))
+            goto done;
+         gs_argblk[VP_GS_ARG_VSREC]      = vs_out_dev;
+         gs_argblk[VP_GS_ARG_VSTRIDE]    = layout->stride;
+         gs_argblk[VP_GS_ARG_OUT]        = gs_out_dev;
+         gs_argblk[VP_GS_ARG_LIST]       = gs_dyn ? scan_dev + gsl.staged : list_dev;
+         gs_argblk[VP_GS_ARG_COUNTS]     = gs_dyn ? scan_dev + gsl.counts : 0u;
+         gs_argblk[VP_GS_ARG_OFFSETS]    = gs_dyn ? scan_dev + gsl.offsets : 0u;
+         gs_argblk[VP_GS_ARG_DENSE]      = gs_dyn ? scan_dev + gsl.dense : 0u;
+         gs_argblk[VP_GS_ARG_INST_PRIMS] = gs->inst_prims;
+         gs_argblk[VP_ARG_DESC]          = gs_desc_dev;
+         gs_argblk[VP_GS_ARG_INPUTS]     = gs->inputs;
+         gs_argblk[VP_GS_ARG_VIEW]       = view_index;
+         gs_argblk[VP_GS_ARG_PROVOKE]    = rs->provoke == 2u;
+      }
 
       /* Transform feedback: each captured range is resident like a storage
        * buffer -- written in place when its allocation is imported, else
@@ -1809,21 +2072,51 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          xfb_draw.off_wr = state_dev + 16u * (xfb->parity ^ 1u);
          xfb_draw.query_block = xfb->query_block;
          xfb_draw.per   = xfb->per;
-         xfb_draw.prims = verts_per_instance / xfb->per * inst_count;
+         xfb_draw.group = xfb->group;
+         xfb_draw.prims = verts_per_instance / xfb->group * inst_count;
          xfb_draw.mask  = xfb->mask;
+         xfb_draw.streams = xfb->streams;
+         for (uint32_t b = 0; b < 4; b++) {
+            xfb_draw.stride[b] = xfb->stride[b];
+            xfb_draw.buffer_stream[b] = (uint8_t)xfb->buffer_stream[b];
+         }
          if (xfb->upload)
             VP_CHECK(vx_enqueue_write(q, xfb->state, 16u * xfb->parity, xfb->sizes,
                                       sizeof(xfb->sizes), 0, NULL, NULL),
                      "vx_enqueue_write(xfb sizes)");
-         if (!pool->xfb_buf) {
-            VP_CHECK(vx_buffer_create(dev, sizeof(xfb_draw), 0, &pool->xfb_buf),
-                     "vx_buffer_create(xfb)");
-            VP_CHECK(vx_buffer_address(pool->xfb_buf, &pool->xfb_dev),
-                     "vx_buffer_address(xfb)");
+         if (!gs) {
+            if (!pool->xfb_buf) {
+               VP_CHECK(vx_buffer_create(dev, sizeof(xfb_draw), 0, &pool->xfb_buf),
+                        "vx_buffer_create(xfb)");
+               VP_CHECK(vx_buffer_address(pool->xfb_buf, &pool->xfb_dev),
+                        "vx_buffer_address(xfb)");
+            }
+            VP_CHECK(vx_enqueue_write(q, pool->xfb_buf, 0, &xfb_draw, sizeof(xfb_draw), 0,
+                                      NULL, NULL), "vx_enqueue_write(xfb)");
+            vs_argblk[VP_ARG_VS_XFB] = pool->xfb_dev;
+         } else {
+            /* The geometry stage captures batch by batch, each batch starting
+             * from the sizes the one before left: the halves alternate. */
+            const uint32_t in_batch = MAX2(MIN2(gs_batch, gs_threads) / gi->invocations, 1u);
+            const uint32_t nb = (gs->in_prims + in_batch - 1u) / in_batch;
+            gs_xfb.resize(nb);
+            for (uint32_t bt = 0; bt < nb; bt++) {
+               const uint32_t pr = (xfb->parity + bt) & 1u;
+               const uint32_t threads = MIN2(in_batch, gs->in_prims - bt * in_batch) *
+                                        gi->invocations;
+               gs_xfb[bt] = xfb_draw;
+               gs_xfb[bt].off_rd = state_dev + 16u * pr;
+               gs_xfb[bt].off_wr = state_dev + 16u * (pr ^ 1u);
+               for (uint32_t st = 0; st < 4; st++)
+                  gs_xfb[bt].stream_prims[st] = gi->dynamic ? 0u
+                     : threads * (uint32_t)MAX2(gi->static_prims[st], 0);
+            }
+            VP_CHECK(vx_buffer_create(dev, nb * sizeof(gfx_xfb_desc_t), 0, &gxbuf),
+                     "vx_buffer_create(gs xfb)");
+            VP_CHECK(vx_buffer_address(gxbuf, &gx_dev), "vx_buffer_address(gs xfb)");
+            VP_CHECK(vx_enqueue_write(q, gxbuf, 0, gs_xfb.data(), nb * sizeof(gfx_xfb_desc_t),
+                                      0, NULL, NULL), "vx_enqueue_write(gs xfb)");
          }
-         VP_CHECK(vx_enqueue_write(q, pool->xfb_buf, 0, &xfb_draw, sizeof(xfb_draw), 0,
-                                   NULL, NULL), "vx_enqueue_write(xfb)");
-         vs_argblk[VP_ARG_VS_XFB] = pool->xfb_dev;
       }
 
       /* FS launch fills every HW lane: block = threads × warps (one CTA/core),
@@ -1832,36 +2125,18 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * (the runtime copies them at submit). */
       const uint32_t NSTAGE = 9;
       const uint32_t sgrid[NSTAGE] = { G, 1, G,  G, 1, G,  G, 1, G };
-      /* A VS-only draw (transform feedback under rasterizer discard) runs no
-       * front end. */
-      const uint32_t fe_launches = vs_only ? 0u : num_passes * NSTAGE;
-      std::vector<pipe_arg_t>       kargs(fe_launches);
-      std::vector<vx_launch_info_t> li(fe_launches);
       vx_launch_info_t vsli{}, fli{};
+      /* Every launch's descriptor and arguments, at addresses that stay put
+       * while more are added. */
+      std::deque<vx_launch_info_t> lis;
+      std::deque<pipe_arg_t> kargs;
+      std::deque<pipe_scan_arg_t> sargs;
+      std::deque<std::array<uint64_t, VP_GS_ARG_SLOTS>> gargs;
 
       /* stage 0: vertex shader (one thread per vertex). */
       vsli.struct_size = sizeof(vsli); vsli.kernel = k_vs;
       vsli.args_host = vs_argblk; vsli.args_size = sizeof(vs_argblk);
       vsli.ndim = 1; vsli.grid_dim[0] = vs_grid; vsli.block_dim[0] = vs_block;
-
-      for (uint32_t p = 0; p < fe_launches / NSTAGE; ++p) {
-         const uint32_t base = p * PIPE_PASS_MAX_PRIMS;
-         for (uint32_t s = 0; s < NSTAGE; ++s) {
-            const uint32_t i = p * NSTAGE + s;
-            kargs[i] = arg;
-            kargs[i].stage     = s;
-            kargs[i].prim_base = base;
-            kargs[i].num_tris  = MIN2(num_tris - base, (uint32_t)PIPE_PASS_MAX_PRIMS);
-            li[i] = vx_launch_info_t{};
-            li[i].struct_size  = sizeof(li[i]);
-            li[i].kernel       = (s < PIPE_STAGE_BCOUNT) ? k_setup : k_binning;
-            li[i].args_host    = &kargs[i];
-            li[i].args_size    = sizeof(pipe_arg_t);
-            li[i].ndim         = 1;
-            li[i].grid_dim[0]  = sgrid[s];
-            li[i].block_dim[0] = T;
-         }
-      }
 
       fli.struct_size = sizeof(fli); fli.kernel = kbuf;
       fli.args_host = argblk; fli.args_size = sizeof(argblk);
@@ -1947,10 +2222,11 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          c.data.dcr.addr = a; c.data.dcr.value = v; cmds.push_back(c);
       };
 
-      LAUNCH(&vsli);   /* stage 0: vertex shader (folded into the draw) */
-      if (!vs_only) {
-         for (uint32_t s = 0; s < NSTAGE; ++s) LAUNCH(&li[s]);
-
+      /* The fixed-function unit state the fragment launches run under, set
+       * once before the first: a draw's later passes rebin into the same pool
+       * buffers, so it holds for them all. */
+      bool unit_state = false;
+      auto UNIT_STATE = [&]() {
          /* FF RASTER producer config — skipped when raster is routed to software
           * (the one-thread-per-tile FS walks the primbuf itself; no FF producer). */
          if (!sw_raster) {
@@ -2091,32 +2367,155 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                DCRW(VX_DCR_TEX_MIPOFF_BASE + j, ts->mip_off[j] + base_rem);
          }
 
-         LAUNCH(&fli);
-
-         /* The draw's later passes rebin into the same pool buffers, so the
-          * unit state above holds for them all; each FS launch re-walks the bins. */
-         for (uint32_t p = 1; p < num_passes; ++p) {
-            for (uint32_t s = 0; s < NSTAGE; ++s) LAUNCH(&li[p * NSTAGE + s]);
-            LAUNCH(&fli);
+      };
+      auto ADD = [&](vx_kernel_h k, const void *args, uint32_t bytes, uint32_t grid,
+                     uint32_t block) {
+         lis.emplace_back();
+         vx_launch_info_t &l = lis.back();
+         l.struct_size  = sizeof(l);
+         l.kernel       = k;
+         l.args_host    = args;
+         l.args_size    = bytes;
+         l.ndim         = 1;
+         l.grid_dim[0]  = grid;
+         l.block_dim[0] = block;
+         LAUNCH(&l);
+      };
+      /* One front-end pass over primitives [base, base + n) of the list setup
+       * reads -- n a bound when the list's length is on the device at
+       * count_addr -- and the fragment launch that shades them. */
+      auto PASS = [&](uint32_t base, uint32_t n, uint64_t count_addr) {
+         for (uint32_t st = 0; st < NSTAGE; ++st) {
+            kargs.push_back(arg);
+            pipe_arg_t &ka = kargs.back();
+            ka.stage = st;
+            ka.prim_base = base;
+            ka.num_tris = n;
+            ka.num_tris_addr = count_addr;
+            ADD(st < PIPE_STAGE_BCOUNT ? k_setup : k_binning, &ka, sizeof(ka), sgrid[st], T);
          }
-      }
-
-      /* A device-evaluated predicate leads the bundle and skips all of it. */
+         if (!unit_state) {
+            UNIT_STATE();
+            unit_state = true;
+         }
+         LAUNCH(&fli);
+      };
+      auto PASSES = [&](uint32_t n) {
+         for (uint32_t base = 0; base < n; base += pass_cap)
+            PASS(base, MIN2(n - base, pass_cap), 0);
+      };
+      /* A geometry launch of `threads` threads, one per invocation. */
+      auto GS_LAUNCH = [&](vx_kernel_h k, const std::array<uint64_t, VP_GS_ARG_SLOTS> &a,
+                           uint32_t threads) {
+         uint32_t block = (threads + (uint32_t)nt - 1u) / (uint32_t)nt * (uint32_t)nt;
+         if (block > cta_max) block = cta_max;
+         if (block == 0)      block = (uint32_t)nt;
+         ADD(k, a.data(), sizeof(a), (threads + block - 1u) / block, block);
+      };
+      /* The device-wide scan of a batch's per-thread counts, its totals added
+       * to the open queries' counters. */
+      auto SCAN = [&](uint32_t threads, uint64_t xfb_desc) {
+         const uint32_t chunk = (threads + G - 1u) / G;
+         for (uint32_t st = PIPE_SCAN_UP; st <= PIPE_SCAN_DOWN; ++st) {
+            sargs.emplace_back();
+            pipe_scan_arg_t &sa = sargs.back();
+            sa.stage = st;
+            sa.n = threads;
+            sa.lanes = gi->nregions;
+            sa.chunk = chunk;
+            sa.parts = G;
+            sa.in_addr = scan_dev + gsl.counts;
+            sa.out_addr = scan_dev + gsl.offsets;
+            sa.part_addr = scan_dev + gsl.part;
+            sa.total_addr = scan_dev + gsl.totals;
+            sa.scratch_addr = scan_dev + gsl.scratch;
+            vp_gs_scan_queries(gi, gs->query_block, &sa);
+            sa.xfb_addr = xfb_desc;
+            sa.streams = gi->stream_mask;
+            ADD(pool->k_scan, &sa, sizeof(sa), st == PIPE_SCAN_TOP ? 1u : G, T);
+         }
+      };
+      /* A device-evaluated predicate leads every bundle the draw submits and
+       * skips all of it. */
       vx_launch_info_t guard_li;
       vx_launch_indirect_t guard_x;
-      if (pred && pred->pred_addr) {
+      auto GUARD = [&]() {
+         if (!pred || !pred->pred_addr || cmds.empty())
+            return;
          vp_dev_args_guard(pred, (uint32_t)cmds.size(), &guard_li, &guard_x);
          vx_command_t g{};
          g.type = VX_COMMAND_LAUNCH;
          g.data.launch = &guard_li;
          cmds.insert(cmds.begin(), g);
+      };
+      /* Submit what is recorded, wait for it, and start a new command list. */
+      bool sub_ok = true;
+      auto SUBMIT = [&]() {
+         GUARD();
+         sub_ok = vx_enqueue_draw(q, cmds.data(), (uint32_t)cmds.size(), 0, NULL, NULL)
+                     == VX_SUCCESS &&
+                  vx_queue_finish(q, VX_TIMEOUT_INFINITE) == VX_SUCCESS;
+         cmds.clear();
+         return sub_ok;
+      };
+
+      LAUNCH(&vsli);   /* stage 0: vertex shader (folded into the draw) */
+      if (!gs) {
+         if (!vs_only)
+            PASSES(num_tris);
+      } else {
+         const uint32_t in_batch = MAX2(batch / gi->invocations, 1u);
+         for (uint32_t p0 = 0; p0 < gs->in_prims; p0 += in_batch) {
+            const uint32_t threads = MIN2(in_batch, gs->in_prims - p0) * gi->invocations;
+            const uint64_t xd = gx_dev ? gx_dev + (uint64_t)(p0 / in_batch) * sizeof(gfx_xfb_desc_t)
+                                       : 0u;
+            gargs.push_back(gs_argblk);
+            gargs.back()[VP_GS_ARG_THREADS]   = threads;
+            gargs.back()[VP_GS_ARG_PRIM_BASE] = p0;
+            gargs.back()[VP_ARG_VS_XFB]       = xd;
+            GS_LAUNCH(k_gs, gargs.back(), threads);
+            if (gs_dyn) {
+               SCAN(threads, xd);
+               GS_LAUNCH(k_gs_post, gargs.back(), threads);
+            }
+            if (vs_only)
+               continue;
+            const uint64_t bound = (uint64_t)threads * gs_per * poly;
+            if (!gs_dyn) {
+               PASSES((uint32_t)bound);
+            } else if (bound <= pass_cap) {
+               PASS(0, (uint32_t)bound, scan_dev + gsl.totals);
+            } else {
+               /* More primitives may come than one pass holds, so how many
+                * passes they take is read back once the scan has counted them. */
+               uint32_t total = 0;
+               /* A predicate that skips the batch leaves no count: none. */
+               if (pred && pred->pred_addr &&
+                   vx_enqueue_write(q, scanbuf, gsl.totals, &total, 4, 0, NULL, NULL)
+                      != VX_SUCCESS) {
+                  mesa_loge("vortexpipe: raster: geometry primitive count reset failed");
+                  goto done;
+               }
+               if (!SUBMIT() ||
+                   vx_enqueue_read(q, &total, scanbuf, gsl.totals, 4, 0, NULL, NULL)
+                      != VX_SUCCESS ||
+                   vx_queue_finish(q, VX_TIMEOUT_INFINITE) != VX_SUCCESS) {
+                  mesa_loge("vortexpipe: raster: geometry primitive count read-back failed");
+                  goto done;
+               }
+               PASSES(total * poly);
+            }
+         }
       }
+
+      GUARD();
 
       /* Submit the whole draw as ONE device-orchestrated command: the CP
        * expands the resident descriptor and sequences setup→bin→
        * FF-config→FS on-device, draining each stage with no host round-trip. */
-      VP_CHECK(vx_enqueue_draw(q, cmds.data(), (uint32_t)cmds.size(),
-                               0, NULL, NULL), "vx_enqueue_draw");
+      if (!cmds.empty())
+         VP_CHECK(vx_enqueue_draw(q, cmds.data(), (uint32_t)cmds.size(),
+                                  0, NULL, NULL), "vx_enqueue_draw");
 
       /* Bring every written mirrored range home (an imported one is the host
        * memory already). Enqueued after the draw and before the finish so the
@@ -2155,6 +2554,10 @@ done:
    vp_bda_release(&bda);
    if (tbuf) vx_buffer_release(tbuf);
    if (vsbuf) vx_buffer_release(vsbuf);
+   if (gsbuf) vx_buffer_release(gsbuf);
+   if (plbuf) vx_buffer_release(plbuf);
+   if (scanbuf) vx_buffer_release(scanbuf);
+   if (gxbuf) vx_buffer_release(gxbuf);
    if (fabuf) vx_buffer_release(fabuf);
    if (fs_desc_buf) vx_buffer_release(fs_desc_buf);
    for (vx_buffer_h b : fs_cbuf_bufs)
@@ -2166,20 +2569,10 @@ done:
    for (void *h : fs_heap_stage)
       free(h);
    if (fs_pair_buf) vx_buffer_release(fs_pair_buf);
-   if (vs_pair_buf) vx_buffer_release(vs_pair_buf);
    if (fs_partner_buf) vx_buffer_release(fs_partner_buf);
-   if (vs_partner_buf) vx_buffer_release(vs_partner_buf);
    free(fs_partner_stage);
-   free(vs_partner_stage);
-   if (vs_desc_buf) vx_buffer_release(vs_desc_buf);
-   for (vx_buffer_h b : vs_cbuf_bufs)
-      if (b) vx_buffer_release(b);
-   for (vx_buffer_h b : vs_heap_bufs)
-      if (b) vx_buffer_release(b);
-   for (void *h : vs_heap_stage)
-      free(h);
-   for (uint8_t *s : vs_desc_stage)
-      if (s) free(s);
+   vp_stage_bufs_release(&vs_bufs);
+   vp_stage_bufs_release(&gs_bufs);
    if (mrtbuf) vx_buffer_release(mrtbuf);
    if (q)         vx_queue_release(q);
    return ok;

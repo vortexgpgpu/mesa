@@ -87,6 +87,7 @@ foreach vp_xlen : [['32', vp_vortex_build], ['64', vp_vortex_build64]]
         vp_vortex_home / 'sw' / 'gfx' / 'gfx_clear_k.h',
         vp_vortex_home / 'sw' / 'gfx' / 'gfx_copy_k.h',
         vp_vortex_home / 'sw' / 'gfx' / 'gfx_tex_pack_k.h',
+        vp_vortex_home / 'sw' / 'gfx' / 'gfx_scan_k.h',
         vp_vortex_home / 'sw' / 'common' / 'gfx_frontend_abi.h',
         vp_vortex_home / 'sw' / 'common' / 'gfx_setup.h',
         vp_vortex_home / 'sw' / 'common' / 'gfx_sw.h',

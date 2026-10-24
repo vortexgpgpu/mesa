@@ -910,6 +910,7 @@ vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
    if (vps->dev_nir && vps->hw_num_threads &&
        (nir->info.stage == MESA_SHADER_COMPUTE ||
         nir->info.stage == MESA_SHADER_VERTEX ||
+        nir->info.stage == MESA_SHADER_GEOMETRY ||
         nir->info.stage == MESA_SHADER_FRAGMENT)) {
       dev = nir_shader_clone(NULL, nir);
       lp_build_opt_nir(dev, vps->hw_num_threads);
@@ -1463,12 +1464,6 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
     * by gl_ViewportIndex (setup_vp_slot_t[SETUP_MAX_VIEWPORTS]). */
    ((struct pipe_caps *)&screen->caps)->max_viewports =
       MIN2(screen->caps.max_viewports, SETUP_MAX_VIEWPORTS);
-
-   /* Transform feedback captures vertex stream 0 only: the other streams come
-    * from a geometry shader, which the device does not run, and Vulkan then
-    * requires maxTransformFeedbackStreams to be 1. */
-   if (vps->dev)
-      ((struct pipe_caps *)&screen->caps)->max_vertex_streams = 1;
 
    /* Tell the lavapipe frontend to leave Vulkan ray queries intact for
     * vortexpipe to lower (vp_nir_lower_ray_tracing_to_rtu) in the stages the
