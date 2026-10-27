@@ -737,8 +737,8 @@ vp_raster_clear(vx_device_h dev, struct vp_raster_pool *pool, clear_arg_t *arg,
    arg->dst_addr = ds.dev;
    /* Predicated off, the span stores back as it was bound: the clear did not
     * happen. */
-   ok = vp_raster_run(dev, q, pool->k_clear, arg, sizeof(*arg), arg->w * arg->h * arg->d,
-                      "clear", pred) &&
+   ok = vp_raster_run(dev, q, pool->k_clear, arg, sizeof(*arg),
+                      DIV_ROUND_UP(arg->w, CLEAR_RUN) * arg->h * arg->d, "clear", pred) &&
         vp_span_store(q, dst, &ds) &&
         vp_queue_finish(q) == VX_SUCCESS;
 

@@ -350,6 +350,15 @@ bool vp_desc_sparse_texture(const void *desc);
 uint32_t vp_sparse_tile_shape(enum pipe_format fmt, enum pipe_texture_target target,
                               unsigned samples);
 
+/* Whether the device addresses a `layers`-layer view of `view_target` over a
+ * sparse texture of `res_target`. A 2D or 2D-array view of a 3D texture steps
+ * its layers through the slices' tiles only as far as one slice; one of several
+ * layers, which Vulkan does not allow on a sparse image
+ * (VUID-VkImageCreateInfo-flags-09403), is not addressed. */
+bool vp_sparse_view_layers_addressable(enum pipe_texture_target res_target,
+                                       enum pipe_texture_target view_target,
+                                       uint32_t layers);
+
 /* Whether a level of `w_blocks` x `h_blocks` blocks, rows `row_stride` apart,
  * tiled as `shape`, keeps every texel where linear addressing puts it. */
 bool vp_sparse_level_linear(uint32_t shape, uint32_t w_blocks, uint32_t h_blocks,

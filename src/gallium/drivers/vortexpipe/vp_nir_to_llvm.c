@@ -4667,8 +4667,9 @@ img_desc_u64(struct vp_tr *t, LLVMValueRef desc, unsigned byte_off)
 }
 
 /* gfx_sparse_off for the texel at (x, y, layer) of a sparse view, in i32: x, y
- * and a 3D view's slice through the tiles; an array layer, cube face or 1D
- * array row at the view's image stride, a whole number of tiles. */
+ * and a 3D view's slice through the tiles, from a first slice Z0 slices into
+ * its tile (gfx_sparse_t); an array layer, cube face or 1D array row at the
+ * view's image stride, a whole number of tiles. */
 static LLVMValueRef
 emit_sparse_off(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc,
                 LLVMValueRef shape, LLVMValueRef x, LLVMValueRef y, LLVMValueRef layer)
@@ -4687,7 +4688,12 @@ emit_sparse_off(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc,
    LLVMValueRef rows = LLVMBuildLShr(t->b, y, lh, "");
    LLVMValueRef in_tile = LLVMBuildAdd(t->b, LLVMBuildAnd(t->b, x, mw, ""),
       LLVMBuildShl(t->b, LLVMBuildAnd(t->b, y, mh, ""), lw, ""), "");
+   LLVMValueRef z0 = NULL;
    if (is3d) {
+      z0 = LLVMBuildAnd(t->b, LLVMBuildLShr(t->b, shape,
+                        LLVMConstInt(t->i32, GFX_SPARSE_Z0_SHIFT, false), ""),
+                        LLVMConstInt(t->i32, 0x1f, false), "z0");
+      layer = LLVMBuildAdd(t->b, layer, z0, "");
       LLVMValueRef md = LLVMBuildSub(t->b, LLVMBuildShl(t->b, one, ld, ""), one, "");
       LLVMValueRef h = LLVMBuildAnd(t->b,
          img_desc_u32(t, desc, offsetof(struct lp_jit_image, height)),
@@ -4707,6 +4713,9 @@ emit_sparse_off(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc,
    if (!is3d)
       off = LLVMBuildAdd(t->b, off, LLVMBuildMul(t->b, layer,
          img_desc_u32(t, desc, offsetof(struct lp_jit_image, img_stride)), ""), "");
+   else
+      off = LLVMBuildSub(t->b, off, LLVMBuildMul(t->b,
+         LLVMBuildShl(t->b, z0, LLVMBuildAdd(t->b, lw, lh, ""), ""), bpp, ""), "");
    return off;
 }
 

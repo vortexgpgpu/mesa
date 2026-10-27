@@ -3702,21 +3702,25 @@ vp_tex_units(uint32_t n, bool blk)
 }
 
 /* A view starting at array layer `first_layer` -- for a 2D view of a 3D
- * texture, at that slice: each level's texels start that many layers in, which
- * for a sparse 3D level is inside its tiles. */
+ * texture, at that slice: each level's texels start that many layers in. A
+ * sparse 3D level's slices lie inside its tiles: the levels start at the
+ * tile-aligned slice below, and the shape's Z0 carries the rest. */
 static void
 vp_tex_first_layer(struct vp_tex_params *tp, uint32_t first_layer)
 {
    const uint32_t shape = tp->sparse.shape;
    const bool blk = vp_vx_tex_format_is_block(tp->format);
+   const uint32_t z0 = GFX_SPARSE_LD(shape)
+                     ? first_layer & ((1u << GFX_SPARSE_LD(shape)) - 1u) : 0u;
    for (uint32_t l = 0; l <= (uint32_t)VX_TEX_LOD_MAX; l++) {
       if (GFX_SPARSE_LD(shape))
          tp->mip_off[l] += gfx_sparse_off(shape, vp_tex_units(MAX2(tp->width >> l, 1u), blk),
                                           vp_tex_units(MAX2(tp->height >> l, 1u), blk),
-                                          0, 0, first_layer);
+                                          0, 0, first_layer - z0);
       else
          tp->mip_off[l] += first_layer * tp->slice_pitch[l];
    }
+   tp->sparse.shape = GFX_SPARSE_WITH_Z0(shape, z0);
 }
 
 /* Sampler-view level range: re-base the (view-independent) resident chain so the
@@ -4425,8 +4429,11 @@ vp_storage_images_addressable(struct pipe_screen *screen, const struct vp_contex
          bool storage = false;
          for (unsigned k = 0; k < vp->n_image_functions && !storage; k++)
             storage = vp->image_functions[k] == d.functions;
-         if (storage && vp_desc_sparse_texture(&d))
+         if (storage && vp_desc_sparse_texture(&d)) {
+            mesa_logw("vortexpipe: a sparse image in a run-time-indexed descriptor set has "
+                      "no device path");
             return false;
+         }
       }
    }
    return true;
@@ -7511,7 +7518,7 @@ vp_fill_box_device(struct pipe_context *pipe, struct vp_context *vp,
          struct vp_span ds;
          clear_arg_t as = a;
          ok = vp_copy_side(pipe, &gs, tb, x, y, z, (uint64_t)w * tb, h, d, &ds, &as.dst_tiles) &&
-              vp_raster_clear(vp->dev, vp->raster_pool, &as, &ds);
+              vp_raster_clear(vp->dev, vp->raster_pool, &as, &ds, pred);
       }
       return ok;
    }

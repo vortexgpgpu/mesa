@@ -720,6 +720,13 @@ vp_sparse_tile_shape(enum pipe_format fmt, enum pipe_texture_target target, unsi
    return GFX_SPARSE_SHAPE(util_logbase2(tw), util_logbase2(th), util_logbase2(td), bpp);
 }
 
+bool
+vp_sparse_view_layers_addressable(enum pipe_texture_target res_target,
+                                  enum pipe_texture_target view_target, uint32_t layers)
+{
+   return res_target != PIPE_TEXTURE_3D || view_target == PIPE_TEXTURE_3D || layers <= 1;
+}
+
 /* Linear addressing, x * bpp + y * row_stride + layer * img_stride, lands
  * where the tiles put a texel when the level is one tile wide and either has
  * one row, or its rows are exactly a tile wide and one tile spans its height
@@ -747,6 +754,11 @@ vp_desc_sparse_shape(const struct lp_descriptor *d)
 {
    const struct lp_static_texture_state *st =
       &((const struct lp_texture_functions *)d->functions)->state;
+   if (!vp_sparse_view_layers_addressable(st->res_target, st->target, d->image.depth)) {
+      mesa_logw("vortexpipe: a %u-layer 2D-array view of a sparse 3D image has no device path",
+                (unsigned)d->image.depth);
+      return VP_SPARSE_UNADDRESSABLE;
+   }
    return vp_sparse_tile_shape(st->res_format, st->res_target, st->tiled_samples);
 }
 
@@ -803,6 +815,15 @@ vp_screen_image_sparse(struct pipe_screen *screen, vx_queue_h q, void *desc, uin
        * a residency lookup needs it, so a sparse view is always tiled here. */
       sp.shape = vp_desc_sparse_shape(d);
       sp.view_base = d->image.base_offset;
+      /* A sliced view of a 3D level starts at its first slice's first texel,
+       * which lies that slice's depth into a tile: the level starts on a tile,
+       * so the offset inside the tile holds the depth. */
+      if (sp.shape != VP_SPARSE_UNADDRESSABLE && GFX_SPARSE_LD(sp.shape)) {
+         const uint32_t in_tile = sp.view_base & ((1u << GFX_SPARSE_TILE_LOG2) - 1u);
+         sp.shape = GFX_SPARSE_WITH_Z0(sp.shape, in_tile / GFX_SPARSE_BPP(sp.shape) >>
+                                                 (GFX_SPARSE_LW(sp.shape) +
+                                                  GFX_SPARSE_LH(sp.shape)));
+      }
       ok = vp_sparse_of_base(vps, d->image.base, &bitmap, &bitmap_bytes, &end) &&
            sp.shape != VP_SPARSE_UNADDRESSABLE;
       if (ok) {
