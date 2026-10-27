@@ -289,6 +289,9 @@ int vp_screen_mem_ranges(struct pipe_screen *screen, struct vp_mem_range *out,
 /* Does `host` lie in a mapped device-memory allocation? */
 bool vp_screen_host_mapped(struct pipe_screen *screen, const void *host);
 
+/* The bytes from `host` to the end of the mapped allocation or sparse
+ * reservation that holds it; 0 when none does. */
+uint64_t vp_screen_host_extent(struct pipe_screen *screen, const void *host);
 /* Does all of [host, host+bytes) lie in one mapped device-memory allocation? */
 bool vp_screen_range_mapped(struct pipe_screen *screen, const void *host, uint64_t bytes);
 

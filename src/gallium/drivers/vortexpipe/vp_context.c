@@ -667,6 +667,22 @@ fallback:
    vp->lp_launch_grid(pipe, info);
 }
 
+/* A constant buffer's bytes. lavapipe binds a VK_EXT_descriptor_buffer
+ * buffer as a constant buffer wrapping its address with no size of its own
+ * (width0 UINT32_MAX); its bytes end with the allocation or sparse
+ * reservation that holds the address. */
+static uint32_t
+vp_cbuf_bytes(struct pipe_context *pipe, const struct pipe_constant_buffer *cb)
+{
+   if (!cb)
+      return 0u;
+   if (!cb->buffer || cb->buffer->width0 != UINT32_MAX)
+      return cb->buffer_size;
+   const struct llvmpipe_resource *lpr = llvmpipe_resource_const(cb->buffer);
+   const uint8_t *host = (const uint8_t *)lpr->data + cb->buffer_offset;
+   return (uint32_t)MIN2(vp_screen_host_extent(pipe->screen, host), (uint64_t)cb->buffer_size);
+}
+
 /* Buffer-binding interception -- launch_grid needs lavapipe's
  * descriptor buffer (bound as a compute constant buffer) to find
  * the SSBO data. Capture the compute constant buffers; forward. */
@@ -676,10 +692,11 @@ vp_set_constant_buffer(struct pipe_context *pipe, enum pipe_shader_type shader,
                        const struct pipe_constant_buffer *cb)
 {
    struct vp_context *vp = vp_reg_get(pipe);
+   const uint32_t cb_bytes = vp_cbuf_bytes(pipe, cb);
    if (shader == PIPE_SHADER_COMPUTE && index < GFX_FS_DESC_SLOTS) {
       vp->cbuf[index]     = cb ? cb->buffer : NULL;
       vp->cbuf_off[index] = cb ? cb->buffer_offset : 0u;
-      vp->cbuf_sz[index]  = cb ? cb->buffer_size : 0u;
+      vp->cbuf_sz[index]  = cb_bytes;
    }
    /* Capture the fragment stage's constant buffers so the draw path can
     * upload them + build the resident FS descriptor table (push constants at
@@ -687,7 +704,7 @@ vp_set_constant_buffer(struct pipe_context *pipe, enum pipe_shader_type shader,
    if (shader == PIPE_SHADER_FRAGMENT && index < GFX_FS_DESC_SLOTS) {
       vp->fs_cbuf[index]     = cb ? cb->buffer : NULL;
       vp->fs_cbuf_off[index] = cb ? cb->buffer_offset : 0u;
-      vp->fs_cbuf_sz[index]  = cb ? cb->buffer_size : 0u;
+      vp->fs_cbuf_sz[index]  = cb_bytes;
    }
    /* Same for the vertex stage. Without this the driver has no record of a
     * vertex shader's UBOs or push constants at all, and its load_ubo reads
@@ -695,12 +712,12 @@ vp_set_constant_buffer(struct pipe_context *pipe, enum pipe_shader_type shader,
    if (shader == PIPE_SHADER_VERTEX && index < GFX_FS_DESC_SLOTS) {
       vp->vs_cbuf[index]     = cb ? cb->buffer : NULL;
       vp->vs_cbuf_off[index] = cb ? cb->buffer_offset : 0u;
-      vp->vs_cbuf_sz[index]  = cb ? cb->buffer_size : 0u;
+      vp->vs_cbuf_sz[index]  = cb_bytes;
    }
    if (shader == PIPE_SHADER_GEOMETRY && index < GFX_FS_DESC_SLOTS) {
       vp->gs_cbuf[index]     = cb ? cb->buffer : NULL;
       vp->gs_cbuf_off[index] = cb ? cb->buffer_offset : 0u;
-      vp->gs_cbuf_sz[index]  = cb ? cb->buffer_size : 0u;
+      vp->gs_cbuf_sz[index]  = cb_bytes;
    }
    vp->lp_set_constant_buffer(pipe, shader, index, take_ownership, cb);
 }

@@ -1068,6 +1068,27 @@ vp_screen_host_mapped(struct pipe_screen *screen, const void *host)
    return hit;
 }
 
+uint64_t
+vp_screen_host_extent(struct pipe_screen *screen, const void *host)
+{
+   struct vp_screen *vps = vp_reg_get(screen);
+   const uint8_t *p = host;
+   uint64_t extent = 0;
+   simple_mtx_lock(&vps->mem_lock);
+   for (unsigned i = 0; i < vps->n_mem && !extent; i++) {
+      const struct vp_mem_alloc *m = &vps->mem[i];
+      if (m->host && p >= m->host && p < m->host + m->size)
+         extent = m->host + m->size - p;
+   }
+   for (unsigned i = 0; i < vps->n_sparse && !extent; i++) {
+      const struct vp_sparse_res *sp = &vps->sparse[i];
+      if (p >= sp->host && p < sp->host + sp->size)
+         extent = sp->host + sp->size - p;
+   }
+   simple_mtx_unlock(&vps->mem_lock);
+   return extent;
+}
+
 bool
 vp_screen_range_mapped(struct pipe_screen *screen, const void *host, uint64_t bytes)
 {
