@@ -176,6 +176,10 @@ vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev, const struct vp_tex_pa
 /* Largest CTA the front-end launches use (see the launch geometry below). */
 #define VP_FE_MAX_CTA 128u
 
+/* A restart draw of at most this many index positions per thread of one CTA
+ * finds its primitives in one ia_k launch of that CTA instead of three. */
+#define VP_IA_ONE_CTA 32u
+
 /* ---- persistent front-end working set -------------------------- *
  * The front-end buffers laid out once and reused across the frame's draws
  * instead of allocated per draw. prim + tilebuf (the RASTER AXI master's
@@ -197,7 +201,7 @@ struct vp_raster_pool {
    /* The device's shared front end (vp_frontend_get); borrowed, not owned. */
    vx_module_h fe_module;
    vx_kernel_h k_setup, k_binning, k_resolve, k_blit, k_blit_raw, k_clear, k_texel_copy,
-               k_tex_pack, k_scan;
+               k_tex_pack, k_scan, k_ia, k_setup_ia;
    /* SW sampler / output-merger: small resident descriptors the FS reads
     * (tex via arg[1], om via arg[2]) when the unit is routed to software;
     * created once, rewritten per draw. */
@@ -216,6 +220,11 @@ struct vp_raster_pool {
    /* A capturing draw's gfx_xfb_desc_t. */
    vx_buffer_h xfb_buf;
    uint64_t    xfb_dev;
+   /* An indexed or strip draw's gfx_ia_t, and with restart ia_k's scratch and
+    * its primitive map after it (vp_ia_bind). */
+   vx_buffer_h ia_buf;
+   uint64_t    ia_dev;
+   uint64_t    ia_cap;
 };
 
 extern "C" struct vp_raster_pool *
@@ -237,6 +246,7 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
    if (pool->vptab_buf)    vx_buffer_release(pool->vptab_buf);
    if (pool->ztab_buf)     vx_buffer_release(pool->ztab_buf);
    if (pool->xfb_buf)      vx_buffer_release(pool->xfb_buf);
+   if (pool->ia_buf)       vx_buffer_release(pool->ia_buf);
    delete pool;
 }
 
@@ -247,11 +257,11 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
  * eviction: it stays resident until the device goes away. */
 enum vp_frontend_kernel {
    VP_FE_SETUP, VP_FE_BINNING, VP_FE_RESOLVE, VP_FE_BLIT, VP_FE_BLIT_RAW, VP_FE_CLEAR,
-   VP_FE_TEXEL_COPY, VP_FE_TEX_PACK, VP_FE_SCAN, VP_FE_COUNT,
+   VP_FE_TEXEL_COPY, VP_FE_TEX_PACK, VP_FE_SCAN, VP_FE_IA, VP_FE_SETUP_IA, VP_FE_COUNT,
 };
 static const char *const vp_frontend_kernels[VP_FE_COUNT] = {
    "setup_k", "binning_k", "msaa_resolve_k", "blit_k", "blit_raw_k", "clear_k",
-   "texel_copy_k", "tex_pack_k", "scan_k",
+   "texel_copy_k", "tex_pack_k", "scan_k", "ia_k", "setup_ia_k",
 };
 struct vp_frontend {
    vx_device_h dev;
@@ -338,6 +348,8 @@ vp_pool_module(vx_device_h dev, struct vp_raster_pool *pool)
    pool->k_texel_copy = f.k[VP_FE_TEXEL_COPY];
    pool->k_tex_pack   = f.k[VP_FE_TEX_PACK];
    pool->k_scan       = f.k[VP_FE_SCAN];
+   pool->k_ia         = f.k[VP_FE_IA];
+   pool->k_setup_ia   = f.k[VP_FE_SETUP_IA];
    pool->fe_module    = f.module;
    return true;
 }
@@ -406,6 +418,113 @@ vp_pool_ensure(vx_device_h dev, struct vp_raster_pool *pool,
    }
    pool->cap_tris = NT; pool->cap_bins = B; pool->cap_keys = K; pool->cap_T = T;
    return true;
+}
+
+/* A draw's input assembly on `q`: the index buffer resident -- or, in user
+ * memory, copied into *user_buf -- and *rec written to the pool. With a
+ * restart index, li[0 .. *nli) are then the ia_k launches that build the
+ * primitive map from it (args in iargs): COUNT, SCAN and EMIT over G CTAs of
+ * T threads, or for a draw of at most VP_IA_ONE_CTA positions per thread of
+ * one CTA, the three in one launch of it. `rec` and `iargs` are read when the
+ * queue runs, so they must outlive it. Returns the record's device address, 0
+ * on failure. */
+static uint64_t
+vp_ia_bind(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
+           struct vp_raster_pool *pool, const struct vp_ia_params *ia, uint32_t instances,
+           uint32_t first_instance, uint32_t G, uint32_t T, vx_buffer_h *user_buf,
+           gfx_ia_t *rec, ia_arg_t iargs[3], vx_launch_info_t li[3], uint32_t *nli)
+{
+   *nli = 0;
+   uint64_t index_dev = 0;
+   if (ia->index_size) {
+      if (ia->index_user) {
+         if (vx_buffer_create(dev, ia->index_bytes, 0, user_buf) != VX_SUCCESS ||
+             vx_buffer_address(*user_buf, &index_dev) != VX_SUCCESS ||
+             vx_enqueue_write(q, *user_buf, 0, ia->index_host, ia->index_bytes, 0, NULL,
+                              NULL) != VX_SUCCESS) {
+            mesa_loge("vortexpipe: raster: user index buffer could not be staged");
+            return 0;
+         }
+         VP_XFER_ADD(up_bytes, ia->index_bytes);
+      } else {
+         vx_buffer_h buf = NULL;
+         uint32_t off = 0;
+         index_dev = vp_screen_resident_addr(screen, ia->index_host, ia->index_bytes, &buf, &off);
+         if (!index_dev) {
+            mesa_loge("vortexpipe: raster: no device memory for the index buffer");
+            return 0;
+         }
+         if (!vp_screen_resident_upload(screen, q, ia->index_host, ia->index_bytes))
+            return 0;
+      }
+   }
+
+   const bool one_cta = ia->count <= VP_IA_ONE_CTA * T;
+   const uint32_t N = one_cta ? T : G * T;
+   const uint64_t tsum_off = (sizeof(gfx_ia_t) + 63u) & ~(uint64_t)63u;
+   const uint64_t part_off = tsum_off + (uint64_t)T * 2u * 4u;
+   const uint64_t map_off  = (part_off + (uint64_t)N * 3u * 4u + 63u) & ~(uint64_t)63u;
+   const uint64_t bytes    = ia->restart ? map_off + (uint64_t)ia->prims * sizeof(gfx_ia_prim_t)
+                                         : tsum_off;
+   if (bytes > pool->ia_cap) {
+      if (pool->ia_buf)
+         vx_buffer_release(pool->ia_buf);
+      pool->ia_buf = NULL;
+      pool->ia_cap = 0;
+      if (vx_buffer_create(dev, bytes, 0, &pool->ia_buf) != VX_SUCCESS ||
+          vx_buffer_address(pool->ia_buf, &pool->ia_dev) != VX_SUCCESS) {
+         mesa_loge("vortexpipe: raster: input-assembly buffer alloc failed");
+         if (pool->ia_buf)
+            vx_buffer_release(pool->ia_buf);
+         pool->ia_buf = NULL;
+         return 0;
+      }
+      pool->ia_cap = bytes;
+   }
+
+   *rec = gfx_ia_t{};
+   rec->index_addr     = index_dev;
+   rec->map_addr       = ia->restart ? pool->ia_dev + map_off : 0u;
+   rec->query_block    = ia->restart ? ia->query_block : 0u;
+   rec->index_size     = ia->index_size;
+   rec->index_limit    = ia->index_size ? ia->index_bytes / ia->index_size : 0u;
+   rec->first          = ia->first;
+   rec->count          = ia->count;
+   rec->base_vertex    = ia->base_vertex;
+   rec->instances      = instances ? instances : 1u;
+   rec->first_instance = first_instance;
+   rec->topology       = ia->topology;
+   rec->per            = ia->per;
+   rec->restart        = ia->restart ? 1u : 0u;
+   rec->restart_index  = ia->restart_index;
+   rec->prims          = ia->prims;
+   rec->query_scale    = ia->query_scale;
+   rec->query_xfb      = ia->query_xfb ? 1u : 0u;
+   rec->gs_invocations = ia->gs_invocations;
+   if (vx_enqueue_write(q, pool->ia_buf, 0, rec, sizeof *rec, 0, NULL, NULL) != VX_SUCCESS) {
+      mesa_loge("vortexpipe: raster: input-assembly record write failed");
+      return 0;
+   }
+   if (ia->restart) {
+      *nli = one_cta ? 1u : 3u;
+      for (uint32_t st = 0; st < *nli; st++) {
+         iargs[st] = ia_arg_t{};
+         iargs[st].ia_addr   = pool->ia_dev;
+         iargs[st].part_addr = pool->ia_dev + part_off;
+         iargs[st].tsum_addr = pool->ia_dev + tsum_off;
+         iargs[st].stage     = one_cta ? IA_STAGE_ALL : st;
+         iargs[st].threads   = N;
+         li[st] = vx_launch_info_t{};
+         li[st].struct_size  = sizeof(li[st]);
+         li[st].kernel       = pool->k_ia;
+         li[st].args_host    = &iargs[st];
+         li[st].args_size    = sizeof(ia_arg_t);
+         li[st].ndim         = 1;
+         li[st].grid_dim[0]  = one_cta || st == IA_STAGE_SCAN ? 1u : G;
+         li[st].block_dim[0] = T;
+      }
+   }
+   return pool->ia_dev;
 }
 
 /* A span's device address for one transfer on `q`. Device memory is used where
@@ -524,6 +643,48 @@ vp_raster_blit(vx_device_h dev, struct vp_raster_pool *pool,
 done:
    vp_span_release(&ds);
    if (tsbuf) vx_buffer_release(tsbuf);
+   if (q) vx_queue_release(q);
+   return ok;
+}
+
+extern "C" bool
+vp_raster_ia_count(struct pipe_screen *screen, vx_device_h dev, struct vp_raster_pool *pool,
+                   const struct vp_ia_params *ia, uint32_t instance_count,
+                   uint32_t first_instance)
+{
+   if (!pool || !ia || !ia->restart)
+      return false;
+   if (!vp_pool_module(dev, pool))
+      return false;
+
+   vx_queue_h q = NULL;
+   vx_buffer_h user_buf = NULL;
+   gfx_ia_t rec;
+   ia_arg_t args[3];
+   vx_launch_info_t li[3];
+   /* COUNT and SCAN find the count; nothing reads the map EMIT would write. A
+    * draw short enough for one CTA does all three in one launch. */
+   vx_command_t cmds[2] = {};
+   uint32_t nli = 0;
+   bool ok = false;
+   uint32_t one = 1, gdim[1] = { 1 }, bdim[1] = { 1 };
+
+   VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(ia count)");
+   VP_CHECK(vx_device_max_occupancy_grid(dev, 1, &one, gdim, bdim),
+            "vx_device_max_occupancy_grid(ia count)");
+   if (!vp_ia_bind(screen, dev, q, pool, ia, instance_count, first_instance, gdim[0],
+                   bdim[0] < VP_FE_MAX_CTA ? bdim[0] : VP_FE_MAX_CTA, &user_buf, &rec, args, li,
+                   &nli))
+      goto done;
+   for (uint32_t st = 0; st < MIN2(nli, 2u); ++st) {
+      cmds[st].type = VX_COMMAND_LAUNCH;
+      cmds[st].data.launch = &li[st];
+   }
+   VP_CHECK(vx_enqueue_draw(q, cmds, MIN2(nli, 2u), 0, NULL, NULL), "vx_enqueue_draw(ia count)");
+   ok = vp_queue_finish(q) == VX_SUCCESS;
+
+done:
+   if (user_buf) vx_buffer_release(user_buf);
    if (q) vx_queue_release(q);
    return ok;
 }
@@ -1173,7 +1334,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                uint32_t instance_count, uint32_t first_instance,
                const struct vp_vs_layout *layout,
                const struct vp_vertex_input *vin,
-               uint64_t index_dev,
+               const struct vp_ia_params *ia,
                uint64_t color_dev, uint64_t depth_dev,
                uint32_t width, uint32_t height,
                const struct vp_om_params *om,
@@ -1309,9 +1470,15 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    /* The front-end working set + colour/depth/texture buffers are resident
     * (pool- / context-owned); only the per-draw VS-output + vertex-input
     * buffers are owned here. */
-   vx_buffer_h vsbuf = NULL, tbuf = NULL, fabuf = NULL;
+   vx_buffer_h vsbuf = NULL, tbuf = NULL, fabuf = NULL, ia_user_buf = NULL;
    /* The geometry stage's records and primitive list. */
    vx_buffer_h gsbuf = NULL, plbuf = NULL, scanbuf = NULL, gxbuf = NULL;
+   /* Read by the queue, so they live until it drains. */
+   gfx_ia_t ia_rec;
+   ia_arg_t ia_args[3];
+   vx_launch_info_t ia_li[3];
+   uint32_t ia_nli = 0;
+   const bool ia_restart = ia && ia->restart;
    /* Borrowed from the screen's residency table -- one per distinct vertex
     * buffer, resident for the resource's life rather than the draw's. */
    vx_buffer_h vbufs_dev[VP_MAX_VERTEX_ATTRIBS] = { NULL };
@@ -1395,13 +1562,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       }
       k_gs = gs ? *gs->kernel_io : NULL;
       k_gs_post = gs_dyn ? *gs->post_io : NULL;
-      if (gs_dyn && !vp_pool_module(dev, pool))
-         goto done;
-
-      if (!vs_only) {
+      if (!vs_only || ia_restart || gs_dyn) {
          if (!vp_pool_module(dev, pool))
             goto done;
-         k_setup   = pool->k_setup;
+         k_setup   = ia && !gs ? pool->k_setup_ia : pool->k_setup;
          k_binning = pool->k_binning;
       }
 
@@ -1439,6 +1603,13 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * latency by eight. */
       const uint32_t T = bdim[0] < VP_FE_MAX_CTA ? bdim[0] : VP_FE_MAX_CTA;
       const uint32_t G = gdim[0];
+
+      const uint64_t ia_dev = ia ? vp_ia_bind(screen, dev, q, pool, ia, inst_count,
+                                              first_instance, G, T, &ia_user_buf, &ia_rec,
+                                              ia_args, ia_li, &ia_nli)
+                                 : 0u;
+      if (ia && !ia_dev)
+         goto done;
 
       /* Lay out (or reuse) the persistent front-end working set, then build
        * the shared pipe_arg_t from the pool's cached device addresses plus
@@ -1503,7 +1674,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       arg.point_size   = rs->point_size;
       arg.point_size_max = rs->point_size_max;
       arg.stipple_strip = rs->stipple_strip ? 1u : 0u;
-      arg.strip_head_addr = rs->strip_heads;
+      /* Setup reads the geometry stage's list when there is one; the input
+       * assembly is the vertex stage's. */
+      arg.ia_addr      = gs ? 0u : ia_dev;
       arg.inst_prims   = inst_count > 1 && !gs ? inst_prims : 0u;
       arg.inst_verts   = inst_count > 1 && !gs ? verts_per_instance : 0u;
 
@@ -1966,9 +2139,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                                    0, NULL, NULL), "vx_enqueue_write(attrtab)");
          vs_argblk[1] = tbuf_dev;
       }
-      /* slot 2: index buffer (u32 index per vertex); 0 = direct (non-indexed)
-       * draw, in which case the VS uses its sequential global id as the vid. */
-      vs_argblk[2] = index_dev;
+      /* slot 2: the draw's gfx_ia_t, which the VS assembles its vertex from; 0
+       * for a list draw without an index buffer, whose vertex is the VS's
+       * sequential global id. */
+      vs_argblk[2] = ia_dev;
       /* Slots 3/4: verts-per-instance + base instance. verts-per-instance is 0
        * for a plain single-instance draw (base 0) so the VS takes the byte-
        * identical non-instanced path (instance = 0, vid = sequential id). When
@@ -2027,6 +2201,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          gs_argblk[VP_GS_ARG_INPUTS]     = gs->inputs;
          gs_argblk[VP_GS_ARG_VIEW]       = view_index;
          gs_argblk[VP_GS_ARG_PROVOKE]    = rs->provoke == 2u;
+         gs_argblk[VP_GS_ARG_IA]         = ia_restart ? ia_dev : 0u;
       }
 
       /* Transform feedback: each captured range is resident like a storage
@@ -2435,18 +2610,43 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
             ADD(pool->k_scan, &sa, sizeof(sa), st == PIPE_SCAN_TOP ? 1u : G, T);
          }
       };
+      /* A restart index's runs are found first: the VS assembles from them.
+       * When they hold no primitive the device skips the rest of the draw from
+       * the map's emission on, so a draw the restarts cut entirely costs the
+       * count alone. A capturing VS still runs: its thread 0 commits the
+       * filled sizes; a capturing geometry stage's scan commits them, so such
+       * a draw runs whole. */
+      vx_launch_info_t ia_guard_li;
+      vx_launch_indirect_t ia_guard_x;
+      size_t ia_guard_at = SIZE_MAX;
+      const struct vp_screen *ia_vps = (const struct vp_screen *)vp_reg_get(screen);
+      const bool ia_guard = ia_restart && ia_vps && ia_vps->cp_indirect &&
+                            !(gs && xfb_draw.mask);
       /* A device-evaluated predicate leads every bundle the draw submits and
-       * skips all of it. */
+       * skips all of it; the restart guard skips what follows the restart scan
+       * in the first bundle, and every later bundle whole. */
       vx_launch_info_t guard_li;
       vx_launch_indirect_t guard_x;
       auto GUARD = [&]() {
-         if (!pred || !pred->pred_addr || cmds.empty())
+         if (cmds.empty())
             return;
-         vp_dev_args_guard(pred, (uint32_t)cmds.size(), &guard_li, &guard_x);
-         vx_command_t g{};
-         g.type = VX_COMMAND_LAUNCH;
-         g.data.launch = &guard_li;
-         cmds.insert(cmds.begin(), g);
+         if (ia_guard_at != SIZE_MAX) {
+            vp_dev_args prims{};
+            prims.pred_addr = ia_dev + offsetof(gfx_ia_t, prims);
+            vp_dev_args_guard(&prims, (uint32_t)(cmds.size() - ia_guard_at), &ia_guard_li,
+                              &ia_guard_x);
+            vx_command_t g{};
+            g.type = VX_COMMAND_LAUNCH;
+            g.data.launch = &ia_guard_li;
+            cmds.insert(cmds.begin() + ia_guard_at, g);
+         }
+         if (pred && pred->pred_addr) {
+            vp_dev_args_guard(pred, (uint32_t)cmds.size(), &guard_li, &guard_x);
+            vx_command_t g{};
+            g.type = VX_COMMAND_LAUNCH;
+            g.data.launch = &guard_li;
+            cmds.insert(cmds.begin(), g);
+         }
       };
       /* Submit what is recorded, wait for it, and start a new command list. */
       bool sub_ok = true;
@@ -2456,10 +2656,21 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                      == VX_SUCCESS &&
                   vx_queue_finish(q, VX_TIMEOUT_INFINITE) == VX_SUCCESS;
          cmds.clear();
+         if (ia_guard_at != SIZE_MAX)
+            ia_guard_at = 0;
          return sub_ok;
       };
 
+      for (uint32_t st = 0; st < ia_nli; ++st) {
+         if (st == IA_STAGE_EMIT && ia_guard && !xfb_draw.mask)
+            ia_guard_at = cmds.size();
+         LAUNCH(&ia_li[st]);
+      }
+      if (ia_nli == 1 && ia_guard && !xfb_draw.mask)
+         ia_guard_at = cmds.size();
       LAUNCH(&vsli);   /* stage 0: vertex shader (folded into the draw) */
+      if (ia_guard && xfb_draw.mask)
+         ia_guard_at = cmds.size();
       if (!gs) {
          if (!vs_only)
             PASSES(num_tris);
@@ -2490,7 +2701,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                 * passes they take is read back once the scan has counted them. */
                uint32_t total = 0;
                /* A predicate that skips the batch leaves no count: none. */
-               if (pred && pred->pred_addr &&
+               if (((pred && pred->pred_addr) || ia_guard_at != SIZE_MAX) &&
                    vx_enqueue_write(q, scanbuf, gsl.totals, &total, 4, 0, NULL, NULL)
                       != VX_SUCCESS) {
                   mesa_loge("vortexpipe: raster: geometry primitive count reset failed");
@@ -2559,6 +2770,7 @@ done:
    if (scanbuf) vx_buffer_release(scanbuf);
    if (gxbuf) vx_buffer_release(gxbuf);
    if (fabuf) vx_buffer_release(fabuf);
+   if (ia_user_buf) vx_buffer_release(ia_user_buf);
    if (fs_desc_buf) vx_buffer_release(fs_desc_buf);
    for (vx_buffer_h b : fs_cbuf_bufs)
       if (b) vx_buffer_release(b);

@@ -246,6 +246,10 @@ struct vp_tr {
    LLVMValueRef   xfb_desc;
    const nir_xfb_info *xfb_info;
    LLVMBasicBlockRef vs_exit;
+   /* The draw's gfx_ia_t (iptr; 0 for a list draw without an index buffer)
+    * and verts-per-instance as the arguments give it (VS arg slots 2 and 3). */
+   LLVMValueRef   ia_desc;
+   LLVMValueRef   vpi_arg;
    LLVMValueRef   attr_table;   /* iptr addr of the {base,stride}[] table */
    /* fragment-shader state (is_fs only) */
    bool           is_fs;
@@ -7242,20 +7246,273 @@ emit_counter_add(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef block, unsigned 
    LLVMPositionBuilderAtEnd(t->b, bb_end);
 }
 
-/* A 64-bit device address field of the xfb descriptor, as an iptr. */
+/* A 64-bit device address field of a descriptor in device memory, as an iptr. */
 static LLVMValueRef
-xfb_addr_field(struct vp_tr *t, LLVMValueRef d, unsigned off)
+desc_addr_field(struct vp_tr *t, LLVMValueRef d, unsigned off)
 {
    LLVMValueRef v = LLVMBuildLoad2(t->b, t->i64,
                                    LLVMBuildIntToPtr(t->b, addk(t, d, off), t->ptr, ""), "");
    return t->iptr == t->i64 ? v : LLVMBuildTrunc(t->b, v, t->i32, "");
 }
 
+uint32_t
+vp_ia_topology(unsigned mode, uint32_t *per)
+{
+   switch ((enum mesa_prim)mode) {
+   case MESA_PRIM_POINTS:                  *per = 1; return GFX_IA_LIST;
+   case MESA_PRIM_LINES:                   *per = 2; return GFX_IA_LIST;
+   case MESA_PRIM_LINE_STRIP:              *per = 2; return GFX_IA_LINE_STRIP;
+   case MESA_PRIM_TRIANGLE_STRIP:          *per = 3; return GFX_IA_TRI_STRIP;
+   case MESA_PRIM_TRIANGLE_FAN:            *per = 3; return GFX_IA_TRI_FAN;
+   case MESA_PRIM_LINES_ADJACENCY:         *per = 4; return GFX_IA_LIST;
+   case MESA_PRIM_LINE_STRIP_ADJACENCY:    *per = 4; return GFX_IA_LINE_STRIP;
+   case MESA_PRIM_TRIANGLES_ADJACENCY:     *per = 6; return GFX_IA_LIST;
+   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY: *per = 6; return GFX_IA_TRI_STRIP_ADJ;
+   default:                                *per = 3; return GFX_IA_LIST;
+   }
+}
+
+/* The input assembly a vertex-shader variant is compiled for. */
+struct vp_ia_spec {
+   bool     on;
+   uint32_t topo, per, isz;
+   bool     restart, prov, gs_input;
+};
+
+static struct vp_ia_spec
+vs_ia_spec(const struct vp_tr *t)
+{
+   struct vp_ia_spec sp = { 0 };
+   if (!t->vs_fetch || !t->vs_fetch->ia_mode)
+      return sp;
+   sp.on      = true;
+   sp.topo    = vp_ia_topology(t->vs_fetch->ia_mode - 1u, &sp.per);
+   sp.isz     = t->vs_fetch->ia_index_size;
+   sp.restart = t->vs_fetch->ia_restart;
+   sp.prov    = t->vs_fetch->ia_provoke_last;
+   sp.gs_input = t->vs_fetch->ia_gs_input;
+   return sp;
+}
+
+/* The draw's assembled counts (gfx_ia_t): primitives per instance, instances
+ * and the first instance, with the variant's vertices per primitive. */
+struct vp_ia_counts {
+   LLVMValueRef per, prims, instances, first_instance;
+};
+
+static struct vp_ia_counts
+emit_vs_ia_counts(struct vp_tr *t)
+{
+   struct vp_ia_counts c;
+   c.per = LLVMConstInt(t->i32, vs_ia_spec(t).per, false);
+   c.prims = emit_load_i32(t, addk(t, t->ia_desc, offsetof(gfx_ia_t, prims)));
+   c.instances = emit_load_i32(t, addk(t, t->ia_desc, offsetof(gfx_ia_t, instances)));
+   c.first_instance = emit_load_i32(t, addk(t, t->ia_desc, offsetof(gfx_ia_t, first_instance)));
+   return c;
+}
+
+/* Thread `gid` of a draw `vpi` vertices per instance -- 0 for one instance at
+ * the base -- shades vertex *vert of instance *inst. */
+static void
+emit_vs_instance(struct vp_tr *t, LLVMValueRef gid, LLVMValueRef vpi, LLVMValueRef *inst,
+                 LLVMValueRef *vert)
+{
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef vpi_is0 = LLVMBuildICmp(t->b, LLVMIntEQ, vpi, zero, "vpi0");
+   /* guard the div/rem against a zero divisor on the non-instanced fast path */
+   LLVMValueRef vpi_safe = LLVMBuildSelect(t->b, vpi_is0, LLVMConstInt(t->i32, 1, false), vpi,
+                                           "vpisafe");
+   *inst = LLVMBuildSelect(t->b, vpi_is0, zero, LLVMBuildUDiv(t->b, gid, vpi_safe, "instq"),
+                           "instance");
+   *vert = LLVMBuildSelect(t->b, vpi_is0, gid, LLVMBuildURem(t->b, gid, vpi_safe, "vertr"),
+                           "logvert");
+}
+
+/* Whether the thread shades a vertex of the primitives the draw's assembly
+ * made, a count only the device knows under a restart index. */
+static LLVMValueRef
+emit_vs_ia_in_draw(struct vp_tr *t, const struct vp_ia_counts *c)
+{
+   LLVMValueRef verts = LLVMBuildMul(t->b, c->prims, c->per, "ia_verts");
+   LLVMValueRef inst_on = LLVMBuildICmp(t->b, LLVMIntNE, t->vpi_arg,
+                                        LLVMConstInt(t->i32, 0, false), "");
+   LLVMValueRef limit = LLVMBuildSelect(t->b, inst_on,
+                                        LLVMBuildMul(t->b, verts, c->instances, ""), verts,
+                                        "ia_limit");
+   return LLVMBuildICmp(t->b, LLVMIntULT, t->vraw, limit, "ia_in_draw");
+}
+
+#define IA_K(v) LLVMConstInt(t->i32, (v), false)
+#define IA_FIELD(f) emit_load_i32(t, addk(t, t->ia_desc, offsetof(gfx_ia_t, f)))
+
+/* The application's index at draw position `pos`, 0 past the bound buffer. A
+ * narrow index is read as the aligned word that holds it. Leaves the builder
+ * in the block the paths join. */
+static LLVMValueRef
+emit_vs_ia_index(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef pos, uint32_t isz)
+{
+   LLVMBasicBlockRef bb_fetch = LLVMAppendBasicBlockInContext(t->ctx, fn, "ia_fetch");
+   LLVMBasicBlockRef bb_got   = LLVMAppendBasicBlockInContext(t->ctx, fn, "ia_fetched");
+   LLVMValueRef at = LLVMBuildAdd(t->b, LLVMBuildZExt(t->b, IA_FIELD(first), t->i64, ""),
+                                  LLVMBuildZExt(t->b, pos, t->i64, ""), "ia_at");
+   LLVMValueRef inb = LLVMBuildICmp(t->b, LLVMIntULT, at,
+                                    LLVMBuildZExt(t->b, IA_FIELD(index_limit), t->i64, ""),
+                                    "ia_inb");
+   LLVMBasicBlockRef from = LLVMGetInsertBlock(t->b);
+   LLVMBuildCondBr(t->b, inb, bb_fetch, bb_got);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_fetch);
+   LLVMValueRef at_i = t->iptr == t->i64 ? at : LLVMBuildTrunc(t->b, at, t->i32, "");
+   LLVMValueRef ea = LLVMBuildAdd(t->b,
+      desc_addr_field(t, t->ia_desc, offsetof(gfx_ia_t, index_addr)),
+      LLVMBuildMul(t->b, at_i, vp_iptr_const(t, isz), ""), "ia_ea");
+   LLVMValueRef v;
+   if (isz == 4) {
+      v = emit_load_i32(t, ea);
+   } else {
+      LLVMValueRef word = emit_load_i32(t, LLVMBuildAnd(t->b, ea, vp_iptr_const(t, ~(uint64_t)3), ""));
+      LLVMValueRef sh = LLVMBuildShl(t->b,
+         emit_to_i32(t, LLVMBuildAnd(t->b, ea, vp_iptr_const(t, 3), "")), IA_K(3), "");
+      v = LLVMBuildAnd(t->b, LLVMBuildLShr(t->b, word, sh, ""), IA_K((1u << (8 * isz)) - 1u),
+                       "ia_raw");
+   }
+   LLVMBasicBlockRef fetch_tail = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_got);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_got);
+   LLVMValueRef raw = LLVMBuildPhi(t->b, t->i32, "ia_index");
+   LLVMValueRef rv[2] = { IA_K(0), v };
+   LLVMBasicBlockRef rb[2] = { from, fetch_tail };
+   LLVMAddIncoming(raw, rv, rb, 2);
+   return raw;
+}
+
+/* Strip-with-adjacency corner k of the triangle whose last position is `last`
+ * in the run beginning at `run` (gfx_frontend_abi.h, GFX_IA_TRI_STRIP_ADJ). The
+ * last triangle of a run takes b+5 for its second adjacent vertex: it is last
+ * when the two positions after it are not both in its run. */
+static LLVMValueRef
+emit_vs_ia_strip_adj(struct vp_tr *t, LLVMValueRef fn, const struct vp_ia_spec *sp,
+                     LLVMValueRef last, LLVMValueRef run, LLVMValueRef k)
+{
+   LLVMValueRef b = LLVMBuildSub(t->b, last, IA_K(5), "ia_b");
+   LLVMValueRef next = LLVMBuildICmp(t->b, LLVMIntULT, LLVMBuildAdd(t->b, last, IA_K(2), ""),
+                                     IA_FIELD(count), "ia_next");
+   if (sp->restart) {
+      LLVMValueRef ri = IA_FIELD(restart_index);
+      LLVMValueRef i1 = emit_vs_ia_index(t, fn, LLVMBuildAdd(t->b, last, IA_K(1), ""), sp->isz);
+      LLVMValueRef i2 = emit_vs_ia_index(t, fn, LLVMBuildAdd(t->b, last, IA_K(2), ""), sp->isz);
+      LLVMValueRef cut = LLVMBuildOr(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, i1, ri, ""),
+                                     LLVMBuildICmp(t->b, LLVMIntEQ, i2, ri, ""), "ia_cut");
+      next = LLVMBuildAnd(t->b, next, LLVMBuildNot(t->b, cut, ""), "");
+   }
+   LLVMValueRef slot[6] = {
+      b,
+      LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, b, run, ""),
+                      LLVMBuildAdd(t->b, b, IA_K(1), ""), LLVMBuildSub(t->b, b, IA_K(2), ""), ""),
+      LLVMBuildAdd(t->b, b, IA_K(2), ""),
+      LLVMBuildAdd(t->b, b, LLVMBuildSelect(t->b, next, IA_K(6), IA_K(5), ""), ""),
+      LLVMBuildAdd(t->b, b, IA_K(4), ""),
+      LLVMBuildAdd(t->b, b, IA_K(3), ""),
+   };
+   /* An odd triangle of its run reverses its winding: (0, 5, 4, 3, 2, 1) of the
+    * slots, the order a geometry shader reads it in whatever the provoking
+    * vertex; drawn without one in last-vertex mode, (2, 1, 0, 5, 4, 3), which
+    * puts the provoking vertex where flat inputs read it. */
+   LLVMValueRef odd = LLVMBuildICmp(t->b, LLVMIntNE,
+      LLVMBuildAnd(t->b, LLVMBuildSub(t->b, b, run, ""), IA_K(2), ""), IA_K(0), "ia_adj_odd");
+   LLVMValueRef k_odd = sp->prov && !sp->gs_input
+      ? LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntULT, k, IA_K(3), ""),
+                        LLVMBuildSub(t->b, IA_K(2), k, ""), LLVMBuildSub(t->b, IA_K(8), k, ""), "")
+      : LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, k, IA_K(0), ""),
+                        IA_K(0), LLVMBuildSub(t->b, IA_K(6), k, ""), "");
+   LLVMValueRef ks = LLVMBuildSelect(t->b, odd, k_odd, k, "ia_adj_k");
+   LLVMValueRef pos = slot[0];
+   for (unsigned i = 1; i < 6; i++)
+      pos = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, ks, IA_K(i), ""), slot[i], pos, "");
+   return pos;
+}
+
+/* The vertex the draw's assembly places at vertex j of the thread's instance:
+ * corner j % per of primitive j / per, at the position the topology puts it --
+ * in closed form, or from ia_k's map under a restart index -- and there the
+ * application's index plus the base vertex, or the position itself without an
+ * index buffer. The variant's topology, index size, restart and provoking mode
+ * are compiled in. */
+static LLVMValueRef
+emit_vs_ia_vertex(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef j)
+{
+   const struct vp_ia_spec sp = vs_ia_spec(t);
+   LLVMValueRef pos;
+   if (sp.topo == GFX_IA_LIST && !sp.restart) {
+      pos = j;
+   } else {
+      LLVMValueRef per = IA_K(sp.per);
+      LLVMValueRef p = LLVMBuildUDiv(t->b, j, per, "ia_p");
+      LLVMValueRef k = LLVMBuildSub(t->b, j, LLVMBuildMul(t->b, p, per, ""), "ia_k");
+      LLVMValueRef last, run;
+      if (sp.restart) {
+         LLVMValueRef ent = LLVMBuildAdd(t->b,
+            desc_addr_field(t, t->ia_desc, offsetof(gfx_ia_t, map_addr)),
+            LLVMBuildMul(t->b, vp_to_iptr(t, p), vp_iptr_const(t, sizeof(gfx_ia_prim_t)), ""), "");
+         last = emit_load_i32(t, addk(t, ent, offsetof(gfx_ia_prim_t, last)));
+         run  = emit_load_i32(t, addk(t, ent, offsetof(gfx_ia_prim_t, run)));
+      } else {
+         last = sp.topo == GFX_IA_LIST
+              ? LLVMBuildAdd(t->b, LLVMBuildMul(t->b, p, per, ""), IA_K(sp.per - 1u), "")
+              : sp.topo == GFX_IA_TRI_STRIP_ADJ
+              ? LLVMBuildAdd(t->b, LLVMBuildShl(t->b, p, IA_K(1), ""), IA_K(5), "")
+              : LLVMBuildAdd(t->b, p, IA_K(sp.per - 1u), "");
+         run = IA_K(0);
+      }
+      LLVMValueRef base = LLVMBuildSub(t->b, last, IA_K(sp.per - 1u), "ia_base");
+      switch (sp.topo) {
+      case GFX_IA_TRI_STRIP: {
+         /* An odd triangle of a strip's run swaps two vertices to keep its
+          * winding: the first two when the provoking vertex is last, else the
+          * last two. */
+         LLVMValueRef odd = LLVMBuildICmp(t->b, LLVMIntNE,
+            LLVMBuildAnd(t->b, LLVMBuildSub(t->b, last, run, ""), IA_K(1), ""), IA_K(0), "ia_odd");
+         LLVMValueRef k_swap = sp.prov
+            ? LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntULT, k, IA_K(2), ""),
+                              LLVMBuildSub(t->b, IA_K(1), k, ""), k, "")
+            : LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, k, IA_K(0), ""), IA_K(0),
+                              LLVMBuildSub(t->b, IA_K(3), k, ""), "");
+         pos = LLVMBuildAdd(t->b, base, LLVMBuildSelect(t->b, odd, k_swap, k, ""), "ia_pos");
+         break;
+      }
+      case GFX_IA_TRI_FAN:
+         /* A fan's hub is its run's first vertex: first, or last when the
+          * provoking vertex is last. */
+         pos = sp.prov
+            ? LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, k, IA_K(0), ""), run,
+                              LLVMBuildAdd(t->b, LLVMBuildSub(t->b, last, IA_K(2), ""), k, ""), "")
+            : LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, k, IA_K(2), ""), run,
+                              LLVMBuildAdd(t->b, LLVMBuildSub(t->b, last, IA_K(1), ""), k, ""), "");
+         break;
+      case GFX_IA_TRI_STRIP_ADJ:
+         pos = emit_vs_ia_strip_adj(t, fn, &sp, last, run, k);
+         break;
+      default:
+         pos = LLVMBuildAdd(t->b, base, k, "ia_pos");
+         break;
+      }
+   }
+   if (!sp.isz)
+      return pos;
+   LLVMValueRef raw = emit_vs_ia_index(t, fn, pos, sp.isz);
+   return LLVMBuildAdd(t->b, raw, IA_FIELD(base_vertex), "ia_vid");
+}
+
+#undef IA_FIELD
+#undef IA_K
+
 /* Transform-feedback capture (gfx_xfb_desc_t): each thread whose vertex is
  * one of its primitive's own copies the vertex's captured components from its
  * record into every buffer with room for the whole primitive, at its
  * closed-form slot past the filled size; thread 0 then commits the advanced
- * sizes and the written count. */
+ * sizes and the written count. A thread past the draw's assembled vertices
+ * comes here with no vertex, for thread 0's commit. */
 static void
 emit_vs_xfb(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
 {
@@ -7268,9 +7525,13 @@ emit_vs_xfb(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
 
    const LLVMValueRef d = t->xfb_desc;
    const LLVMValueRef gid = t->vraw;
+   const bool has_ia = vs_ia_spec(t).on;
+   struct vp_ia_counts iac = { 0 };
+   if (has_ia)
+      iac = emit_vs_ia_counts(t);
    LLVMValueRef per  = emit_load_i32(t, addk(t, d, VP_XFB_PER));
    LLVMValueRef mask = emit_load_i32(t, addk(t, d, VP_XFB_MASK));
-   LLVMValueRef off_rd = xfb_addr_field(t, d, VP_XFB_OFF_RD);
+   LLVMValueRef off_rd = desc_addr_field(t, d, VP_XFB_OFF_RD);
    /* The thread's record is vertex k of its primitive's group. An adjacency
     * group captures only the primitive's own vertices: the middle two of a
     * line's four, the even three of a triangle's six. */
@@ -7299,7 +7560,8 @@ emit_vs_xfb(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
                    per, ""), t->i64, "xfb_endv");
 
    LLVMValueRef live[4] = { NULL }, off[4] = { NULL }, size[4] = { NULL };
-   LLVMValueRef fits_all = LLVMConstInt(LLVMInt1TypeInContext(t->ctx), 1, false);
+   LLVMValueRef fits_all = has_ia ? emit_vs_ia_in_draw(t, &iac)
+                                  : LLVMConstInt(LLVMInt1TypeInContext(t->ctx), 1, false);
    for (unsigned b = 0; b < 4; b++) {
       if (!(xfb->buffers_written & (1u << b)))
          continue;
@@ -7328,7 +7590,7 @@ emit_vs_xfb(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
       LLVMBuildCondBr(t->b, LLVMBuildAnd(t->b, LLVMBuildAnd(t->b, fits_all, live[b], ""),
                                          own, ""), bb_w, bb_n);
       LLVMPositionBuilderAtEnd(t->b, bb_w);
-      LLVMValueRef dst = LLVMBuildAdd(t->b, xfb_addr_field(t, d, VP_XFB_BASE + 8u * b),
+      LLVMValueRef dst = LLVMBuildAdd(t->b, desc_addr_field(t, d, VP_XFB_BASE + 8u * b),
          LLVMBuildAdd(t->b, vp_to_iptr(t, off[b]),
                       LLVMBuildMul(t->b, vp_to_iptr(t, slot),
                                    vp_iptr_const(t, xfb->buffers[b].stride), ""), ""),
@@ -7357,7 +7619,8 @@ emit_vs_xfb(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
    LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, gid, LLVMConstInt(t->i32, 0, false), ""),
                    bb_c, bb_end);
    LLVMPositionBuilderAtEnd(t->b, bb_c);
-   LLVMValueRef w = emit_load_i32(t, addk(t, d, VP_XFB_PRIMS));
+   LLVMValueRef w = has_ia ? LLVMBuildMul(t->b, iac.prims, iac.instances, "xfb_prims")
+                           : emit_load_i32(t, addk(t, d, VP_XFB_PRIMS));
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
    for (unsigned b = 0; b < 4; b++) {
       if (!live[b])
@@ -7373,7 +7636,7 @@ emit_vs_xfb(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
                                        LLVMBuildICmp(t->b, LLVMIntULT, fit, w, ""), ""),
                           fit, w, "xfb_w");
    }
-   LLVMValueRef off_wr = xfb_addr_field(t, d, VP_XFB_OFF_WR);
+   LLVMValueRef off_wr = desc_addr_field(t, d, VP_XFB_OFF_WR);
    LLVMValueRef wverts = LLVMBuildMul(t->b, w, per, "xfb_wverts");
    for (unsigned b = 0; b < 4; b++) {
       LLVMValueRef v = live[b]
@@ -7385,14 +7648,13 @@ emit_vs_xfb(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
          : emit_load_i32(t, addk(t, off_rd, 4u * b));
       emit_store_i32(t, addk(t, off_wr, 4u * b), v);
    }
-   emit_counter_add(t, fn, xfb_addr_field(t, d, VP_XFB_QUERY), GFX_QC_XFB_WRITTEN, w);
+   emit_counter_add(t, fn, desc_addr_field(t, d, VP_XFB_QUERY), GFX_QC_XFB_WRITTEN, w);
    LLVMBuildBr(t->b, bb_end);
    LLVMPositionBuilderAtEnd(t->b, bb_end);
 }
 
 static void emit_counter_add(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef block,
                              unsigned slot, LLVMValueRef n);
-static LLVMValueRef xfb_addr_field(struct vp_tr *t, LLVMValueRef d, unsigned off);
 
 /* Whether geometry-stage buffer b captures vertex stream `stream`. */
 static bool
@@ -7420,7 +7682,7 @@ emit_gs_xfb_prim(struct vp_tr *t, LLVMValueRef rec_base, unsigned stream, LLVMVa
                    bb_on, bb_end);
    LLVMPositionBuilderAtEnd(t->b, bb_on);
    LLVMValueRef mask = emit_load_i32(t, addk(t, d, VP_XFB_MASK));
-   LLVMValueRef off_rd = xfb_addr_field(t, d, VP_XFB_OFF_RD);
+   LLVMValueRef off_rd = desc_addr_field(t, d, VP_XFB_OFF_RD);
    LLVMValueRef endv = LLVMBuildZExt(t->b,
       LLVMBuildMul(t->b, LLVMBuildAdd(t->b, n, LLVMConstInt(t->i32, 1, false), ""),
                    LLVMConstInt(t->i32, per, false), ""), t->i64, "gsxfb_endv");
@@ -7449,7 +7711,7 @@ emit_gs_xfb_prim(struct vp_tr *t, LLVMValueRef rec_base, unsigned stream, LLVMVa
       LLVMBuildCondBr(t->b, LLVMBuildAnd(t->b, fits_all, live[b], ""), bb_w, bb_n);
       LLVMPositionBuilderAtEnd(t->b, bb_w);
       const unsigned stride = xfb->buffers[b].stride;
-      LLVMValueRef dst0 = LLVMBuildAdd(t->b, xfb_addr_field(t, d, VP_XFB_BASE + 8u * b),
+      LLVMValueRef dst0 = LLVMBuildAdd(t->b, desc_addr_field(t, d, VP_XFB_BASE + 8u * b),
          LLVMBuildAdd(t->b, vp_to_iptr(t, off[b]),
             LLVMBuildMul(t->b, vp_to_iptr(t, n), vp_iptr_const(t, per * stride), ""), ""), "");
       for (unsigned v = 0; v < per; v++) {
@@ -7494,7 +7756,7 @@ emit_gs_xfb_commit(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
       bb_c, bb_end);
    LLVMPositionBuilderAtEnd(t->b, bb_c);
    LLVMValueRef mask = emit_load_i32(t, addk(t, d, VP_XFB_MASK));
-   LLVMValueRef off_rd = xfb_addr_field(t, d, VP_XFB_OFF_RD);
+   LLVMValueRef off_rd = desc_addr_field(t, d, VP_XFB_OFF_RD);
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
    LLVMValueRef live[4] = { NULL }, off[4] = { NULL }, w[4] = { NULL };
    for (unsigned b = 0; b < 4; b++) {
@@ -7522,7 +7784,7 @@ emit_gs_xfb_commit(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
                                  fit, w[st], "");
       }
    }
-   LLVMValueRef off_wr = xfb_addr_field(t, d, VP_XFB_OFF_WR);
+   LLVMValueRef off_wr = desc_addr_field(t, d, VP_XFB_OFF_WR);
    for (unsigned b = 0; b < 4; b++) {
       LLVMValueRef v = live[b]
          ? LLVMBuildSelect(t->b, live[b],
@@ -7534,7 +7796,7 @@ emit_gs_xfb_commit(struct vp_tr *t, LLVMValueRef fn, const nir_xfb_info *xfb)
    }
    for (unsigned st = 0; st < 4; st++) {
       if (w[st])
-         emit_counter_add(t, fn, xfb_addr_field(t, d, VP_XFB_QUERY), GFX_QC_WRITTEN(st), w[st]);
+         emit_counter_add(t, fn, desc_addr_field(t, d, VP_XFB_QUERY), GFX_QC_WRITTEN(st), w[st]);
    }
    LLVMBuildBr(t->b, bb_end);
    LLVMPositionBuilderAtEnd(t->b, bb_end);
@@ -10545,17 +10807,15 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       LLVMValueRef at64 = LLVMBuildLoad2(t.b, t.i64, atp, "attrtab64");
       t.attr_table = (t.iptr == t.i64) ? at64
                                        : LLVMBuildTrunc(t.b, at64, t.i32, "attrtab");
-      /* arg slot 2: index buffer base (a u32 index per vertex), or 0 for a
-       * direct (non-indexed) draw. On an indexed draw the i-th VS thread must
-       * render index_buf[i], so the vertex id that drives gl_VertexIndex AND
-       * vertex-attribute fetch is resolved through the index buffer here. When
-       * arg[2] == 0 the vid stays the sequential global id, so the non-indexed
-       * path is byte-identical to the prior ABI. */
+      /* arg slot 2: the draw's input assembly (gfx_ia_t), or 0 for a list
+       * draw without an index buffer. The vertex that drives gl_VertexIndex AND
+       * vertex-attribute fetch is the one it places at the thread's corner of
+       * its primitive, read from the application's index buffer; without one
+       * it is the sequential global id, byte-identical to the prior ABI. */
       LLVMValueRef two   = LLVMConstInt(t.i32, 2, false);
-      LLVMValueRef ibp   = LLVMBuildGEP2(t.b, t.i64, t.arg, &two, 1, "");
-      LLVMValueRef ib64  = LLVMBuildLoad2(t.b, t.i64, ibp, "idxbuf64");
-      LLVMValueRef hasix = LLVMBuildICmp(t.b, LLVMIntNE, ib64,
-                                         LLVMConstInt(t.i64, 0, false), "hasidx");
+      LLVMValueRef iap   = LLVMBuildGEP2(t.b, t.i64, t.arg, &two, 1, "");
+      LLVMValueRef ia64  = LLVMBuildLoad2(t.b, t.i64, iap, "ia64");
+      t.ia_desc = (t.iptr == t.i64) ? ia64 : LLVMBuildTrunc(t.b, ia64, t.i32, "ia");
       /* Instancing: arg slot 3 = verts-per-instance (0 => non-instanced fast
        * path, byte-identical to the pre-instancing ABI), slot 4 = base instance
        * (gl_BaseInstance). Thread gid maps to instance = gid / vpi and the
@@ -10598,38 +10858,37 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
          t.xfb_desc = (t.iptr == t.i64) ? x64 : LLVMBuildTrunc(t.b, x64, t.i32, "xfb");
          t.vs_exit = LLVMAppendBasicBlockInContext(t.ctx, fn, "vs_exit");
       }
-      LLVMValueRef vpi_is0   = LLVMBuildICmp(t.b, LLVMIntEQ, vpi,
-                                             LLVMConstInt(t.i32, 0, false), "vpi0");
-      /* guard the div/rem against a zero divisor on the non-instanced fast path */
-      LLVMValueRef vpi_safe  = LLVMBuildSelect(t.b, vpi_is0,
-                                               LLVMConstInt(t.i32, 1, false), vpi, "vpisafe");
-      LLVMValueRef inst_q    = LLVMBuildUDiv(t.b, gid, vpi_safe, "instq");
-      LLVMValueRef vert_r    = LLVMBuildURem(t.b, gid, vpi_safe, "vertr");
-      t.instance = LLVMBuildSelect(t.b, vpi_is0,
-                                   LLVMConstInt(t.i32, 0, false), inst_q, "instance");
-      LLVMValueRef logical_vert = LLVMBuildSelect(t.b, vpi_is0, gid, vert_r, "logvert");
-
-      LLVMValueRef raw_vid = logical_vert; /* in-instance vertex -> vid / index lookup */
+      t.vpi_arg = vpi;
       t.vraw = gid;                        /* sequential global id -> VS output slot */
-      LLVMBasicBlockRef from_bb = LLVMGetInsertBlock(t.b);
-      LLVMBasicBlockRef idx_bb  = LLVMAppendBasicBlockInContext(t.ctx, fn, "vid_idx");
-      LLVMBasicBlockRef cont_bb = LLVMAppendBasicBlockInContext(t.ctx, fn, "vid_cont");
-      LLVMBuildCondBr(t.b, hasix, idx_bb, cont_bb);
-      LLVMPositionBuilderAtEnd(t.b, idx_bb);
-      LLVMValueRef ib_iptr = (t.iptr == t.i64) ? ib64
-                                               : LLVMBuildTrunc(t.b, ib64, t.i32, "idxbuf");
-      LLVMValueRef ioff = LLVMBuildMul(t.b, vp_to_iptr(&t, raw_vid),
-                                       vp_iptr_const(&t, 4), "");
-      LLVMValueRef iea  = LLVMBuildAdd(t.b, ib_iptr, ioff, "");
-      LLVMValueRef idx_vid = LLVMBuildLoad2(t.b, t.i32,
-                               LLVMBuildIntToPtr(t.b, iea, t.ptr, ""), "idxvid");
-      LLVMBuildBr(t.b, cont_bb);
-      LLVMPositionBuilderAtEnd(t.b, cont_bb);
-      LLVMValueRef vphi = LLVMBuildPhi(t.b, t.i32, "vid");
-      LLVMValueRef vin_vals[2]  = { raw_vid, idx_vid };
-      LLVMBasicBlockRef vin_bb[2] = { from_bb, idx_bb };
-      LLVMAddIncoming(vphi, vin_vals, vin_bb, 2);
-      t.vid = vphi;
+      /* A variant for a list draw without an index buffer takes the vertex its
+       * sequential id gives. One for a draw with an input assembly shades the
+       * vertices of the primitives it made -- under a restart index only the
+       * device knows how many: a thread past them shades none and ends here,
+       * through the capture when the shader captures, whose commit thread 0
+       * runs. Its instances are as many vertices apart as its primitives take. */
+      if (!vs_ia_spec(&t).on) {
+         LLVMValueRef vert;
+         emit_vs_instance(&t, gid, vpi, &t.instance, &vert);
+         t.vid = vert;
+      } else {
+         LLVMBasicBlockRef ia_go_bb   = LLVMAppendBasicBlockInContext(t.ctx, fn, "ia_go");
+         LLVMBasicBlockRef ia_past_bb = LLVMAppendBasicBlockInContext(t.ctx, fn, "ia_past");
+         const struct vp_ia_counts iac = emit_vs_ia_counts(&t);
+         t.first_instance = iac.first_instance;
+         LLVMBuildCondBr(t.b, emit_vs_ia_in_draw(&t, &iac), ia_go_bb, ia_past_bb);
+         LLVMPositionBuilderAtEnd(t.b, ia_past_bb);
+         if (t.vs_exit)
+            LLVMBuildBr(t.b, t.vs_exit);
+         else
+            LLVMBuildRetVoid(t.b);
+         LLVMPositionBuilderAtEnd(t.b, ia_go_bb);
+         LLVMValueRef vpi_ia = LLVMBuildSelect(t.b,
+            LLVMBuildICmp(t.b, LLVMIntNE, vpi, LLVMConstInt(t.i32, 0, false), ""),
+            LLVMBuildMul(t.b, iac.prims, iac.per, ""), LLVMConstInt(t.i32, 0, false), "vpi_ia");
+         LLVMValueRef vert;
+         emit_vs_instance(&t, gid, vpi_ia, &t.instance, &vert);
+         t.vid = emit_vs_ia_vertex(&t, fn, vert);
+      }
 
       /* Every arg-block slot this stage reads is resolved above, so t.arg can
        * now be repointed at the VS constant-buffer table (VP_ARG_DESC). The
@@ -10677,6 +10936,44 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       p = LLVMBuildAdd(t.b, p, GS_ARG32(VP_GS_ARG_PRIM_BASE, "gsprimbase"), "gsprim");
       /* gl_PrimitiveIDIn counts the input primitives of one instance. */
       LLVMValueRef ip = GS_ARG32(VP_GS_ARG_INST_PRIMS, "gsinstprims");
+      if (gi->dynamic) {
+         /* Under a restart index only the device knows how many primitives the
+          * vertex stage assembled (gfx_ia_t, every instance as many): a thread
+          * past them makes none, and an instance's primitives are that many. */
+         LLVMValueRef iad = GS_ARGP(VP_GS_ARG_IA, "gsia");
+         LLVMValueRef ia_on = LLVMBuildICmp(t.b, LLVMIntNE, iad, LLVMConstNull(t.iptr), "gsiaon");
+         LLVMBasicBlockRef from = LLVMGetInsertBlock(t.b);
+         LLVMBasicBlockRef ia_bb  = LLVMAppendBasicBlockInContext(t.ctx, fn, "gs_ia");
+         LLVMBasicBlockRef got_bb = LLVMAppendBasicBlockInContext(t.ctx, fn, "gs_ia_got");
+         LLVMBuildCondBr(t.b, ia_on, ia_bb, got_bb);
+         LLVMPositionBuilderAtEnd(t.b, ia_bb);
+         LLVMValueRef ia_prims = emit_load_i32(&t, addk(&t, iad, offsetof(gfx_ia_t, prims)));
+         LLVMValueRef ia_inst = emit_load_i32(&t, addk(&t, iad, offsetof(gfx_ia_t, instances)));
+         LLVMValueRef inst_on = LLVMBuildICmp(t.b, LLVMIntNE, ip, LLVMConstInt(t.i32, 0, false), "");
+         LLVMValueRef ia_live = LLVMBuildSelect(t.b, inst_on,
+            LLVMBuildMul(t.b, ia_prims, ia_inst, ""), ia_prims, "gsialive");
+         LLVMValueRef ia_ip = LLVMBuildSelect(t.b, inst_on, ia_prims, ip, "");
+         LLVMBuildBr(t.b, got_bb);
+         LLVMPositionBuilderAtEnd(t.b, got_bb);
+         LLVMValueRef live = LLVMBuildPhi(t.b, t.i32, "gslive");
+         LLVMValueRef lv[2] = { LLVMConstInt(t.i32, UINT32_MAX, false), ia_live };
+         LLVMBasicBlockRef lb[2] = { from, ia_bb };
+         LLVMAddIncoming(live, lv, lb, 2);
+         LLVMValueRef ipp = LLVMBuildPhi(t.b, t.i32, "gsip");
+         LLVMValueRef iv[2] = { ip, ia_ip };
+         LLVMAddIncoming(ipp, iv, lb, 2);
+         ip = ipp;
+         LLVMBasicBlockRef dead_bb = LLVMAppendBasicBlockInContext(t.ctx, fn, "gs_dead");
+         LLVMBasicBlockRef live_bb = LLVMAppendBasicBlockInContext(t.ctx, fn, "gs_live");
+         LLVMBuildCondBr(t.b, LLVMBuildICmp(t.b, LLVMIntUGE, p, live, ""), dead_bb, live_bb);
+         LLVMPositionBuilderAtEnd(t.b, dead_bb);
+         LLVMValueRef dcounts = LLVMBuildAdd(t.b, GS_ARGP(VP_GS_ARG_COUNTS, "gsdcounts"),
+            LLVMBuildMul(t.b, vp_to_iptr(&t, g), vp_iptr_const(&t, 4u * gi->nregions), ""), "");
+         for (unsigned a = 0; a < gi->nregions; a++)
+            emit_store_i32(&t, addk(&t, dcounts, 4u * a), LLVMConstInt(t.i32, 0, false));
+         LLVMBuildRetVoid(t.b);
+         LLVMPositionBuilderAtEnd(t.b, live_bb);
+      }
       LLVMValueRef ip0 = LLVMBuildICmp(t.b, LLVMIntEQ, ip, LLVMConstInt(t.i32, 0, false), "");
       t.gs_prim_in = LLVMBuildSelect(t.b, ip0, p,
          LLVMBuildURem(t.b, p, LLVMBuildSelect(t.b, ip0, LLVMConstInt(t.i32, 1, false), ip, ""),
@@ -10791,8 +11088,8 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       /* walk the control-flow graph (emits each block's terminator,
        * including the function return). NIR block 0 reuses the prologue's
        * current tail block so they stay contiguous — for the VS this is the
-       * index-resolve merge block (cont_bb), not the original entry, which the
-       * index-buffer branch already terminated. */
+       * block its vertex resolution ends in, not the original entry, which the
+       * prologue's branches already terminated. */
       emit_cfg(&t, impl, fn, LLVMGetInsertBlock(t.b));
       if (t.ok && t.vs_exit) {
          LLVMPositionBuilderAtEnd(t.b, t.vs_exit);
@@ -10894,7 +11191,8 @@ vp_gs_prim_verts(unsigned prim)
 }
 
 bool
-vp_nir_to_llvm_gs(struct nir_shader *nir, char **out_ir, struct vp_gs_info *info)
+vp_nir_to_llvm_gs(struct nir_shader *nir, char **out_ir, struct vp_gs_info *info,
+                  bool counts_on_device)
 {
    memset(info, 0, sizeof *info);
    if (!nir || nir->info.stage != MESA_SHADER_GEOMETRY)
@@ -10916,6 +11214,7 @@ vp_nir_to_llvm_gs(struct nir_shader *nir, char **out_ir, struct vp_gs_info *info
       if (info->static_prims[s] < 0)
          info->dynamic = true;
    }
+   info->dynamic = info->dynamic || counts_on_device;
    if (!info->in_verts || !info->max_vertices) {
       mesa_logw("vortexpipe: geometry shader with no input or output vertices");
       return false;

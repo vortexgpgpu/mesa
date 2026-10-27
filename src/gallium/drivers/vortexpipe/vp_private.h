@@ -489,6 +489,11 @@ struct vp_cso {
    bool     gs_ok;
    bool     gs_stores;
    bool     gs_uses_tex;
+   /* A geometry shader with static counts, translated again on first need to
+    * find them on the device, for draws whose input primitives only the
+    * device counts (a restart index): its own NIR, kernel and residency. */
+   struct nir_shader *gs_nir;
+   struct vp_gs_device_counts *gs_dev;
    unsigned tex_desc_cbuf[VX_TEX_STAGE_COUNT];
    unsigned tex_desc_offset[VX_TEX_STAGE_COUNT];
    /* Each TEX stage's sampler descriptor: its texture's own unless the op
@@ -707,6 +712,17 @@ enum vp_cpu_reason {
    VP_CPU_TRACE_BARRIER,   /* a ray-query trace open at a workgroup barrier */
    VP_CPU_GS,              /* geometry shader the device cannot run, or a batch too large */
    VP_CPU_REASON_COUNT
+};
+
+/* A geometry shader's kernel translated to find its counts on the device. */
+struct vp_gs_device_counts {
+   bool               ok;
+   struct vp_gs_info  info;
+   void              *vxbin;
+   size_t             vxbin_size;
+   vx_module_h        module;
+   vx_kernel_h        kernel;
+   vx_kernel_h        post;
 };
 
 /* Per-context vortexpipe state, keyed by the llvmpipe pipe_context *. */

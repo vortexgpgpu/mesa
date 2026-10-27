@@ -2,9 +2,10 @@
 //
 // Single translation unit that materialises the front-end kernel entries
 // (setup_k stages 0-2, binning_k stages 3-8) for vortexpipe to launch in place
-// of the host graphics::Binning(), plus the pass-end multisample resolve, the
-// image blits, the masked texel fill, the texel copy, the TEX unit's texture
-// pack and the device-wide scan. The logic lives in gfx_frontend_k.h,
+// of the host graphics::Binning(), plus the input assembly of a draw with
+// primitive restart, the pass-end multisample resolve, the image blits, the
+// masked texel fill, the texel copy, the TEX unit's texture pack and the
+// device-wide scan. The logic lives in gfx_frontend_k.h, gfx_ia_k.h,
 // gfx_resolve_k.h, gfx_blit_k.h, gfx_clear_k.h, gfx_copy_k.h, gfx_tex_pack_k.h
 // and gfx_scan_k.h; this file is the compile unit the Vortex kernel toolchain
 // turns into a .vxbin (see Makefile).
@@ -16,6 +17,7 @@
 // and the per-draw fragment shader.
 
 #include "gfx_frontend_k.h"
+#include "gfx_ia_k.h"
 #include "gfx_resolve_k.h"
 #include "gfx_blit_k.h"
 #include "gfx_clear_k.h"

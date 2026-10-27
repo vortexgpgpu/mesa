@@ -254,7 +254,6 @@ struct vp_rast_state {
    uint32_t poly_front, poly_back; /* SETUP_POLY_* by facing, for SETUP_PRIM_POLYGON */
    float    line_width, point_size, point_size_max;
    bool     stipple_strip;       /* the lines are one stippled strip's segments */
-   uint64_t strip_heads;         /* run-head bitmask (device), 0 = one run */
    uint32_t rast;               /* GFX_FS_RAST_PACK: stipple, smoothing, centre */
    uint32_t sample_mask;        /* the pipeline's sample mask (GFX_FS_ARG_SMASK) */
    uint64_t query_block;        /* query counters to count into, 0 = none (GFX_FS_ARG_QUERY) */
@@ -374,6 +373,33 @@ bool vp_gs_batch_fits(const struct vp_gs_info *gi, uint32_t stride);
  * in, each of which advances transform feedback's filled sizes once. */
 uint32_t vp_gs_batches(const struct vp_gs_info *gi, uint32_t stride, uint32_t in_prims);
 
+
+/* A draw's input assembly (gfx_ia_t) as the host issues it. The device reads
+ * the application's index buffer where it lives -- `index_host` is its bytes,
+ * resident with the draw -- and assembles the primitives from it: a draw with
+ * a restart index finds its runs on the device too, and counts its primitives
+ * into `query_block` there, since only the device knows how many there are.
+ * Memory the application owns outside any allocation (`index_user`) is copied
+ * into a buffer of the draw's as it stands. */
+struct vp_ia_params {
+   const void *index_host;      /* the bound index buffer, NULL when not indexed */
+   uint32_t    index_bytes;     /* its size */
+   bool        index_user;
+   uint32_t    index_size;      /* bytes per index, 0 when not indexed */
+   uint32_t    first;           /* the draw's first index */
+   uint32_t    count;           /* its index positions */
+   int32_t     base_vertex;
+   uint32_t    topology;        /* GFX_IA_* */
+   uint32_t    per;             /* vertices per primitive, adjacent ones included */
+   bool        restart;
+   uint32_t    restart_index;
+   uint32_t    prims;           /* primitives per instance; with restart, the bound */
+   uint64_t    query_block;     /* with restart: GFX_QC_* counters, 0 = none */
+   uint32_t    query_scale;     /* draws each primitive counts for */
+   bool        query_xfb;       /* and as needed by a stream query */
+   uint32_t    gs_invocations;  /* a geometry stage's per primitive, 0 = none */
+};
+
 /* Build the resident SW-sampler descriptor for a texture whose (rebased) chain
  * lives at device address `tex_dev`. */
 void vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev,
@@ -390,10 +416,13 @@ void vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev,
  *   vs_vxbin      the compiled vertex shader; launched as stage 0, one thread
  *                 per vertex, writing layout->stride-byte records setup_k
  *                 consumes. VS->setup->bin->FF->FS is one OP_DRAW.
- *   vertex_count  vertices in the draw (3 per triangle).
+ *   vertex_count  vertices the VS shades per instance: per primitive, as
+ *                 assembled (3 per triangle); with restart, for the bound.
  *   layout        VS output record layout (stride + slots) for setup_k and the FS.
  *   vin           vertex-buffer geometry the VS fetches inputs from, or NULL
  *                 for a self-contained VS (gl_VertexIndex only).
+ *   ia            the draw's input assembly, or NULL for a list draw without
+ *                 an index buffer, whose vertex is its position.
  *   color         a width*height R8G8B8A8 host buffer -- on entry the
  *                 cleared framebuffer, on return the rendered image.
  *   om            depth/blend state for the OM unit.
@@ -443,7 +472,7 @@ bool vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                     uint32_t instance_count, uint32_t first_instance,
                     const struct vp_vs_layout *layout,
                     const struct vp_vertex_input *vin,
-                    uint64_t index_dev,
+                    const struct vp_ia_params *ia,
                     uint64_t color_dev, uint64_t depth_dev,
                     uint32_t width, uint32_t height,
                     const struct vp_om_params *om,
@@ -459,6 +488,12 @@ bool vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                     const struct vp_xfb_params *xfb,
                     const struct vp_gs_params *gs,
                     const struct vp_dev_args *pred);
+
+/* Count a draw's primitives into ia->query_block on the device, for a draw
+ * with a restart index that otherwise does no device work. */
+bool vp_raster_ia_count(struct pipe_screen *screen, vx_device_h dev,
+                        struct vp_raster_pool *pool, const struct vp_ia_params *ia,
+                        uint32_t instance_count, uint32_t first_instance);
 
 struct vp_span;
 

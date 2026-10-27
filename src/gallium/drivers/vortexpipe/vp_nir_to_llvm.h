@@ -134,7 +134,7 @@ void vp_free_ir(char *ir);
 #define VP_MAX_SSBO      4
 
 /* The VERTEX stage overlays its own meanings on slots 0-5 (output record
- * buffer, attribute table, index buffer, verts-per-instance, base instance,
+ * buffer, attribute table, input assembly, verts-per-instance, base instance,
  * base vertex -- see vp_raster_draw's vs_argblk), so the slots above describe
  * COMPUTE only.
  * A vertex shader therefore cannot reach its constant buffers through slot 0/1
@@ -178,7 +178,9 @@ void vp_free_ir(char *ir);
  * primitive as it completes, primitive k of thread g being g * stream_prims + k
  * of its stream when the counts are static; otherwise gs_post captures them at
  * the offsets the scan gave the thread. Thread 0 of the vertex kernel, of a
- * geometry kernel with static counts, or the scan, commits the sizes. */
+ * geometry kernel with static counts, or the scan, commits the sizes. A draw
+ * with an input assembly takes its primitive count from there, where a
+ * restart index's count is found on the device, and `prims` is then a bound. */
 #define VP_XFB_BASE     0u
 #define VP_XFB_SIZE     32u
 #define VP_XFB_OFF_RD   48u
@@ -274,7 +276,25 @@ vp_attr_limit(uint64_t buf_size, uint64_t offset, uint32_t stride, uint32_t fmt_
  * few format sets, and the draw selects the variant for the bound one. */
 struct vp_vs_fetch_key {
    uint16_t format[VP_MAX_VERTEX_ATTRIBS];
+   /* The draw's input assembly, which the vertex fetch is compiled for too:
+    * its primitive mode (enum mesa_prim + 1; 0 for a point, line or triangle
+    * list draw without an index buffer, which takes no assembly), index size
+    * (0 without an index buffer), restart, the provoking-vertex mode of a
+    * triangle strip or fan, and whether a geometry
+    * shader takes the primitives, which reads a triangle strip with adjacency
+    * in one order whatever the provoking vertex. The counts, first index
+    * and vertex offset stay run-time values in the draw's gfx_ia_t. */
+   uint8_t  ia_mode;
+   uint8_t  ia_index_size;
+   uint8_t  ia_restart;
+   uint8_t  ia_provoke_last;
+   uint8_t  ia_gs_input;
 };
+
+/* The GFX_IA_* topology that assembles primitive mode `mode` (enum
+ * mesa_prim), and in *per the vertices of each of its primitives, adjacent ones
+ * included. */
+uint32_t vp_ia_topology(unsigned mode, uint32_t *per);
 
 /* vp_nir_to_llvm for a vertex shader whose inputs are fetched as `fetch`
  * describes (NULL: raw 32-bit components). */
@@ -335,8 +355,11 @@ vp_gs_staged_regions(const struct vp_gs_info *gi)
  * whose counts are not static gets a second entry, "gs_post": thread g copies
  * its staged primitives to the dense list at the offset the device-wide scan of
  * the counts gave it (points, which need no staging, are made from their
- * records). */
-bool vp_nir_to_llvm_gs(struct nir_shader *nir, char **out_ir, struct vp_gs_info *info);
+ * records). With `counts_on_device` a shader whose counts are static is
+ * translated that way too, for a draw whose input primitives only the device
+ * counts (VP_GS_ARG_IA). */
+bool vp_nir_to_llvm_gs(struct nir_shader *nir, char **out_ir, struct vp_gs_info *info,
+                       bool counts_on_device);
 
 /* The geometry kernel's arg block (i64 slots). The descriptor table and the
  * transform-feedback descriptor ride the slots the vertex stage gives them. */
@@ -353,6 +376,8 @@ bool vp_nir_to_llvm_gs(struct nir_shader *nir, char **out_ir, struct vp_gs_info 
 #define VP_GS_ARG_PROVOKE    11  /* flat inputs take a primitive's last vertex */
 #define VP_GS_ARG_OFFSETS    13  /* not static: the scanned counts (gs_post) */
 #define VP_GS_ARG_DENSE      14  /* not static: the dense primitive list (gs_post) */
+#define VP_GS_ARG_IA         15  /* not static: the vertex stage's gfx_ia_t when a
+                                     * restart index leaves its count on the device */
 #define VP_GS_ARG_SLOTS      16
 
 /* Where gl_PointSize, gl_ClipDistance and gl_CullDistance sit in the vertex

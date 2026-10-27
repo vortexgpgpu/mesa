@@ -122,6 +122,7 @@ vp_reg_del(const void *key)
  * device address, so whichever is resident must give it up before the other
  * can load. */
 static void vp_cso_evict_module(struct vp_cso *cso);
+static void vp_gs_evict_other(struct vp_cso *cso, bool device_counts);
 static void vp_fs_variant_make_resident(struct vp_cso *cso, int want);
 static void vp_release_startup_fs(struct vp_context *vp);
 static void vp_forget_startup_fs(struct vp_context *vp, const struct vp_cso *cso);
@@ -885,12 +886,30 @@ vp_vs_variant_select(struct vp_cso *cso, const struct vp_vs_fetch_key *key)
    cso->vxbin_size = found >= 0 ? cso->vs_variants[found].vxbin_size : 0;
 }
 
-/* The fetch the bound vertex elements need from the current vertex shader. */
+/* The fetch the bound vertex elements and the draw's input assembly need from
+ * the current vertex shader. A point, line or triangle list draw without an
+ * index buffer takes none. */
 static void
 vp_vs_fetch_key_make(const struct vp_context *vp, const struct vp_cso *vs,
-                     struct vp_vs_fetch_key *key)
+                     const struct pipe_draw_info *info, struct vp_vs_fetch_key *key)
 {
    memset(key, 0, sizeof *key);
+   const bool indexed = info->index_size == 1 || info->index_size == 2 ||
+                        info->index_size == 4;
+   const bool shared = info->mode != MESA_PRIM_POINTS && info->mode != MESA_PRIM_LINES &&
+                       info->mode != MESA_PRIM_TRIANGLES;
+   if (indexed || shared) {
+      key->ia_mode         = (uint8_t)(info->mode + 1u);
+      key->ia_index_size   = indexed ? (uint8_t)info->index_size : 0u;
+      key->ia_restart      = indexed && info->primitive_restart;
+      key->ia_gs_input     = vp->cur_gs && info->mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY;
+      /* Only triangle strips and fans order their vertices by the provoking vertex. */
+      key->ia_provoke_last = (info->mode == MESA_PRIM_TRIANGLE_STRIP ||
+                              info->mode == MESA_PRIM_TRIANGLE_FAN ||
+                              (info->mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY &&
+                               !key->ia_gs_input)) &&
+                             vp->cur_rast && !vp->cur_rast->flatshade_first;
+   }
    const struct vp_velems_cso *ve = vp->cur_velems;
    for (unsigned i = 0; ve && i < ve->num && i < VP_MAX_VERTEX_ATTRIBS; i++) {
       key->format[i] = (uint16_t)vp_vs_fetch_format((enum pipe_format)ve->src_format[i],
@@ -1009,6 +1028,25 @@ vp_cso_evict_module(struct vp_cso *cso)
    if (cso->vx_kernel) { vx_kernel_release(cso->vx_kernel); cso->vx_kernel = NULL; }
    if (cso->vx_kernel_post) { vx_kernel_release(cso->vx_kernel_post); cso->vx_kernel_post = NULL; }
    if (cso->vx_module) { vx_module_release(cso->vx_module); cso->vx_module = NULL; }
+   vp_gs_evict_other(cso, false);
+}
+
+/* Release the geometry kernel a draw does not run -- the one with device
+ * counts when `device_counts` is clear, else the one with static counts -- so
+ * the other can take the stage's device address. */
+static void
+vp_gs_evict_other(struct vp_cso *cso, bool device_counts)
+{
+   struct vp_gs_device_counts *gd = cso->gs_dev;
+   if (device_counts) {
+      if (cso->vx_kernel) { vx_kernel_release(cso->vx_kernel); cso->vx_kernel = NULL; }
+      if (cso->vx_kernel_post) { vx_kernel_release(cso->vx_kernel_post); cso->vx_kernel_post = NULL; }
+      if (cso->vx_module) { vx_module_release(cso->vx_module); cso->vx_module = NULL; }
+   } else if (gd) {
+      if (gd->kernel) { vx_kernel_release(gd->kernel); gd->kernel = NULL; }
+      if (gd->post) { vx_kernel_release(gd->post); gd->post = NULL; }
+      if (gd->module) { vx_module_release(gd->module); gd->module = NULL; }
+   }
 }
 
 /* Release whichever image holds the VP_STARTUP_FS device address so the caller
@@ -1127,8 +1165,10 @@ vp_create_gs_state(struct pipe_context *pipe, const struct pipe_shader_state *st
       cso->num_tex_partners = partners > 0 ? (unsigned)partners : 0u;
       const int pairs = vp_nir_tex_pairs(gs_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
       cso->num_tex_pairs = pairs > 0 ? (unsigned)pairs : 0u;
+      /* A second translation may find static counts on the device. */
+      cso->gs_nir = nir_shader_clone(NULL, gs_nir);
       char *ir = NULL;
-      if (vp_nir_to_llvm_gs(gs_nir, &ir, &cso->gs_info)) {
+      if (vp_nir_to_llvm_gs(gs_nir, &ir, &cso->gs_info, false)) {
          cso->gs_ok = vp_compile_vxbin(ir, VP_STARTUP_GS, vp_nir_uses_sw_abi(gs_nir),
                                        &cso->vxbin, &cso->vxbin_size);
          if (!cso->gs_ok)
@@ -1169,6 +1209,11 @@ vp_delete_gs_state(struct pipe_context *pipe, void *p)
    vp_cso_evict_module(cso);
    vp->lp_delete_gs_state(pipe, cso->lp_cso);
    vp_free_blob(cso->vxbin);
+   if (cso->gs_dev) {
+      vp_free_blob(cso->gs_dev->vxbin);
+      FREE(cso->gs_dev);
+   }
+   ralloc_free(cso->gs_nir);
    FREE(cso);
 }
 
@@ -5057,11 +5102,19 @@ vp_zbounds_make(float zmin, float zmax, bool clip_near, bool clip_far, bool clam
    }
 }
 
+/* The query counters a device draw counts into, 0 while none counts. */
+static uint64_t
+vp_draw_query_block(const struct vp_context *vp)
+{
+   return (!vp->queries_disabled && vp->n_open_counting_queries > vp->n_open_cpu_queries)
+        ? vp->query_block_dev : 0u;
+}
+
 /* `zmin`/`zmax` are the depth ranges of the draw's `slots` viewports. */
 static struct vp_rast_state
 vp_rast_state_make(const struct vp_context *vp, uint32_t cull_mode,
                    const float *zmin, const float *zmax, unsigned slots,
-                   enum mesa_prim mode, float point_size_max, uint64_t strip_heads)
+                   enum mesa_prim mode, float point_size_max)
 {
    const struct vp_rast_cso *r = vp->cur_rast;
    struct vp_rast_state rs = { 0 };
@@ -5088,16 +5141,13 @@ vp_rast_state_make(const struct vp_context *vp, uint32_t cull_mode,
    if (r && !r->multisample)
       rs.rast |= GFX_FS_RAST_CENTRE;
    rs.sample_mask = vp->sample_mask;
-   const bool counting = !vp->queries_disabled;
-   rs.query_block = (counting && vp->n_open_counting_queries > vp->n_open_cpu_queries)
-                  ? vp->query_block_dev : 0u;
-   rs.occ_count = counting && vp->n_open_occlusion > 0;
+   rs.query_block = vp_draw_query_block(vp);
+   rs.occ_count = !vp->queries_disabled && vp->n_open_occlusion > 0;
    if (r && r->line_stipple_enable && lines) {
       rs.rast |= GFX_FS_RAST_PACK(r->line_stipple_pattern, r->line_stipple_factor + 1, false);
       /* A strip's segments carry the counter on, restarting where primitive
        * restart begins a new run. */
       rs.stipple_strip = mode == MESA_PRIM_LINE_STRIP || mode == MESA_PRIM_LINE_STRIP_ADJACENCY;
-      rs.strip_heads = rs.stipple_strip ? strip_heads : 0;
    }
    rs.cull_mode  = cull_mode;
    rs.front_face = vp_front_face(r);
@@ -5279,7 +5329,8 @@ vp_gather_vertex_input(struct pipe_context *pipe, struct vp_context *vp,
        * offset in ONLY for a non-indexed draw, where the device VS's vid is the
        * 0-based draw position; for an INDEXED draw the vid is the index value
        * (already the absolute vertex) and draws[0].start offsets the INDEX buffer
-       * (in vp_gather_index_u32), so folding it here too would double-offset. */
+       * (the input assembly's first index), so folding it here too would
+       * double-offset. */
       /* An instance-rate attribute ignores draws[0].start entirely -- it is
        * indexed by instance, not by draw position -- so the per-vertex start
        * fold must not apply to it. The fold is done in 64 bits: a large first
@@ -5325,73 +5376,6 @@ vp_unmap_vertex_input(struct pipe_context *pipe,
       if (xfers[j]) pipe_buffer_unmap(pipe, xfers[j]);
 }
 
-/* The i-th index of a 1-, 2- or 4-byte index array that holds `avail` of
- * them. One past the end reads as 0, as llvmpipe reads it: a null index
- * buffer (maintenance6) is bound as a one-word zero buffer and read whole. */
-static inline uint32_t
-vp_index_at(const uint8_t *src, unsigned isz, unsigned i, unsigned avail)
-{
-   if (i >= avail)
-      return 0;
-   switch (isz) {
-   case 1:  return src[i];
-   case 2:  return ((const uint16_t *)src)[i];
-   default: return ((const uint32_t *)src)[i];
-   }
-}
-
-/* How many indices the draw's index array holds from its first one on. */
-static unsigned
-vp_index_avail(const struct pipe_draw_info *info, unsigned start)
-{
-   if (info->has_user_indices || !info->index.resource)
-      return UINT_MAX;
-   const unsigned n = info->index.resource->width0 / info->index_size;
-   return start < n ? n - start : 0u;
-}
-
-/* Upload the draw's index buffer to the device as a flat u32-per-vertex array
- * (widening 8/16-bit indices and folding in the base-vertex bias), so the VS can
- * resolve gl_VertexIndex / vertex-attribute fetch on device. Returns the device
- * address + owning buffer (caller releases). False -> caller drops to llvmpipe. */
-static bool
-vp_gather_index_u32(struct pipe_context *pipe, struct vp_context *vp,
-                    const struct pipe_draw_info *info,
-                    const struct pipe_draw_start_count_bias *draws,
-                    uint64_t *out_dev, vx_buffer_h *out_buf)
-{
-   const unsigned isz   = info->index_size;     /* 1, 2 or 4 */
-   const unsigned count = draws[0].count;
-   struct pipe_transfer *xfer = NULL;
-   const uint8_t *src = NULL;
-
-   if (info->has_user_indices) {
-      src = (const uint8_t *)info->index.user;
-   } else if (info->index.resource) {
-      src = (const uint8_t *)pipe_buffer_map(pipe, info->index.resource,
-                                             PIPE_MAP_READ, &xfer);
-   }
-   if (!src)
-      return false;
-   const unsigned avail = vp_index_avail(info, draws[0].start);
-   src += (size_t)draws[0].start * isz;
-
-   uint32_t *u32 = (uint32_t *)malloc((size_t)count * 4u);
-   if (!u32) {
-      if (xfer) pipe_buffer_unmap(pipe, xfer);
-      return false;
-   }
-   const int32_t bias = draws[0].index_bias;    /* base vertex */
-   for (unsigned i = 0; i < count; i++)
-      u32[i] = vp_index_at(src, isz, i, avail) + (uint32_t)bias;
-   VP_XFER_ADD(conv_bytes, (uint64_t)count * 4u);
-
-   bool ok = vp_dev_upload(vp->dev, u32, (size_t)count * 4u, out_buf, out_dev);
-   free(u32);
-   if (xfer) pipe_buffer_unmap(pipe, xfer);
-   return ok;
-}
-
 /* Vertices per primitive of a topology the device path draws. */
 static unsigned
 vp_prim_verts(enum mesa_prim mode)
@@ -5422,207 +5406,54 @@ vp_prim_own_verts(enum mesa_prim mode)
 }
 
 
-/* Topology translation: expand a triangle strip/fan or line strip into a flat
- * u32 LIST index array (source vertex indices in list order) and upload it to
- * the device, so it renders through the indexed list device path (the front
- * end is list-native). A list topology comes here only to have primitive
- * restart resolved. Handles both indexed sources (indices come from the draw's
- * index buffer) and non-indexed sources (identity: source vertex = strip
- * position). `*out_tris` is the emitted primitive count; the device draw runs
- * with count = vp_prim_verts(mode) * (*out_tris). Returns the
- * device address + owning buffer (caller releases); true with *out_tris == 0
- * means nothing to draw and no buffer. False -> drop to llvmpipe. A line strip
- * that restart cuts also gets `*out_heads`, a bitmask after the indices with a
- * bit set for each segment that begins a run, where the stipple counter
- * restarts; 0 otherwise. */
+/* A draw's input assembly as the device takes it: the topology, and for an
+ * indexed draw the application's index buffer, which the device reads where
+ * it lives -- mapped here only for where that is, and kept mapped in *xfer for
+ * the draw. `vertices` is the draw's count trimmed to whole primitives, which
+ * a restart index does not apply to: its runs are what is trimmed. The
+ * primitive count is the topology's closed form; a restart index can only
+ * lower it, to a count the device finds. False when the index buffer cannot be
+ * mapped. */
 static bool
-vp_gather_topology_u32(struct pipe_context *pipe, struct vp_context *vp,
-                       const struct pipe_draw_info *info,
-                       const struct pipe_draw_start_count_bias *draws,
-                       uint64_t *out_dev, vx_buffer_h *out_buf, uint32_t *out_tris,
-                       uint64_t *out_heads)
+vp_ia_make(struct pipe_context *pipe, const struct vp_context *vp,
+           const struct pipe_draw_info *info, const struct pipe_draw_start_count_bias *draw,
+           unsigned vertices, struct vp_ia_params *ia, struct pipe_transfer **xfer)
 {
-   const unsigned count = draws[0].count;
-   const bool lines = info->mode == MESA_PRIM_LINE_STRIP ||
-                      info->mode == MESA_PRIM_LINE_STRIP_ADJACENCY;
-   const bool list = info->mode == MESA_PRIM_TRIANGLES || info->mode == MESA_PRIM_LINES ||
-                     info->mode == MESA_PRIM_POINTS ||
-                     info->mode == MESA_PRIM_LINES_ADJACENCY ||
-                     info->mode == MESA_PRIM_TRIANGLES_ADJACENCY;
-   const unsigned per = vp_prim_verts(info->mode);   /* vertices per emitted primitive */
-   *out_tris = 0;
-   if (count < per)
-      return true;               /* no complete primitive: nothing to draw */
-   const unsigned tris = count - (per - 1);
-   *out_heads = 0;
-
+   memset(ia, 0, sizeof *ia);
+   *xfer = NULL;
    const unsigned isz = info->index_size;
    const bool indexed = isz == 1 || isz == 2 || isz == 4;
-   const int32_t bias = draws[0].index_bias;   /* base vertex */
-   const bool provoking_last = vp->cur_rast && !vp->cur_rast->flatshade_first;
-
-   /* Map a strip position -> source vertex index (post-bias). */
-   struct pipe_transfer *xfer = NULL;
-   const uint8_t *isrc = NULL;
-   unsigned avail = 0;
+   ia->restart = indexed && info->primitive_restart;
+   ia->count   = ia->restart ? draw->count : vertices;
    if (indexed) {
       if (info->has_user_indices) {
-         isrc = (const uint8_t *)info->index.user;
+         /* No allocation holds it: the draw copies the indices it reads. */
+         ia->index_user  = true;
+         ia->index_host  = (const uint8_t *)info->index.user + (size_t)draw->start * isz;
+         ia->index_bytes = ia->count * isz;
       } else if (info->index.resource) {
-         isrc = (const uint8_t *)pipe_buffer_map(pipe, info->index.resource,
-                                                 PIPE_MAP_READ, &xfer);
+         ia->index_host  = pipe_buffer_map(pipe, info->index.resource, PIPE_MAP_READ, xfer);
+         ia->index_bytes = info->index.resource->width0;
+         ia->first       = draw->start;
+         if (!ia->index_host)
+            return false;
+      } else {
+         return false;
       }
-      if (!isrc) return false;
-      avail = vp_index_avail(info, draws[0].start);
-      isrc += (size_t)draws[0].start * info->index_size;
+      ia->index_size    = isz;
+      ia->base_vertex   = draw->index_bias;
+      ia->restart_index = isz == 4 ? info->restart_index
+                                   : info->restart_index & (isz == 2 ? 0xffffu : 0xffu);
    }
-   /* Non-indexed: the device VS fetches attributes at base+vid*stride where the
-    * base already folds draws[0].start (vp_gather_vertex_input), so the vid is
-    * the 0-based strip position. Indexed: vid is the source index value + base
-    * vertex, matching the indexed triangle-list path. */
-   #define VP_SRC_VERT(pos)                                                    \
-      (indexed ? vp_index_at(isrc, isz, pos, avail) + (uint32_t)bias : (uint32_t)(pos))
-
-   const unsigned head_words = lines ? (tris + 31u) / 32u : 0u;
-   uint32_t *u32 = (uint32_t *)malloc(((size_t)tris * per + head_words) * 4u);
-   uint32_t *heads = (uint32_t *)calloc(head_words ? head_words : 1u, 4u);
-   if (!u32 || !heads) {
-      free(u32);
-      free(heads);
-      if (xfer) pipe_buffer_unmap(pipe, xfer);
-      return false;
-   }
-   bool cut = false;
-
-   /* Primitive restart cuts the strip or fan at a reserved index value and
-    * begins a new one at the next position: the two runs must share no
-    * triangle. Walking positions rather than triangles is what makes that
-    * expressible -- a run shorter than three vertices contributes nothing, and
-    * both the strip's alternating winding and the fan's hub are relative to
-    * the run, not to the draw. Without restart there is exactly one run and
-    * this reduces to the original walk. */
-   const bool restart = info->primitive_restart && indexed;
-   const uint32_t restart_index =
-      isz == 4 ? info->restart_index
-               : info->restart_index & (isz == 2 ? 0xffffu : 0xffu);
-   #define VP_RAW_INDEX(pos) vp_index_at(isrc, isz, pos, avail)
-
-   uint32_t w = 0;
-   unsigned run = 0;              /* first position of the current run */
-   if (info->mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) {
-      /* Each run whole: triangle i of the run is its vertices 2i, 2i+2, 2i+4
-       * with the adjacent ones between and after, in the order the
-       * specification lists them, which keeps the strip's winding. That order
-       * does not depend on the provoking-vertex mode, and a geometry shader
-       * reads it as given; drawn without one in last-vertex mode, every other
-       * triangle is rotated to put its provoking vertex, 2i+4, where flat
-       * inputs read it, as llvmpipe draws it. */
-      const bool rot_last = provoking_last && !vp->cur_gs;
-      for (unsigned pos = 0; pos <= count; pos++) {
-         if (pos < count && !(restart && VP_RAW_INDEX(pos) == restart_index))
-            continue;
-         const unsigned n = pos - run;
-         #define E(k) VP_SRC_VERT(run + (k))
-         if (n >= 6) {
-            uint32_t idx[6];
-            idx[0] = E(1); idx[2] = E(0); idx[4] = E(2); idx[3] = E(4);
-            for (unsigned i = 0; i + 5 < n; i += 2) {
-               idx[1] = idx[0];
-               idx[0] = idx[2];
-               idx[2] = idx[4];
-               idx[4] = idx[3];
-               idx[3] = E(i + ((i + 7 < n) ? 6 : 5));
-               idx[5] = E(i + 3);
-               static const unsigned keep[6] = { 0, 1, 2, 3, 4, 5 };
-               static const unsigned last_order[6] = { 2, 1, 0, 5, 4, 3 };
-               static const unsigned rot_first[6] = { 0, 5, 4, 3, 2, 1 };
-               const unsigned *o = !(i & 2) ? keep : rot_last ? last_order : rot_first;
-               for (unsigned k = 0; k < 6; k++)
-                  u32[w++] = idx[o[k]];
-            }
-         }
-         #undef E
-         run = pos + 1;
-      }
-   }
-   for (unsigned pos = 0; pos < count && info->mode != MESA_PRIM_TRIANGLE_STRIP_ADJACENCY;
-        pos++) {
-      if (restart && VP_RAW_INDEX(pos) == restart_index) {
-         run = pos + 1;
-         continue;
-      }
-      const unsigned in_run = pos - run;   /* 0-based position within the run */
-      if (list) {                    /* each run's whole primitives, in order */
-         if ((in_run + 1u) % per == 0u) {
-            for (unsigned k = per; k-- > 0;)
-               u32[w++] = VP_SRC_VERT(pos - k);
-         }
-         continue;
-      }
-      if (in_run < per - 1) {
-         continue;
-      }
-      if (lines) {                   /* (i, i+1): the last vertex is i+1 */
-         if (in_run == per - 1) {
-            const unsigned seg = w / per;
-            heads[seg / 32u] |= 1u << (seg & 31u);
-            cut |= w != 0;
-         }
-         for (unsigned k = per; k-- > 0;)
-            u32[w++] = VP_SRC_VERT(pos - k);
-         continue;
-      }
-      /* Each triangle keeps the facing Vulkan defines for it and puts its
-       * provoking vertex where flat inputs read it: first, or last when the
-       * last-vertex mode is on, which is i+2 for both a strip and a fan. A
-       * rotation keeps the winding. */
-      if (info->mode == MESA_PRIM_TRIANGLE_STRIP) {
-         if (!(in_run & 1u)) {       /* (i, i+1, i+2) either way */
-            u32[w++] = VP_SRC_VERT(pos - 2);
-            u32[w++] = VP_SRC_VERT(pos - 1);
-            u32[w++] = VP_SRC_VERT(pos);
-         } else if (provoking_last) { /* (i+1, i, i+2) */
-            u32[w++] = VP_SRC_VERT(pos - 1);
-            u32[w++] = VP_SRC_VERT(pos - 2);
-            u32[w++] = VP_SRC_VERT(pos);
-         } else {                    /* (i, i+2, i+1) */
-            u32[w++] = VP_SRC_VERT(pos - 2);
-            u32[w++] = VP_SRC_VERT(pos);
-            u32[w++] = VP_SRC_VERT(pos - 1);
-         }
-      } else if (provoking_last) {   /* MESA_PRIM_TRIANGLE_FAN: (0, i+1, i+2) */
-         u32[w++] = VP_SRC_VERT(run);
-         u32[w++] = VP_SRC_VERT(pos - 1);
-         u32[w++] = VP_SRC_VERT(pos);
-      } else {                       /* MESA_PRIM_TRIANGLE_FAN: (i+1, i+2, 0) */
-         u32[w++] = VP_SRC_VERT(pos - 1);
-         u32[w++] = VP_SRC_VERT(pos);
-         u32[w++] = VP_SRC_VERT(run);
-      }
-   }
-   #undef VP_RAW_INDEX
-   #undef VP_SRC_VERT
-
-   if (w == 0) {                 /* every run shorter than a primitive */
-      free(u32);
-      free(heads);
-      if (xfer) pipe_buffer_unmap(pipe, xfer);
-      return true;
-   }
-
-   const unsigned words = cut ? (w / per + 31u) / 32u : 0u;
-   memcpy(u32 + w, heads, (size_t)words * 4u);
-   VP_XFER_ADD(conv_bytes, ((uint64_t)w + words) * 4u);
-   bool ok = vp_dev_upload(vp->dev, u32, ((size_t)w + words) * 4u, out_buf, out_dev);
-   free(u32);
-   free(heads);
-   if (xfer) pipe_buffer_unmap(pipe, xfer);
-   if (ok) {
-      *out_tris = w / per;
-      if (cut)
-         *out_heads = *out_dev + (uint64_t)w * 4u;
-   }
-   return ok;
+   /* With adjacency a primitive's vertices are all its geometry-shader inputs. */
+   ia->topology = vp_ia_topology(info->mode, &ia->per);
+   if (ia->topology == GFX_IA_TRI_STRIP_ADJ)
+      ia->prims = ia->count >= 6 ? (ia->count - 4) / 2 : 0;
+   else if (ia->topology == GFX_IA_LIST)
+      ia->prims = ia->count / ia->per;
+   else
+      ia->prims = ia->count >= ia->per ? ia->count - (ia->per - 1) : 0;
+   return true;
 }
 
 static void
@@ -5650,18 +5481,18 @@ vp_render_condition_mem(struct pipe_context *pipe, struct pipe_resource *buffer,
 
 /* The statistics a device draw defines by its parameters, counted as it is
  * issued: what the input assembler and the vertex stage produce for `views`
- * replays of the draw. `assembled` is the primitive count setup reports for a
- * strip it expands, 0 to derive it from the vertex count. */
+ * replays of the draw. Under a restart index only the device knows how many
+ * primitives it assembles (`device_prims`); it counts them itself. */
 static void
 vp_count_draw(struct vp_context *vp, const struct pipe_draw_info *info,
-              unsigned vertices, unsigned count, uint64_t assembled, unsigned views,
-              bool xfb, const struct vp_gs_info *gs)
+              unsigned vertices, unsigned views, bool xfb, bool device_prims,
+              const struct vp_gs_info *gs)
 {
    if (vp->queries_disabled)
       return;
    const uint64_t inst = (uint64_t)info->instance_count * views;
-   const uint64_t prims = (assembled ? assembled
-      : (uint64_t)u_decomposed_prims_for_vertices(info->mode, count)) * inst;
+   const uint64_t prims = device_prims ? 0u
+      : (uint64_t)u_decomposed_prims_for_vertices(info->mode, vertices) * inst;
    vp->host_qc[GFX_QC_IA_VERTICES]      += (uint64_t)vertices * inst;
    vp->host_qc[GFX_QC_VS_INVOCATIONS]   += (uint64_t)vertices * inst;
    vp->host_qc[GFX_QC_IA_PRIMITIVES]    += prims;
@@ -5917,9 +5748,10 @@ vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso
                  struct vp_cso *gs, struct vp_gs_params *gsp,
                  const struct pipe_draw_info *info, unsigned drawid_offset,
                  const struct pipe_draw_start_count_bias *draws, uint32_t count,
-                 bool indexed, const struct vp_vertex_input *vin, uint64_t index_dev,
+                 bool indexed, const struct vp_vertex_input *vin,
+                 const struct vp_ia_params *ia,
                  const struct vp_rast_state *rs, const struct vp_viewports *vports,
-                 unsigned vertices, uint64_t assembled, bool xfb_counts,
+                 unsigned vertices, bool xfb_counts,
                  const struct vp_dev_args *cond,
                  uint8_t *drawn_views, bool *captured, enum vp_cpu_reason *why)
 {
@@ -5955,20 +5787,19 @@ vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso
                           NULL, 0, NULL, NULL,
                           count, indexed ? 0u : draws[0].start,
                           info->instance_count, info->start_instance,
-                          &vs->vs_layout, vin, index_dev, 0, 0, 0, 0, &om,
+                          &vs->vs_layout, vin, ia, 0, 0, 0, 0, &om,
                           0, NULL, NULL, rs, vmask ? v : 0u, drawid_offset,
                           info->index_size ? draws[0].index_bias : (int32_t)draws[0].start,
                           false, false, false, vports, NULL, &vs_consts, NULL,
                           xfb_pending ? &xfbp : NULL, gs ? gsp : NULL, cond);
       if (ok && xfb_pending) {
          vp_xfb_committed(vp, &xfbp,
-                          gs ? vp_gs_batches(&gs->gs_info, lay->stride, gsp->in_prims) : 1u);
+                          gs ? vp_gs_batches(gsp->info, lay->stride, gsp->in_prims) : 1u);
          xfb_pending = false;
          *captured = true;
       }
       if (ok) {
-         vp_count_draw(vp, info, vertices, count, assembled, 1u, xfb_counts,
-                       gs ? &gs->gs_info : NULL);
+         vp_count_draw(vp, info, vertices, 1u, xfb_counts, ia && ia->restart, gsp ? gsp->info : NULL);
          *drawn_views |= vmask ? (uint8_t)(1u << v) : 0u;
       }
       if (!vmask)
@@ -5984,15 +5815,62 @@ vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso
    return ok;
 }
 
-/* Whether the bound geometry shader runs on the device for a draw of `mode`
- * with vertex shader `vs`; *why says what keeps it off. */
+/* Whether a draw's geometry stage needs its counts found on the device: a
+ * restart index leaves the input primitives to the device to count, so a
+ * kernel with static counts cannot place its output in closed form. */
 static bool
-vp_gs_draw_ok(const struct vp_context *vp, const struct vp_cso *vs, const struct vp_cso *gs,
-              enum mesa_prim mode, enum vp_cpu_reason *why)
+vp_gs_counts_on_device(const struct vp_cso *gs, const struct pipe_draw_info *info)
 {
-   const struct vp_gs_info *gi = &gs->gs_info;
+   const bool indexed = info->index_size == 1 || info->index_size == 2 ||
+                        info->index_size == 4;
+   return indexed && info->primitive_restart && !gs->gs_info.dynamic;
+}
+
+/* The kernel of geometry shader `gs` that finds its counts on the device: its
+ * own when they are not static, otherwise translated again, on first need. */
+static bool
+vp_gs_device_counts(struct vp_cso *gs)
+{
+   if (gs->gs_info.dynamic)
+      return true;
+   if (gs->gs_dev)
+      return gs->gs_dev->ok;
+   gs->gs_dev = CALLOC_STRUCT(vp_gs_device_counts);
+   if (!gs->gs_dev || !gs->gs_nir)
+      return false;
+   struct nir_shader *nir = nir_shader_clone(NULL, gs->gs_nir);
+   char *ir = NULL;
+   if (vp_nir_to_llvm_gs(nir, &ir, &gs->gs_dev->info, true))
+      gs->gs_dev->ok = vp_compile_vxbin(ir, VP_STARTUP_GS, vp_nir_uses_sw_abi(nir),
+                                        &gs->gs_dev->vxbin, &gs->gs_dev->vxbin_size);
+   if (!gs->gs_dev->ok)
+      mesa_loge("vortexpipe: GS .vxbin with device counts failed; its restart draws run on "
+                "llvmpipe");
+   vp_free_ir(ir);
+   ralloc_free(nir);
+   return gs->gs_dev->ok;
+}
+
+/* The description of the geometry kernel a draw runs. */
+static const struct vp_gs_info *
+vp_gs_draw_info(const struct vp_cso *gs, const struct pipe_draw_info *info)
+{
+   return vp_gs_counts_on_device(gs, info) ? &gs->gs_dev->info : &gs->gs_info;
+}
+
+/* Whether the bound geometry shader runs on the device for draw `info` with
+ * vertex shader `vs`; *why says what keeps it off. */
+static bool
+vp_gs_draw_ok(const struct vp_context *vp, const struct vp_cso *vs, struct vp_cso *gs,
+              const struct pipe_draw_info *info, enum vp_cpu_reason *why)
+{
+   const enum mesa_prim mode = info->mode;
    *why = VP_CPU_GS;
-   if (!gs->gs_ok || !gs->vxbin || !vp_gs_batch_fits(gi, gi->layout.stride))
+   if (!gs->gs_ok || !gs->vxbin ||
+       (vp_gs_counts_on_device(gs, info) && !vp_gs_device_counts(gs)))
+      return false;
+   const struct vp_gs_info *gi = vp_gs_draw_info(gs, info);
+   if (!vp_gs_batch_fits(gi, gi->layout.stride))
       return false;
    if (vp_prim_verts(mode) != gi->in_verts) {
       *why = VP_CPU_TOPOLOGY;
@@ -6121,15 +5999,13 @@ vp_draw_vbo(struct pipe_context *pipe,
       return;
    }
 
-   /* Run on Vortex for a simple direct, non-instanced single draw with a
-    * translated VS. Indexed draws are supported on the hardware path: the
-    * index buffer is uploaded (widened to u32) and resolved per-vertex in the
-    * VS (arg slot 2), so the i-th VS thread renders index_buf[i]. Everything
-    * else falls back wholly to llvmpipe. */
+   /* Run on Vortex for a simple direct single draw with a translated VS. The
+    * device assembles the primitives itself: the VS reads each vertex's index
+    * from the application's index buffer where it lives, at the position the
+    * topology gives its corner (vp_ia_make). Everything else falls back wholly
+    * to llvmpipe. */
    bool indexed = info->index_size == 1 || info->index_size == 2 ||
                   info->index_size == 4;
-   /* Strips and fans are expanded to an index list on the host (the front end
-    * is list-native); lists draw as they are. */
    bool expand_strip = info->mode == MESA_PRIM_TRIANGLE_STRIP ||
                    info->mode == MESA_PRIM_TRIANGLE_FAN ||
                    info->mode == MESA_PRIM_LINE_STRIP ||
@@ -6139,11 +6015,6 @@ vp_draw_vbo(struct pipe_context *pipe,
                     info->mode == MESA_PRIM_POINTS ||
                     info->mode == MESA_PRIM_LINES_ADJACENCY ||
                     info->mode == MESA_PRIM_TRIANGLES_ADJACENCY;
-   /* Primitive restart is resolved in that same translation -- the cut lands in
-    * the index list the front end consumes, so the device never sees a restart
-    * index. On a list it drops the primitive the restart leaves incomplete and
-    * starts counting again. Without an index buffer there is no restart index. */
-   bool restart = info->primitive_restart && indexed;
    /* Instancing: a multi-instance draw runs on the device (the VS resolves
     * gl_InstanceIndex and the whole pipeline runs over instance_count ×
     * verts-per-instance vertices). Instance-RATE attributes ride the same path:
@@ -6159,7 +6030,7 @@ vp_draw_vbo(struct pipe_context *pipe,
     * device would take: selecting one may compile and evict the resident VS. */
    if (device_draw && vs->vs_nir) {
       struct vp_vs_fetch_key key;
-      vp_vs_fetch_key_make(vp, vs, &key);
+      vp_vs_fetch_key_make(vp, vs, info, &key);
       vp_vs_variant_select(vs, &key);
    }
    bool simple = device_draw && vs->vxbin && vs->vs_layout.stride;
@@ -6179,9 +6050,9 @@ vp_draw_vbo(struct pipe_context *pipe,
    }
    /* A geometry shader runs on the device between the vertex kernel and
     * setup, or the whole draw runs on llvmpipe, which runs it too. */
-   if (simple && gs && !vp_gs_draw_ok(vp, vs, gs, info->mode, &why))
+   if (simple && gs && !vp_gs_draw_ok(vp, vs, gs, info, &why))
       simple = false;
-   const struct vp_gs_info *gsi = gs ? &gs->gs_info : NULL;
+   const struct vp_gs_info *gsi = simple && gs ? vp_gs_draw_info(gs, info) : NULL;
 
    if (simple) {
       /* Vertices past the last complete primitive start none: the input
@@ -6191,9 +6062,11 @@ vp_draw_vbo(struct pipe_context *pipe,
          return;
       uint32_t count  = vertices;
       uint32_t stride = vs->vs_layout.stride;
-      /* the device draw is indexed whenever it consumes an index buffer: a
-       * genuinely indexed source, or a strip/fan we translate to an index list. */
-      bool dev_indexed = indexed || expand_strip;
+      /* The draw has an input assembly whenever its vertex is not its
+       * position or its primitives are not points, lines or triangles: it
+       * reads an index buffer, its topology shares vertices, or its
+       * primitives carry adjacent vertices (vp_vs_fetch_key_make). */
+      bool dev_indexed = indexed || expand_strip || vp_prim_adjacency(info->mode);
 
       /* The device rasterizer's sample pattern is the fixed 4x table in
        * gfx_frag_rast.h, and the coverage mask it produces is always a 4-sample
@@ -6245,38 +6118,24 @@ vp_draw_vbo(struct pipe_context *pipe,
       bool vin_ok = !vs->vs_layout.needs_vertex_input ||
                     vp_gather_vertex_input(pipe, vp, draws, indexed, &vin, vxfers);
 
-      /* Indexed draw: upload the index buffer (widened to u32) so the VS can
-       * resolve the per-vertex index on device. Strips/fans are translated to a
-       * list index array here (count becomes 3*tris, 2*tris for lines). If the buffer
-       * can't be gathered, drop the whole draw to llvmpipe. */
-      uint64_t    index_dev = 0;
-      uint64_t    strip_heads = 0;
-      /* The primitives the input assembler makes of the draw as issued, for the
-       * statistics; a strip or restart expanded to a list counts them here. */
-      uint64_t    assembled = 0;
-      vx_buffer_h ibuf      = NULL;
-      bool index_ok;
-      if (expand_strip || restart) {
-         uint32_t tris = 0;
-         index_ok = vp_gather_topology_u32(pipe, vp, info, draws,
-                                           &index_dev, &ibuf, &tris, &strip_heads);
-         if (index_ok && tris == 0) {
+      /* The input assembly. The VS shades every vertex of every primitive,
+       * `count` per instance: the closed form, which under a restart index is
+       * the bound the device's count stays within. */
+      struct vp_ia_params ia;
+      struct pipe_transfer *ixfer = NULL;
+      if (dev_indexed) {
+         if (!vp_ia_make(pipe, vp, info, draws, vertices, &ia, &ixfer)) {
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-            return;
+            why = VP_CPU_INDEX_UPLOAD;
+            goto llvmpipe;
          }
-         if (index_ok) {
-            assembled = tris;
-            count = tris * vp_prim_verts(info->mode);
-         }
-      } else {
-         index_ok = !indexed ||
-                    vp_gather_index_u32(pipe, vp, info, draws, &index_dev, &ibuf);
+         count = ia.prims * ia.per;
+         ia.query_block = vp_draw_query_block(vp);
+         ia.query_scale = info->instance_count;
+         ia.query_xfb   = xfb_counts;
+         ia.gs_invocations = gsi ? gsi->invocations : 0u;
       }
-      if (!index_ok) {
-         vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-         why = VP_CPU_INDEX_UPLOAD;
-         goto llvmpipe;
-      }
+      const struct vp_ia_params *iap = dev_indexed ? &ia : NULL;
 
       /* Decide the hardware-raster path up front (caps only, no VS needed) so
        * the supported path can fold the VS into the device draw. The hardware
@@ -6344,19 +6203,22 @@ vp_draw_vbo(struct pipe_context *pipe,
       /* The primitives the rasterizer sees: the geometry shader's output
        * strips, split into lists, or the draw's own. */
       const enum mesa_prim rast_mode = gs ? (enum mesa_prim)gs->gs_info.out_prim : info->mode;
-      const uint64_t rast_heads = gs ? 0u : strip_heads;
       /* The geometry kernel's view of the draw: its input primitives, every
        * instance's, as the list the vertex kernel shades. */
       struct vp_gs_params gsp;
       memset(&gsp, 0, sizeof gsp);
       if (gs) {
          const uint32_t per_inst = count / gs->gs_info.in_verts;
-         gsp.vxbin      = gs->vxbin;
-         gsp.vxbin_size = gs->vxbin_size;
-         gsp.module_io  = &gs->vx_module;
-         gsp.kernel_io  = &gs->vx_kernel;
-         gsp.post_io    = &gs->vx_kernel_post;
-         gsp.info       = &gs->gs_info;
+         /* The kernel that finds its counts on the device and the one with
+          * static counts share the stage's device address: one is resident. */
+         struct vp_gs_device_counts *gd = vp_gs_counts_on_device(gs, info) ? gs->gs_dev : NULL;
+         vp_gs_evict_other(gs, gd != NULL);
+         gsp.vxbin      = gd ? gd->vxbin : gs->vxbin;
+         gsp.vxbin_size = gd ? gd->vxbin_size : gs->vxbin_size;
+         gsp.module_io  = gd ? &gd->module : &gs->vx_module;
+         gsp.kernel_io  = gd ? &gd->kernel : &gs->vx_kernel;
+         gsp.post_io    = gd ? &gd->post : &gs->vx_kernel_post;
+         gsp.info       = gsi;
          gsp.in_prims   = per_inst * info->instance_count;
          gsp.inst_prims = info->instance_count > 1 ? per_inst : 0u;
          gsp.inputs     = vp_gs_inputs(&vs->vs_layout);
@@ -6371,15 +6233,24 @@ vp_draw_vbo(struct pipe_context *pipe,
                            vp->cur_rast->rasterizer_discard)) {
          /* A geometry shader whose counts are not static has to run for an
           * open query to count what it emits. */
-         const bool gs_counts = gs && gs->gs_info.dynamic && vp->n_open_counting_queries &&
+         const bool gs_counts = gs && gsi->dynamic && vp->n_open_counting_queries &&
                                 !vp->queries_disabled;
          if (!vs->vs_stores && !(gs && gs->gs_stores) && !xfb_mask && !gs_counts) {
             vp_dbg("vortexpipe: draw_vbo -> no primitive survives, nothing drawn");
-            vp_count_draw(vp, info, vertices, count, assembled,
-                          vp->fb_viewmask ? util_bitcount(vp->fb_viewmask) : 1u, xfb_counts,
-                          gsi);
+            const unsigned views = vp->fb_viewmask ? util_bitcount(vp->fb_viewmask) : 1u;
+            /* What a restart index leaves is counted where it is found. */
+            const bool dev_prims = iap && ia.restart;
+            bool counted = true;
+            if (dev_prims && ia.query_block) {
+               ia.query_scale = info->instance_count * views;
+               counted = vp_raster_ia_count(pipe->screen, vp->dev, vp->raster_pool, &ia,
+                                            info->instance_count, info->start_instance);
+            }
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-            if (ibuf) vx_buffer_release(ibuf);
+            if (ixfer) pipe_buffer_unmap(pipe, ixfer);
+            if (!counted)
+               goto llvmpipe;
+            vp_count_draw(vp, info, vertices, views, xfb_counts, dev_prims, gsi);
             return;
          }
          bool drew = false;
@@ -6387,21 +6258,20 @@ vp_draw_vbo(struct pipe_context *pipe,
             const struct vp_rast_state rs = vp_rast_state_make(vp, vp_cull_mode(vp->cur_rast),
                                                                slot_zmin, slot_zmax,
                                                                vports.count, rast_mode,
-                                                               pipe->screen->caps.max_point_size,
-                                                               rast_heads);
+                                                               pipe->screen->caps.max_point_size);
             uint8_t drawn_views = 0;
             why = VP_CPU_DEVICE_ERROR;
             drew = vp_draw_vs_batch(pipe, vp, vs, gs, &gsp, info, drawid_offset, draws, count,
                                     indexed,
                                     vs->vs_layout.needs_vertex_input ? &vin : NULL,
-                                    index_dev, &rs, &vports, vertices, assembled,
+                                    iap, &rs, &vports, vertices,
                                     xfb_counts, &cond, &drawn_views, &xfb_captured, &why);
             /* Views the device finished are not drawn or counted again. */
             if (!drew && drawn_views)
                lp_views = vp->fb_viewmask & ~drawn_views;
          }
          vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-         if (ibuf) vx_buffer_release(ibuf);
+         if (ixfer) pipe_buffer_unmap(pipe, ixfer);
          if (drew)
             return;
          if (!vin_ok)
@@ -6602,8 +6472,7 @@ vp_draw_vbo(struct pipe_context *pipe,
          }
          const struct vp_rast_state rs = vp_rast_state_make(vp, cull_mode, slot_zmin, slot_zmax,
                                                             vports.count, rast_mode,
-                                                            pipe->screen->caps.max_point_size,
-                                                            rast_heads);
+                                                            pipe->screen->caps.max_point_size);
          vp_dbg("vortexpipe: rast halfz=%d near_clip=%d zkill=[%d,%d] zclamp=[%d,%d] "
                 "zslots=%u bias=%d provoke=%u", rs.halfz, !rs.near_clip_off, rs.z.zkill_lo,
                 rs.z.zkill_hi, rs.z.zclamp_lo, rs.z.zclamp_hi, rs.zslots,
@@ -6667,7 +6536,7 @@ vp_draw_vbo(struct pipe_context *pipe,
             if (fs_samples && !vp_resolve_tex_from_desc(pipe, vp, fs, (unsigned)s) &&
                 num_stages > 1) {
                vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-               if (ibuf)  vx_buffer_release(ibuf);
+               if (ixfer) pipe_buffer_unmap(pipe, ixfer);
                why = VP_CPU_TEXTURE;
                goto llvmpipe;
             }
@@ -6680,7 +6549,7 @@ vp_draw_vbo(struct pipe_context *pipe,
                 util_format_is_pure_integer(vp_cur_tex_format(vp)) &&
                 vp_vx_tex_format(vp_cur_tex_format(vp), NULL) == VX_TEX_FORMAT_A8R8G8B8) {
                vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-               if (ibuf)  vx_buffer_release(ibuf);
+               if (ixfer) pipe_buffer_unmap(pipe, ixfer);
                why = VP_CPU_TEXTURE;
                goto llvmpipe;
             }
@@ -6919,7 +6788,7 @@ vp_draw_vbo(struct pipe_context *pipe,
                                      &vs->vs_layout,
                                      vs->vs_layout.needs_vertex_input ? &vin
                                                                       : NULL,
-                                     index_dev,
+                                     iap,
                                      color_dev, depth_dev, w, h, &om,
                                      num_tex, tex_dev, tex,
                                      &rs, vmask ? v : 0u, drawid_offset,
@@ -6933,13 +6802,13 @@ vp_draw_vbo(struct pipe_context *pipe,
                                      gs ? &gsp : NULL, &cond);
                if (drew && xfb_pending) {
                   vp_xfb_committed(vp, &xfbp,
-                                   gs ? vp_gs_batches(&gs->gs_info, gs->gs_info.layout.stride,
+                                   gs ? vp_gs_batches(gsp.info, gsp.info->layout.stride,
                                                       gsp.in_prims) : 1u);
                   xfb_pending = false;
                   xfb_captured = true;
                }
                if (drew)
-                  vp_count_draw(vp, info, vertices, count, assembled, 1u, xfb_counts, gsi);
+                  vp_count_draw(vp, info, vertices, 1u, xfb_counts, iap && ia.restart, gsi);
                if (drew)
                   drawn_views |= vmask ? (uint8_t)(1u << v) : 0u;
                if (!drew) {
@@ -6986,12 +6855,12 @@ vp_draw_vbo(struct pipe_context *pipe,
                    count, info->instance_count, info->start_instance, w, h,
                    om.depth_test, om.early_tests, om.earlyz_safe, num_tex);
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-            if (ibuf) vx_buffer_release(ibuf);
+            if (ixfer) pipe_buffer_unmap(pipe, ixfer);
             return;
          }
          if (lp_views) {
             vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-            if (ibuf) vx_buffer_release(ibuf);
+            if (ixfer) pipe_buffer_unmap(pipe, ixfer);
             goto llvmpipe;
          }
          /* hw path failed → fall through to VS-on-Vortex + llvmpipe raster */
@@ -7001,7 +6870,7 @@ vp_draw_vbo(struct pipe_context *pipe,
        * vertex stage on the device. */
       if (vp_strict_mode()) {
          vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-         if (ibuf) vx_buffer_release(ibuf);
+         if (ixfer) pipe_buffer_unmap(pipe, ixfer);
          goto llvmpipe;
       }
 
@@ -7049,7 +6918,7 @@ vp_draw_vbo(struct pipe_context *pipe,
          }
       }
       vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
-      if (ibuf) vx_buffer_release(ibuf);
+      if (ixfer) pipe_buffer_unmap(pipe, ixfer);
    }
 
 llvmpipe:
