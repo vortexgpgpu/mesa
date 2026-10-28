@@ -3405,6 +3405,9 @@ vp_vx_tex_format(enum pipe_format pf, uint32_t *bpp)
       { PIPE_FORMAT_R32G32B32_UINT,     VX_TEX_FORMAT_RGB32UI,        12 },
       { PIPE_FORMAT_R32G32B32_SINT,     VX_TEX_FORMAT_RGB32I,         12 },
       { PIPE_FORMAT_R32G32B32_FLOAT,    VX_TEX_FORMAT_RGB32F,         12 },
+      /* 4:2:2: a texel pair shares a word; texels step two bytes. */
+      { PIPE_FORMAT_G8B8_G8R8_UNORM,    VX_TEX_FORMAT_G8B8G8R8_422,   2 },
+      { PIPE_FORMAT_B8G8_R8G8_UNORM,    VX_TEX_FORMAT_B8G8R8G8_422,   2 },
       /* The stencil aspect of a packed depth/stencil texture, read in place
        * from the packed texel. */
       { PIPE_FORMAT_X24S8_UINT,         VX_TEX_FORMAT_X24S8,      4 },
