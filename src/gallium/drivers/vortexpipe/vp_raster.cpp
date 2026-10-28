@@ -35,6 +35,7 @@
 #include "graphics.h"            /* vortex::graphics::rast_prim_t / rast_tile_header_t */
 #include "gfx_frontend_abi.h"    /* pipe_arg_t, setup_vertex_t, PIPE_STAGE_*, SETUP_* */
 #include "gfx_sw_abi.h"          /* gfx_sw_texstate_t — SW sampler descriptor */
+#include "gfx_tess.h"            /* gfx_tess_patch_t, gfx_tess_draw_t, gfx_tess::process */
 #include "gallivm/lp_bld_jit_types.h"  /* struct lp_jit_buffer (descriptor layout) */
 
 /* The FS descriptor relocation reads a UBO/SSBO descriptor's data pointer at
@@ -200,7 +201,7 @@ struct vp_raster_pool {
    /* The device's shared front end (vp_frontend_get); borrowed, not owned. */
    vx_module_h fe_module;
    vx_kernel_h k_setup, k_binning, k_resolve, k_blit, k_blit_raw, k_clear, k_texel_copy,
-               k_tex_pack, k_scan, k_ia, k_setup_ia;
+               k_tex_pack, k_scan, k_ia, k_setup_ia, k_stitch;
    /* SW sampler / output-merger: small resident descriptors the FS reads
     * (tex via arg[1], om via arg[2]) when the unit is routed to software;
     * created once, rewritten per draw. */
@@ -256,11 +257,12 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
  * eviction: it stays resident until the device goes away. */
 enum vp_frontend_kernel {
    VP_FE_SETUP, VP_FE_BINNING, VP_FE_RESOLVE, VP_FE_BLIT, VP_FE_BLIT_RAW, VP_FE_CLEAR,
-   VP_FE_TEXEL_COPY, VP_FE_TEX_PACK, VP_FE_SCAN, VP_FE_IA, VP_FE_SETUP_IA, VP_FE_COUNT,
+   VP_FE_TEXEL_COPY, VP_FE_TEX_PACK, VP_FE_SCAN, VP_FE_IA, VP_FE_SETUP_IA, VP_FE_STITCH,
+   VP_FE_COUNT,
 };
 static const char *const vp_frontend_kernels[VP_FE_COUNT] = {
    "setup_k", "binning_k", "msaa_resolve_k", "blit_k", "blit_raw_k", "clear_k",
-   "texel_copy_k", "tex_pack_k", "scan_k", "ia_k", "setup_ia_k",
+   "texel_copy_k", "tex_pack_k", "scan_k", "ia_k", "setup_ia_k", "tess_stitch_k",
 };
 struct vp_frontend {
    vx_device_h dev;
@@ -349,6 +351,7 @@ vp_pool_module(vx_device_h dev, struct vp_raster_pool *pool)
    pool->k_scan       = f.k[VP_FE_SCAN];
    pool->k_ia         = f.k[VP_FE_IA];
    pool->k_setup_ia   = f.k[VP_FE_SETUP_IA];
+   pool->k_stitch     = f.k[VP_FE_STITCH];
    pool->fe_module    = f.module;
    return true;
 }
@@ -500,6 +503,7 @@ vp_ia_bind(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
    rec->query_scale    = ia->query_scale;
    rec->query_xfb      = ia->query_xfb ? 1u : 0u;
    rec->gs_invocations = ia->gs_invocations;
+   rec->tess           = ia->tess ? 1u : 0u;
    if (vx_enqueue_write(q, pool->ia_buf, 0, rec, sizeof *rec, 0, NULL, NULL) != VX_SUCCESS) {
       mesa_loge("vortexpipe: raster: input-assembly record write failed");
       return 0;
@@ -1270,13 +1274,6 @@ vp_gs_batch_threads(const struct vp_gs_info *gi, uint32_t stride)
    return (uint32_t)MIN2(prims * gi->invocations, (uint64_t)UINT32_MAX / 2u);
 }
 
-extern "C" uint32_t
-vp_gs_batches(const struct vp_gs_info *gi, uint32_t stride, uint32_t in_prims)
-{
-   const uint32_t in_batch = MAX2(vp_gs_batch_threads(gi, stride) / gi->invocations, 1u);
-   return (in_prims + in_batch - 1u) / in_batch;
-}
-
 /* Where the ordering of a batch whose counts are not static keeps its parts,
  * as byte offsets in one buffer. */
 struct vp_gs_scan_layout {
@@ -1332,6 +1329,101 @@ vp_gs_scan_queries(const struct vp_gs_info *gi, uint64_t query_block, pipe_scan_
    }
 }
 
+extern "C" void
+vp_ts_counts(uint32_t mode, const float *levels, uint32_t counts[3])
+{
+   gfx_tess_patch_t p;
+   gfx_tess::process(mode, levels, levels + 4, &p);
+   counts[0] = p.num_points;
+   counts[1] = p.num_prims;
+   counts[2] = p.num_units;
+}
+
+/* The memory one batch of tessellated patches may hold on the control side:
+ * its control-point and patch records, descriptors, counts and their scan. A
+ * draw with more patches runs as several batches, each drained through the
+ * front end before the next one's control kernel. */
+#define VP_TS_BATCH_BYTES (32u << 20)
+
+/* The budget a batch, and a range of one, stays within: VP_TS_BATCH_BYTES, or
+ * VORTEXPIPE_TS_BATCH_BYTES, which a test sets small, draw by draw, to run a
+ * draw in many. */
+static uint64_t
+vp_ts_budget(void)
+{
+   const char *e = getenv("VORTEXPIPE_TS_BATCH_BYTES");
+   const uint64_t v = e ? strtoull(e, NULL, 0) : 0u;
+   return v ? v : VP_TS_BATCH_BYTES;
+}
+
+static uint64_t
+vp_ts_patch_bytes(const struct vp_ts_params *ts)
+{
+   return (uint64_t)ts->tcs->out_verts * ts->tcs->layout.stride + ts->tcs->patch_stride +
+          sizeof(gfx_tess_patch_t) + 24u;
+}
+
+/* Patches per batch: what the control side's budget holds, and with levels
+ * known on the host, what the evaluation records and list it makes hold. */
+static uint32_t
+vp_ts_batch_patches(const struct vp_ts_params *ts, const uint32_t counts[3])
+{
+   uint32_t batch = (uint32_t)MAX2(MIN2((uint64_t)ts->patches,
+                                        vp_ts_budget() / vp_ts_patch_bytes(ts)), (uint64_t)1);
+   if (ts->static_levels && counts[0]) {
+      const uint64_t per = (uint64_t)counts[0] * ts->tes->layout.stride +
+                           (uint64_t)counts[1] * sizeof(pipe_list_entry_t);
+      batch = (uint32_t)MAX2(MIN2((uint64_t)batch, vp_ts_budget() / per), (uint64_t)1);
+   }
+   return batch;
+}
+
+/* The batches a tessellated draw runs in. */
+static uint32_t
+vp_ts_batches(const struct vp_ts_params *ts)
+{
+   uint32_t counts[3] = { 0, 0, 0 };
+   if (ts->static_levels)
+      vp_ts_counts(ts->tes->mode, ts->tcs->levels, counts);
+   const uint32_t b = vp_ts_batch_patches(ts, counts);
+   return (ts->patches + b - 1u) / b;
+}
+
+/* Where a batch keeps its control-side parts, as byte offsets in one buffer. */
+struct vp_ts_layout {
+   uint64_t cprec;     /* control-point records */
+   uint64_t patchrec;  /* patch records */
+   uint64_t desc;      /* gfx_tess_patch_t per patch */
+   uint64_t counts;    /* uint32[3] per patch */
+   uint64_t offsets;   /* their exclusive scan */
+   uint64_t part;      /* uint32[G * 3] */
+   uint64_t totals;    /* uint32[3] */
+   uint64_t scratch;   /* uint32[G * 2 * T] */
+   uint64_t bytes;
+};
+
+static struct vp_ts_layout
+vp_ts_layout_make(const struct vp_ts_params *ts, uint32_t batch, uint32_t G, uint32_t T)
+{
+   struct vp_ts_layout l = {};
+   uint64_t at = 0;
+   auto take = [&](uint64_t bytes) {
+      const uint64_t o = (at + 15u) & ~(uint64_t)15u;
+      at = o + bytes;
+      return o;
+   };
+   l.cprec    = take((uint64_t)batch * ts->tcs->out_verts * ts->tcs->layout.stride);
+   l.patchrec = take((uint64_t)batch * ts->tcs->patch_stride);
+   l.desc     = take((uint64_t)batch * sizeof(gfx_tess_patch_t));
+   l.counts   = take((uint64_t)batch * 12u);
+   l.offsets  = take((uint64_t)batch * 12u);
+   l.part     = take((uint64_t)G * 12u);
+   l.totals   = take(16u);
+   l.scratch  = take((uint64_t)G * 2u * T * 4u);
+   l.bytes    = at + 16u;
+   return l;
+}
+
 extern "C" bool
 vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                struct vp_raster_pool *pool,
@@ -1358,6 +1450,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                const struct vp_mrt_params *mrt,
                const struct vp_xfb_params *xfb,
                const struct vp_gs_params *gs,
+               const struct vp_ts_params *ts,
                const struct vp_dev_args *pred)
 {
    /* A draw targeting >1 colour attachment exports once per attachment, and the
@@ -1406,25 +1499,43 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
     * primitives on the rasterized stream, three per triangle drawn as lines or
     * points. */
    const struct vp_gs_info *gi = gs ? gs->info : NULL;
-   const struct vp_vs_layout *rl = gs ? &gi->layout : layout;
+   const struct vp_vs_layout *rl = gs ? &gi->layout : ts ? &ts->tes->layout : layout;
    const uint32_t poly = rs->prim_type == SETUP_PRIM_POLYGON ? 3u : 1u;
    const bool gs_dyn = gs && gi->dynamic;
    /* Primitives each geometry thread puts on the rasterized stream (0):
     * exactly, with static counts, or at most. */
    const uint32_t gs_per = !gs || !(gi->stream_mask & 1u) ? 0u
                          : gs_dyn ? gi->max_prims : (uint32_t)MAX2(gi->static_prims[0], 0);
-   const uint32_t gs_threads = gs ? gs->in_prims * gi->invocations : 0u;
+   /* After tessellation the geometry stage's input primitives are the
+    * tessellator's: every patch's, or a bound on them. */
+   uint32_t ts_counts[3] = { 0, 0, 0 };
+   if (ts && ts->static_levels)
+      vp_ts_counts(ts->tes->mode, ts->tcs->levels, ts_counts);
+   const uint64_t gs_in64 = !gs ? 0u : !ts ? (uint64_t)gs->in_prims
+                          : ts->static_levels ? (uint64_t)ts->patches * ts_counts[1]
+                          : (uint64_t)ts->patches * GFX_TESS_MAX_PRIMS;
+   const uint32_t gs_threads = (uint32_t)MIN2(gs_in64 * (gs ? gi->invocations : 0u),
+                                              (uint64_t)UINT32_MAX / 2u);
    /* Threads per batch: whole input primitives whose records, lists and counts
     * fit VP_GS_BATCH_BYTES. */
    const uint32_t gs_batch = gs ? vp_gs_batch_threads(gi, rl->stride) : 0u;
-   const uint64_t num_tris64 = !gs ? (uint64_t)inst_prims * inst_count
-                             : (uint64_t)gs_threads * gs_per * poly;
-   if (num_tris64 > UINT32_MAX) {
+   /* With tessellation, setup reads the evaluation records through the list
+    * the stitch kernel writes: every patch's primitives when the levels are
+    * known on the host, and a bound on them otherwise. */
+   const uint64_t ts_prims = !ts ? 0u
+                           : ts->static_levels ? (uint64_t)ts->patches * ts_counts[1] * poly
+                           : (uint64_t)ts->patches * GFX_TESS_MAX_PRIMS * poly;
+   const uint64_t num_tris64 = gs ? (uint64_t)gs_threads * gs_per * poly
+                             : ts ? ts_prims
+                             : (uint64_t)inst_prims * inst_count;
+   /* A tessellated draw runs batch by batch, each batch's primitives counted
+    * on its own, so a draw-wide bound past 2^32 only says some are made. */
+   if (num_tris64 > UINT32_MAX && !ts) {
       mesa_logw("vortexpipe: raster: draw makes more than 2^32 primitives");
       return false;
    }
-   const uint32_t num_tris = (uint32_t)num_tris64;
-   if (num_tris == 0 && !gs) {
+   const uint32_t num_tris = (uint32_t)MIN2(num_tris64, (uint64_t)UINT32_MAX);
+   if (num_tris == 0 && !gs && !ts) {
       mesa_logw("vortexpipe: raster: draw has no complete primitive");
       return false;
    }
@@ -1489,6 +1600,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    vx_launch_info_t ia_li[3];
    uint32_t ia_nli = 0;
    const bool ia_restart = ia && ia->restart;
+   /* The tessellation stages': the control side, the evaluation records, the
+    * primitive list, the batch descriptors and the shared patch descriptor. */
+   vx_buffer_h tsbuf = NULL, tesbuf = NULL, tlbuf = NULL, tdbuf = NULL, tpbuf = NULL;
    /* Borrowed from the screen's residency table -- one per distinct vertex
     * buffer, resident for the resource's life rather than the draw's. */
    vx_buffer_h vbufs_dev[VP_MAX_VERTEX_ATTRIBS] = { NULL };
@@ -1504,7 +1618,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    vx_buffer_h fs_partner_buf = NULL;                       /* texture partner tables */
    void *fs_partner_stage = NULL;
    /* The same set for the vertex and geometry stages (vp_stage_table_build). */
-   struct vp_stage_bufs vs_bufs = {}, gs_bufs = {};
+   struct vp_stage_bufs vs_bufs = {}, gs_bufs = {}, tcs_bufs = {}, tes_bufs = {};
    vx_buffer_h mrtbuf = NULL;                          /* gfx_sw_omcolor_t[] */
 
    /* Descriptors the shaders write. A store executes against the device copy of
@@ -1531,7 +1645,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    /* kernels resolved from the residency caches below (the modules persist
     * across draws — caller-owned VS/FS slots + the pool's front end). */
    vx_kernel_h k_vs = NULL, k_gs = NULL, k_gs_post = NULL, kbuf = NULL, k_setup = NULL,
-               k_binning = NULL;
+               k_binning = NULL, k_tcs = NULL, k_tes = NULL;
 
    {
       vx_queue_info_t qi = { sizeof(qi), NULL, VX_QUEUE_PRIORITY_NORMAL, 0 };
@@ -1572,10 +1686,27 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       }
       k_gs = gs ? *gs->kernel_io : NULL;
       k_gs_post = gs_dyn ? *gs->post_io : NULL;
-      if (!vs_only || ia_restart || gs_dyn) {
+      if (ts && *ts->tcs_module_io == NULL) {
+         VP_CHECK(vx_module_load_bytes(dev, ts->tcs_vxbin, ts->tcs_vxbin_size, ts->tcs_module_io),
+                  "vx_module_load_bytes(tcs)");
+         VP_CHECK(vx_module_get_kernel(*ts->tcs_module_io, "main", ts->tcs_kernel_io),
+                  "vx_module_get_kernel(tcs)");
+      }
+      if (ts && *ts->tes_module_io == NULL) {
+         VP_CHECK(vx_module_load_bytes(dev, ts->tes_vxbin, ts->tes_vxbin_size, ts->tes_module_io),
+                  "vx_module_load_bytes(tes)");
+         VP_CHECK(vx_module_get_kernel(*ts->tes_module_io, "main", ts->tes_kernel_io),
+                  "vx_module_get_kernel(tes)");
+         if (ts->tes_xfb_io)
+            VP_CHECK(vx_module_get_kernel(*ts->tes_module_io, "tes_xfb", ts->tes_xfb_io),
+                     "vx_module_get_kernel(tes_xfb)");
+      }
+      k_tcs = ts ? *ts->tcs_kernel_io : NULL;
+      k_tes = ts ? *ts->tes_kernel_io : NULL;
+      if (!vs_only || ia_restart || gs_dyn || ts) {
          if (!vp_pool_module(dev, pool))
             goto done;
-         k_setup   = ia && !gs ? pool->k_setup_ia : pool->k_setup;
+         k_setup   = ia && !gs && !ts ? pool->k_setup_ia : pool->k_setup;
          k_binning = pool->k_binning;
       }
 
@@ -1684,11 +1815,11 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       arg.point_size   = rs->point_size;
       arg.point_size_max = rs->point_size_max;
       arg.stipple_strip = rs->stipple_strip ? 1u : 0u;
-      /* Setup reads the geometry stage's list when there is one; the input
-       * assembly is the vertex stage's. */
-      arg.ia_addr      = gs ? 0u : ia_dev;
-      arg.inst_prims   = inst_count > 1 && !gs ? inst_prims : 0u;
-      arg.inst_verts   = inst_count > 1 && !gs ? verts_per_instance : 0u;
+      /* Setup reads the geometry stage's or the tessellator's list when there
+       * is one; the input assembly is the vertex stage's. */
+      arg.ia_addr      = gs || ts ? 0u : ia_dev;
+      arg.inst_prims   = inst_count > 1 && !gs && !ts ? inst_prims : 0u;
+      arg.inst_verts   = inst_count > 1 && !gs && !ts ? verts_per_instance : 0u;
 
       /* The geometry stage's records and primitive list, which the batch
        * produces ahead of setup. */
@@ -1723,6 +1854,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * the dense one gs_post fills otherwise. */
       arg.prim_index_addr = !gs ? 0u : gs_dyn ? scan_dev + gsl.dense : list_dev;
       arg.list_aux = gs && rl->primid_off >= 0 ? PIPE_LIST_AUX_PRIMID : PIPE_LIST_AUX_NONE;
+      /* Tessellated primitives carry their patch's gl_PrimitiveID. */
+      if (ts)
+         arg.list_aux = PIPE_LIST_AUX_PRIMID;
       arg.adjacency = !gs && rs->adjacency;
 
       /* Colour + depth are render-pass-resident (color_dev / depth_dev) and the
@@ -1794,7 +1928,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * before any descriptor (vp_bda_begin). */
       if (!vp_bda_begin(screen, dev, q,
                         (fs_consts && fs_consts->uses_addr_table) ||
-                        (vs_consts && vs_consts->uses_addr_table), &bda))
+                        (vs_consts && vs_consts->uses_addr_table) ||
+                        (gs && gs->consts && gs->consts->uses_addr_table) ||
+                        (ts && ts->tcs_consts && ts->tcs_consts->uses_addr_table) ||
+                        (ts && ts->tes_consts && ts->tes_consts->uses_addr_table), &bda))
          goto done;
 
       /* Build the resident FS descriptor table — one device buffer per bound
@@ -2129,7 +2266,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       gfx_xfb_desc_t xfb_draw = {};
       /* The geometry stage's, one per batch, and where they live. */
       std::vector<gfx_xfb_desc_t> gs_xfb;
-      uint64_t gx_dev = 0;
+      uint64_t gx_dev = 0, gx_cap = 0;
+      /* Captures committed: each moves the filled sizes to the other half. */
+      uint32_t xfb_commits = 0;
       vs_argblk[0] = vs_out_dev;
       if (vin && vin->num_attrs) {
          /* Upload each distinct vertex-buffer resource once; an attribute then
@@ -2220,7 +2359,66 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          gs_argblk[VP_GS_ARG_INPUTS]     = gs->inputs;
          gs_argblk[VP_GS_ARG_VIEW]       = view_index;
          gs_argblk[VP_GS_ARG_PROVOKE]    = rs->provoke == 2u;
-         gs_argblk[VP_GS_ARG_IA]         = ia_restart ? ia_dev : 0u;
+         gs_argblk[VP_GS_ARG_IA]         = ia_restart && !ts ? ia_dev : 0u;
+      }
+
+      /* The tessellation stages: batches of whole patches whose control-side
+       * records fit VP_TS_BATCH_BYTES, each stage with its own constant-buffer
+       * table. */
+      std::array<uint64_t, VP_TCS_ARG_SLOTS> tcs_argblk{};
+      std::array<uint64_t, VP_TES_ARG_SLOTS> tes_argblk{};
+      struct vp_ts_layout tsl = {};
+      uint64_t ts_dev = 0, td_dev = 0, tp_dev = 0, td_cap = 0;
+      uint32_t ts_batch = 0;
+      /* The patch every patch is, with levels known on the host; at draw scope,
+       * since the queue reads it when it runs. */
+      gfx_tess_patch_t ts_desc = {};
+      if (ts) {
+         ts_batch = vp_ts_batch_patches(ts, ts_counts);
+         tsl = vp_ts_layout_make(ts, ts_batch, G, T);
+         VP_CHECK(vx_buffer_create(dev, tsl.bytes, 0, &tsbuf), "vx_buffer_create(ts)");
+         VP_CHECK(vx_buffer_address(tsbuf, &ts_dev), "vx_buffer_address(ts)");
+         const uint32_t nbatch = (ts->patches + ts_batch - 1u) / ts_batch;
+         td_cap = nbatch * sizeof(gfx_tess_draw_t);
+         VP_CHECK(vx_buffer_create(dev, td_cap, 0, &tdbuf), "vx_buffer_create(ts draws)");
+         VP_CHECK(vx_buffer_address(tdbuf, &td_dev), "vx_buffer_address(ts draws)");
+         if (ts->static_levels) {
+            gfx_tess::process(ts->tes->mode, ts->tcs->levels, ts->tcs->levels + 4, &ts_desc);
+            VP_CHECK(vx_buffer_create(dev, sizeof(ts_desc), 0, &tpbuf),
+                     "vx_buffer_create(ts patch)");
+            VP_CHECK(vx_buffer_address(tpbuf, &tp_dev), "vx_buffer_address(ts patch)");
+            VP_CHECK(vx_enqueue_write(q, tpbuf, 0, &ts_desc, sizeof(ts_desc), 0, NULL, NULL),
+                     "vx_enqueue_write(ts patch)");
+         }
+         uint64_t tcs_desc_dev = 0, tes_desc_dev = 0;
+         if (!vp_stage_table_build(screen, dev, q, ts->tcs_consts, &bda, &asc, wb, &n_wb,
+                                   ARRAY_SIZE(wb), wr, &n_wr, ARRAY_SIZE(wr), &tcs_bufs,
+                                   &tcs_desc_dev) ||
+             !vp_stage_table_build(screen, dev, q, ts->tes_consts, &bda, &asc, wb, &n_wb,
+                                   ARRAY_SIZE(wb), wr, &n_wr, ARRAY_SIZE(wr), &tes_bufs,
+                                   &tes_desc_dev))
+            goto done;
+         tcs_argblk[VP_TCS_ARG_VSREC]        = vs_out_dev;
+         tcs_argblk[VP_TCS_ARG_VSTRIDE]      = layout->stride;
+         tcs_argblk[VP_TCS_ARG_OUT]          = ts_dev + tsl.cprec;
+         tcs_argblk[VP_TCS_ARG_PATCH]        = ts_dev + tsl.patchrec;
+         tcs_argblk[VP_TCS_ARG_DESC_OUT]     = ts->static_levels ? 0u : ts_dev + tsl.desc;
+         tcs_argblk[VP_TCS_ARG_COUNTS]       = ts_dev + tsl.counts;
+         tcs_argblk[VP_TCS_ARG_INST_PATCHES] = ts->inst_patches;
+         tcs_argblk[VP_TCS_ARG_INPUTS]       = ts->tcs_inputs;
+         tcs_argblk[VP_TCS_ARG_VIEW]         = view_index;
+         tcs_argblk[VP_TCS_ARG_IN_VERTS]     = ts->in_verts;
+         tcs_argblk[VP_TCS_ARG_MODE]         = ts->tes->mode;
+         tcs_argblk[VP_TCS_ARG_IA]           = ia_restart ? ia_dev : 0u;
+         tcs_argblk[VP_ARG_DESC]             = tcs_desc_dev;
+         tes_argblk[VP_TES_ARG_CPREC]        = ts_dev + tsl.cprec;
+         tes_argblk[VP_TES_ARG_CPSTRIDE]     = ts->tcs->layout.stride;
+         tes_argblk[VP_TES_ARG_PATCH]        = ts_dev + tsl.patchrec;
+         tes_argblk[VP_TES_ARG_PATCH_STRIDE] = ts->tcs->patch_stride;
+         tes_argblk[VP_TES_ARG_INPUTS]       = ts->tes_inputs;
+         tes_argblk[VP_TES_ARG_VIEW]         = view_index;
+         tes_argblk[VP_TES_ARG_CP_PER]       = ts->tcs->out_verts;
+         tes_argblk[VP_ARG_DESC]             = tes_desc_dev;
       }
 
       /* Transform feedback: each captured range is resident like a storage
@@ -2278,7 +2476,15 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
             VP_CHECK(vx_enqueue_write(q, xfb->state, 16u * xfb->parity, xfb->sizes,
                                       sizeof(xfb->sizes), 0, NULL, NULL),
                      "vx_enqueue_write(xfb sizes)");
-         if (!gs) {
+         if (ts && !gs) {
+            /* The evaluation stage captures range by range of each batch, as
+             * the geometry stage does batch by batch: each range's
+             * descriptor, its primitive count known once the batch's counts
+             * are, is written ahead of its capture. */
+            gx_cap = vp_ts_batches(ts) * sizeof(gfx_xfb_desc_t);
+            VP_CHECK(vx_buffer_create(dev, gx_cap, 0, &gxbuf), "vx_buffer_create(ts xfb)");
+            VP_CHECK(vx_buffer_address(gxbuf, &gx_dev), "vx_buffer_address(ts xfb)");
+         } else if (!gs) {
             if (!pool->xfb_buf) {
                VP_CHECK(vx_buffer_create(dev, sizeof(xfb_draw), 0, &pool->xfb_buf),
                         "vx_buffer_create(xfb)");
@@ -2326,6 +2532,13 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       std::deque<pipe_arg_t> kargs;
       std::deque<pipe_scan_arg_t> sargs;
       std::deque<std::array<uint64_t, VP_GS_ARG_SLOTS>> gargs;
+      std::deque<std::array<uint64_t, VP_TCS_ARG_SLOTS>> tcargs;
+      std::deque<std::array<uint64_t, VP_TES_ARG_SLOTS>> teargs;
+      std::deque<gfx_tess_draw_t> tdraws;
+      /* A tessellation batch's patch ranges, the scan's offsets that cut
+       * them, and the captures' descriptors, one per commit. */
+      std::vector<uint32_t> ts_cut, ts_off;
+      std::deque<gfx_xfb_desc_t> ts_xfb;
 
       /* stage 0: vertex shader (one thread per vertex). */
       vsli.struct_size = sizeof(vsli); vsli.kernel = k_vs;
@@ -2575,6 +2788,25 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          l.block_dim[0] = block;
          LAUNCH(&l);
       };
+      /* A launch of `block`-thread CTAs, as many as the uint32 at word `word`
+       * of the record at `record_addr` needs: the command processor sizes its
+       * grid when the launch reaches it. `block` is a power of two. */
+      std::deque<vx_launch_indirect_t> inds;
+      auto ADD_COUNTED = [&](vx_kernel_h k, const void *args, uint32_t bytes,
+                             uint64_t record_addr, uint8_t word, uint32_t block) {
+         ADD(k, args, bytes, 1u, block);
+         inds.emplace_back();
+         vx_launch_indirect_t &x = inds.back();
+         x = vx_launch_indirect_t{};
+         x.struct_size   = sizeof(x);
+         x.type          = VX_STRUCT_TYPE_LAUNCH_INDIRECT;
+         x.record_addr   = record_addr;
+         x.grid_word[0]  = word;
+         x.grid_word[1]  = VX_INDIRECT_ONE;
+         x.grid_word[2]  = VX_INDIRECT_ONE;
+         x.grid_shift[0] = (uint8_t)util_logbase2(block);
+         lis.back().next = &x;
+      };
       /* One front-end pass over primitives [base, base + n) of the list setup
        * reads -- n a bound when the list's length is on the device at
        * count_addr -- and the fragment launch that shades them. */
@@ -2633,14 +2865,14 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * When they hold no primitive the device skips the rest of the draw from
        * the map's emission on, so a draw the restarts cut entirely costs the
        * count alone. A capturing VS still runs: its thread 0 commits the
-       * filled sizes; a capturing geometry stage's scan commits them, so such
-       * a draw runs whole. */
+       * filled sizes; a capturing geometry stage's scan and a capturing
+       * evaluation stage commit them, so such a draw runs whole. */
       vx_launch_info_t ia_guard_li;
       vx_launch_indirect_t ia_guard_x;
       size_t ia_guard_at = SIZE_MAX;
       const struct vp_screen *ia_vps = (const struct vp_screen *)vp_reg_get(screen);
       const bool ia_guard = ia_restart && ia_vps && ia_vps->cp_indirect &&
-                            !(gs && xfb_draw.mask);
+                            !((gs || ts) && xfb_draw.mask);
       /* A device-evaluated predicate leads every bundle the draw submits and
        * skips all of it; the restart guard skips what follows the restart scan
        * in the first bundle, and every later bundle whole. */
@@ -2680,23 +2912,12 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          return sub_ok;
       };
 
-      for (uint32_t st = 0; st < ia_nli; ++st) {
-         if (st == IA_STAGE_EMIT && ia_guard && !xfb_draw.mask)
-            ia_guard_at = cmds.size();
-         LAUNCH(&ia_li[st]);
-      }
-      if (ia_nli == 1 && ia_guard && !xfb_draw.mask)
-         ia_guard_at = cmds.size();
-      LAUNCH(&vsli);   /* stage 0: vertex shader (folded into the draw) */
-      if (ia_guard && xfb_draw.mask)
-         ia_guard_at = cmds.size();
-      if (!gs) {
-         if (!vs_only)
-            PASSES(num_tris);
-      } else {
+      /* The geometry stage over `in_prims` input primitives, in batches of
+       * whole primitives, each through the front end before the next. */
+      auto GS_RUN = [&](uint32_t in_prims) {
          const uint32_t in_batch = MAX2(batch / gi->invocations, 1u);
-         for (uint32_t p0 = 0; p0 < gs->in_prims; p0 += in_batch) {
-            const uint32_t threads = MIN2(in_batch, gs->in_prims - p0) * gi->invocations;
+         for (uint32_t p0 = 0; p0 < in_prims; p0 += in_batch) {
+            const uint32_t threads = MIN2(in_batch, in_prims - p0) * gi->invocations;
             const uint64_t xd = gx_dev ? gx_dev + (uint64_t)(p0 / in_batch) * sizeof(gfx_xfb_desc_t)
                                        : 0u;
             gargs.push_back(gs_argblk);
@@ -2724,18 +2945,322 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                    vx_enqueue_write(q, scanbuf, gsl.totals, &total, 4, 0, NULL, NULL)
                       != VX_SUCCESS) {
                   mesa_loge("vortexpipe: raster: geometry primitive count reset failed");
-                  goto done;
+                  return false;
                }
                if (!SUBMIT() ||
                    vx_enqueue_read(q, &total, scanbuf, gsl.totals, 4, 0, NULL, NULL)
                       != VX_SUCCESS ||
                    vx_queue_finish(q, VX_TIMEOUT_INFINITE) != VX_SUCCESS) {
                   mesa_loge("vortexpipe: raster: geometry primitive count read-back failed");
-                  goto done;
+                  return false;
                }
                PASSES(total * poly);
             }
          }
+         return true;
+      };
+
+      for (uint32_t st = 0; st < ia_nli; ++st) {
+         if (st == IA_STAGE_EMIT && ia_guard && !xfb_draw.mask)
+            ia_guard_at = cmds.size();
+         LAUNCH(&ia_li[st]);
+      }
+      if (ia_nli == 1 && ia_guard && !xfb_draw.mask)
+         ia_guard_at = cmds.size();
+      LAUNCH(&vsli);   /* stage 0: vertex shader (folded into the draw) */
+      if (ia_guard && xfb_draw.mask)
+         ia_guard_at = cmds.size();
+      if (ts) {
+         const uint32_t M = ts->tcs->out_verts;
+         const bool dyn = !ts->static_levels;
+         /* The most a patch of the draw's domain makes: every level 64. */
+         uint32_t ts_most[3] = { 0, 0, 0 };
+         {
+            const float l64[6] = { 64.0f, 64.0f, 64.0f, 64.0f, 64.0f, 64.0f };
+            const uint32_t m = ts->tes->mode;
+            vp_ts_counts(GFX_TESS_MODE(GFX_TESS_MODE_DOMAIN(m), GFX_TESS_SPACING_EVEN,
+                                       GFX_TESS_MODE_OUT(m)), l64, ts_most);
+         }
+         /* Levels only the device knows, and a full batch's most fits the
+          * records and one front-end pass: the stages after the scan run over
+          * the counts it leaves on the device, with no read-back -- grids the
+          * command processor sizes from them, a pass that reads its count. A
+          * capture or a geometry stage needs the counts on the host. */
+         const bool on_dev = dyn && !gs && !gx_dev && poly == 1u && ia_vps &&
+                             ia_vps->cp_indirect && util_is_power_of_two_nonzero((uint32_t)nt) &&
+                             util_is_power_of_two_nonzero(T) &&
+                             (uint64_t)ts_batch * ((uint64_t)ts_most[0] * ts->tes->layout.stride +
+                                                   (uint64_t)ts_most[1] *
+                                                      sizeof(pipe_list_entry_t)) <=
+                                vp_ts_budget() &&
+                             (uint64_t)ts_batch * ts_most[1] <= pass_cap;
+         /* The evaluation records and the primitive list, which grow when a
+          * batch whose counts come from the device needs more. */
+         uint64_t tes_cap = 0, tl_cap = 0, tes_dev = 0, tl_dev = 0;
+         /* The stitch kernel's CTAs, grid-strided: as many as every core holds
+          * at once. */
+         const uint32_t stitch_ctas = G * MAX2(cta_max / T, 1u);
+         /* Threads per CTA for n threads: whole warps, the CTAs spread over
+          * every core. */
+         auto SPREAD = [&](uint32_t n) {
+            const uint32_t per_core = (uint32_t)((n + nc - 1u) / nc);
+            const uint32_t b = (per_core + (uint32_t)nt - 1u) / (uint32_t)nt * (uint32_t)nt;
+            return MIN2(MAX2(b, (uint32_t)nt), cta_max);
+         };
+         auto ensure = [&](vx_buffer_h *b, uint64_t *cap, uint64_t *addr, uint64_t bytes) {
+            if (bytes <= *cap)
+               return true;
+            if (*b)
+               vx_buffer_release(*b);
+            *b = NULL;
+            *cap = 0;
+            if (vx_buffer_create(dev, bytes, 0, b) != VX_SUCCESS ||
+                vx_buffer_address(*b, addr) != VX_SUCCESS)
+               return false;
+            *cap = bytes;
+            return true;
+         };
+         for (uint32_t c0 = 0, bi = 0; c0 < ts->patches; c0 += ts_batch, bi++) {
+            const uint32_t np = MIN2(ts_batch, ts->patches - c0);
+            /* Control: CTAs of k whole patches, then one for the rest. */
+            const uint32_t k = MAX2(ts->cta_patches, 1u);
+            const uint32_t full = np / k, tail = np % k;
+            for (uint32_t part = 0; part < 2; part++) {
+               const uint32_t grid = part ? (tail ? 1u : 0u) : full;
+               if (!grid)
+                  continue;
+               tcargs.push_back(tcs_argblk);
+               tcargs.back()[VP_TCS_ARG_PATCH_BASE] = part ? full * k : 0u;
+               tcargs.back()[VP_TCS_ARG_DRAW_PATCH] = c0;
+               ADD(k_tcs, tcargs.back().data(), sizeof(tcs_argblk), grid, (part ? tail : k) * M);
+            }
+            uint32_t V = np * ts_counts[0], P = np * ts_counts[1], S = np * ts_counts[2];
+            if (on_dev) {
+               V = np * ts_most[0];
+               P = np * ts_most[1];
+               S = np * ts_most[2];
+            }
+            if (dyn) {
+               /* Each patch's points, primitives and stitch units, ordered by a
+                * device-wide scan; the totals size what follows. */
+               for (uint32_t st = PIPE_SCAN_UP; st <= PIPE_SCAN_DOWN; ++st) {
+                  sargs.emplace_back();
+                  pipe_scan_arg_t &sa = sargs.back();
+                  sa.stage = st;
+                  sa.n = np;
+                  sa.lanes = 3;
+                  sa.chunk = (np + G - 1u) / G;
+                  sa.parts = G;
+                  sa.in_addr = ts_dev + tsl.counts;
+                  sa.out_addr = ts_dev + tsl.offsets;
+                  sa.part_addr = ts_dev + tsl.part;
+                  sa.total_addr = ts_dev + tsl.totals;
+                  sa.scratch_addr = ts_dev + tsl.scratch;
+                  sa.query_addr = ts->query_block;
+                  sa.query_sum = PIPE_SCAN_QC_NONE;
+                  sa.query_lane[0] = GFX_QC_TES_INVOCATIONS | (GFX_QC_PRIMS_GENERATED << 8) |
+                                     (PIPE_SCAN_QC_NONE << 16) | (PIPE_SCAN_QC_NONE << 24);
+                  sa.query_lane[1] = PIPE_SCAN_QC_NONE | (GFX_QC_CLIP_INVOCATIONS << 8) |
+                                     (PIPE_SCAN_QC_NONE << 16) | (PIPE_SCAN_QC_NONE << 24);
+                  sa.query_lane[2] = PIPE_SCAN_QC_NONE | (GFX_QC_CLIP_PRIMITIVES << 8) |
+                                     (PIPE_SCAN_QC_NONE << 16) | (PIPE_SCAN_QC_NONE << 24);
+                  ADD(pool->k_scan, &sa, sizeof(sa), st == PIPE_SCAN_TOP ? 1u : G, T);
+               }
+               uint32_t totals[3] = { 0, 0, 0 };
+               if (on_dev) {
+                  /* bounds, above */
+               } else if ((((pred && pred->pred_addr) || ia_guard_at != SIZE_MAX) &&
+                           /* A predicate that skips the batch leaves no count: none. */
+                           vx_enqueue_write(q, tsbuf, tsl.totals, totals, sizeof totals, 0,
+                                            NULL, NULL) != VX_SUCCESS) ||
+                          !SUBMIT() ||
+                   vx_enqueue_read(q, totals, tsbuf, tsl.totals, sizeof totals, 0, NULL, NULL)
+                      != VX_SUCCESS ||
+                   vx_queue_finish(q, VX_TIMEOUT_INFINITE) != VX_SUCCESS) {
+                  mesa_loge("vortexpipe: raster: tessellation count read-back failed");
+                  goto done;
+               }
+               if (!on_dev) {
+                  V = totals[0];
+                  P = totals[1];
+                  S = totals[2];
+               }
+            }
+            /* The batch's patches in ranges whose evaluation records and list
+             * fit VP_TS_BATCH_BYTES: the whole batch, unless the counts the
+             * device made say it holds more, when the scan's per-patch
+             * offsets cut it -- with no control stage run again. */
+            const uint64_t rstride = ts->tes->layout.stride;
+            auto range_bytes = [&](uint64_t v, uint64_t p) {
+               return v * rstride + p * sizeof(pipe_list_entry_t);
+            };
+            ts_cut.assign({ 0u, np });
+            ts_off.assign({ 0u, 0u, 0u });
+            if (dyn && !on_dev && range_bytes(V, P) > vp_ts_budget()) {
+               ts_off.resize(3 * (size_t)np + 3);
+               if (vx_enqueue_read(q, ts_off.data(), tsbuf, tsl.offsets, 12ull * np, 0, NULL,
+                                   NULL) != VX_SUCCESS ||
+                   vx_queue_finish(q, VX_TIMEOUT_INFINITE) != VX_SUCCESS) {
+                  mesa_loge("vortexpipe: raster: tessellation offset read-back failed");
+                  goto done;
+               }
+               ts_off[3 * (size_t)np] = V;
+               ts_off[3 * (size_t)np + 1] = P;
+               ts_off[3 * (size_t)np + 2] = S;
+               ts_cut.assign(1, 0u);
+               for (uint32_t a = 0, b = 1; a < np; a = b++) {
+                  const uint32_t *fa = &ts_off[3 * (size_t)a];
+                  while (b < np && range_bytes(ts_off[3 * (size_t)(b + 1)] - fa[0],
+                                               ts_off[3 * (size_t)(b + 1) + 1] - fa[1]) <=
+                                      vp_ts_budget())
+                     b++;
+                  ts_cut.push_back(b);
+               }
+            }
+            const uint32_t nr = (uint32_t)ts_cut.size() - 1u;
+            /* A range's first point, primitive and stitch unit in the batch. */
+            auto range_first = [&](uint32_t r, uint32_t lane) {
+               return nr == 1u ? (r ? (lane == 0 ? V : lane == 1 ? P : S) : 0u)
+                               : ts_off[3 * (size_t)ts_cut[r] + lane];
+            };
+            uint64_t rv_max = 0, rp_max = 0;
+            for (uint32_t r = 0; r < nr; r++) {
+               rv_max = MAX2(rv_max, (uint64_t)(range_first(r + 1, 0) - range_first(r, 0)));
+               rp_max = MAX2(rp_max, (uint64_t)(range_first(r + 1, 1) - range_first(r, 1)));
+            }
+            /* Everything recorded before is done when the counts come from the
+             * device, so the buffers can grow and the descriptor slots start
+             * again; with counts known on the host each batch has its slot. */
+            const bool after_read = dyn && !on_dev;
+            const uint32_t slot0 = after_read ? 0u : bi;
+            if (!ensure(&tesbuf, &tes_cap, &tes_dev, MAX2(rv_max * rstride, (uint64_t)16)) ||
+                !ensure(&tlbuf, &tl_cap, &tl_dev,
+                        MAX2(rp_max * sizeof(pipe_list_entry_t), (uint64_t)16)) ||
+                (after_read && !ensure(&tdbuf, &td_cap, &td_dev, nr * sizeof(gfx_tess_draw_t))) ||
+                (after_read && gx_dev && !gs &&
+                 !ensure(&gxbuf, &gx_cap, &gx_dev, nr * sizeof(gfx_xfb_desc_t)))) {
+               mesa_loge("vortexpipe: raster: no device memory for tessellated primitives");
+               goto done;
+            }
+            /* The records and list this batch's front-end passes read -- or its
+             * geometry stage, which makes the front end's. */
+            if (gs) {
+               gs_argblk[VP_GS_ARG_VSREC]   = tes_dev;
+               gs_argblk[VP_GS_ARG_VSTRIDE] = ts->tes->layout.stride;
+               gs_argblk[VP_GS_ARG_IN_LIST] = tl_dev;
+            } else {
+               arg.vsrec_addr = tes_dev;
+               arg.prim_index_addr = tl_dev;
+            }
+            if (!gs && argblk[GFX_FS_ARG_VSREC] != tes_dev) {
+               argblk[GFX_FS_ARG_VSREC] = tes_dev;
+               if (fabuf)
+                  VP_CHECK(vx_enqueue_write(q, fabuf, 0, argblk, sizeof(argblk), 0, NULL, NULL),
+                           "vx_enqueue_write(fragargs)");
+            }
+            for (uint32_t r = 0; r < nr; r++) {
+               const uint32_t a = ts_cut[r], rn = ts_cut[r + 1] - a;
+               const uint32_t rV = range_first(r + 1, 0) - range_first(r, 0);
+               const uint32_t rP = range_first(r + 1, 1) - range_first(r, 1);
+               uint32_t rS = range_first(r + 1, 2) - range_first(r, 2);
+               if (dyn && gs && ts->made)
+                  *ts->made += rP;
+               const uint64_t td_at = td_dev + (uint64_t)(slot0 + r) * sizeof(gfx_tess_draw_t);
+               tdraws.emplace_back();
+               gfx_tess_draw_t &td = tdraws.back();
+               td = gfx_tess_draw_t{};
+               td.desc_addr = dyn ? ts_dev + tsl.desc + (uint64_t)a * sizeof(gfx_tess_patch_t)
+                                  : tp_dev;
+               td.scan_addr = dyn ? ts_dev + tsl.offsets + 12ull * a : 0u;
+               td.list_addr = tl_dev;
+               td.patches = rn;
+               td.desc_stride = dyn ? (uint32_t)sizeof(gfx_tess_patch_t) : 0u;
+               td.points = ts_counts[0];
+               td.prims = ts_counts[1];
+               td.units = dyn ? rS : ts_counts[2];
+               td.patch_base = c0 + a;
+               td.inst_patches = ts->inst_patches;
+               td.first_point = range_first(r, 0);
+               td.first_prim = range_first(r, 1);
+               td.first_unit = range_first(r, 2);
+               td.units_addr = on_dev ? ts_dev + tsl.totals + 8u : 0u;
+               VP_CHECK(vx_enqueue_write(q, tdbuf, td_at - td_dev, &td, sizeof(td), 0, NULL,
+                                         NULL), "vx_enqueue_write(ts draw)");
+               /* The range's control-point and patch records. */
+               const uint64_t cp_at = (uint64_t)a * M * ts->tcs->layout.stride;
+               const uint64_t pr_at = (uint64_t)a * ts->tcs->patch_stride;
+               if (rV) {
+                  teargs.push_back(tes_argblk);
+                  teargs.back()[VP_TES_ARG_CPREC] += cp_at;
+                  teargs.back()[VP_TES_ARG_PATCH] += pr_at;
+                  teargs.back()[VP_TES_ARG_DRAW] = td_at;
+                  teargs.back()[VP_TES_ARG_OUT] = tes_dev;
+                  teargs.back()[VP_TES_ARG_THREADS] = rV;
+                  teargs.back()[VP_TES_ARG_LIST] =
+                     ts->tes->prim == MESA_PRIM_POINTS ? tl_dev : 0u;
+                  teargs.back()[VP_TES_ARG_COUNT_ADDR] = on_dev ? ts_dev + tsl.totals : 0u;
+                  /* One warp a CTA for the points the device counted, which
+                   * the command processor spreads over the cores; or CTAs that
+                   * spread the counted points across them. */
+                  if (on_dev) {
+                     ADD_COUNTED(k_tes, teargs.back().data(), sizeof(tes_argblk),
+                                 ts_dev + tsl.totals, 0, (uint32_t)nt);
+                  } else {
+                     const uint32_t block = SPREAD(rV);
+                     ADD(k_tes, teargs.back().data(), sizeof(tes_argblk),
+                         (rV + block - 1u) / block, block);
+                  }
+               }
+               if (gx_dev && !gs && ts->tes_xfb_io && *ts->tes_xfb_io) {
+                  /* The capture, in the range's primitive order, and its
+                   * commit, each moving the sizes to the other half; one
+                   * thread at least, to commit an empty range. */
+                  const uint64_t gx_at =
+                     gx_dev + (uint64_t)(slot0 + r) * sizeof(gfx_xfb_desc_t);
+                  ts_xfb.push_back(xfb_draw);
+                  gfx_xfb_desc_t &xd = ts_xfb.back();
+                  if (xfb_commits & 1u) {
+                     xd.off_rd = xfb_draw.off_wr;
+                     xd.off_wr = xfb_draw.off_rd;
+                  }
+                  xd.stream_prims[0] = rP;
+                  xfb_commits++;
+                  VP_CHECK(vx_enqueue_write(q, gxbuf, gx_at - gx_dev, &xd, sizeof(xd), 0, NULL,
+                                            NULL), "vx_enqueue_write(ts xfb)");
+                  teargs.push_back(tes_argblk);
+                  teargs.back()[VP_TES_ARG_OUT] = tes_dev;
+                  teargs.back()[VP_TES_ARG_THREADS] = rP;
+                  teargs.back()[VP_TES_ARG_LIST] = tl_dev;
+                  teargs.back()[VP_ARG_VS_XFB] = gx_at;
+                  const uint32_t n = MAX2(rP, 1u);
+                  const uint32_t block = SPREAD(n);
+                  if (rS && ts->tes->prim != MESA_PRIM_POINTS)
+                     ADD(pool->k_stitch, &td, sizeof(td), MIN2(stitch_ctas, (rS + T - 1u) / T), T);
+                  ADD(*ts->tes_xfb_io, teargs.back().data(), sizeof(tes_argblk),
+                      (n + block - 1u) / block, block);
+                  rS = 0;
+               }
+               if ((vs_only && !gs) || !rP)
+                  continue;
+               if (rS && on_dev)
+                  ADD_COUNTED(pool->k_stitch, &td, sizeof(td), ts_dev + tsl.totals, 2, T);
+               else if (rS)
+                  ADD(pool->k_stitch, &td, sizeof(td), MIN2(stitch_ctas, (rS + T - 1u) / T), T);
+               if (gs) {
+                  if (!GS_RUN(rP))
+                     goto done;
+               } else if (on_dev) {
+                  PASS(0, rP, ts_dev + tsl.totals + 4u);
+               } else {
+                  PASSES(rP * poly);
+               }
+            }
+         }
+      } else if (!gs) {
+         if (!vs_only)
+            PASSES(num_tris);
+      } else if (!GS_RUN(gs->in_prims)) {
+         goto done;
       }
 
       GUARD();
@@ -2770,6 +3295,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          vp_screen_tex_mirror_stale(screen, (const void *)(uintptr_t)wr[i].host, wr[i].size);
       vp_bda_written(screen, &bda);
       ok = true;
+      if (xfb && xfb->mask && xfb->commits)
+         *xfb->commits = ts && !gs ? xfb_commits : gs ? (uint32_t)gs_xfb.size() : 1u;
    }
 
 done:
@@ -2804,6 +3331,13 @@ done:
    free(fs_partner_stage);
    vp_stage_bufs_release(&vs_bufs);
    vp_stage_bufs_release(&gs_bufs);
+   vp_stage_bufs_release(&tcs_bufs);
+   vp_stage_bufs_release(&tes_bufs);
+   if (tsbuf) vx_buffer_release(tsbuf);
+   if (tesbuf) vx_buffer_release(tesbuf);
+   if (tlbuf) vx_buffer_release(tlbuf);
+   if (tdbuf) vx_buffer_release(tdbuf);
+   if (tpbuf) vx_buffer_release(tpbuf);
    if (mrtbuf) vx_buffer_release(mrtbuf);
    if (q)         vx_queue_release(q);
    return ok;

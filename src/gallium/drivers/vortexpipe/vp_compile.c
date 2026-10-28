@@ -167,7 +167,7 @@ vp_dir_stamp(const char *dir)
  * tree's headers. A cached binary is only valid while those are unchanged. */
 static uint64_t
 vp_link_inputs_stamp(const char *vh, const char *bd, const char *linker,
-                     bool link_gfx_sw)
+                     unsigned link)
 {
    char path[1024];
    uint64_t acc = 0;
@@ -175,7 +175,7 @@ vp_link_inputs_stamp(const char *vh, const char *bd, const char *linker,
    acc += vp_file_stamp(path);
    snprintf(path, sizeof path, "%s/sw/kernel/scripts/%s", vh, linker);
    acc += vp_file_stamp(path);
-   if (link_gfx_sw) {
+   if (link) {
       snprintf(path, sizeof path, "%s/sw/VX_types.h", bd);
       acc += vp_file_stamp(path);
       snprintf(path, sizeof path, "%s/sw/gfx", vh);
@@ -215,6 +215,14 @@ vp_cache_dir(char *out, size_t out_size)
 bool
 vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
                  bool link_gfx_sw, void **out_blob, size_t *out_size)
+{
+   return vp_compile_vxbin_linked(llvm_ir, startup_addr, link_gfx_sw ? VP_LINK_GFX_SW : 0u,
+                                  out_blob, out_size);
+}
+
+bool
+vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
+                        unsigned link, void **out_blob, size_t *out_size)
 {
    *out_blob = NULL;
    *out_size = 0;
@@ -258,10 +266,10 @@ vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
       char cfg[1024];
       snprintf(cfg, sizeof cfg, "%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%llx|%d",
                VP_CACHE_VERSION, td, vh, bd, target, gnu_dir, march, mabi,
-               linker, libc, libcrt, startup_addr, link_gfx_sw ? 1 : 0);
+               linker, libc, libcrt, startup_addr, (int)link);
       uint64_t key = vp_hash(0xcbf29ce484222325ull, cfg, strlen(cfg));
       key = vp_hash(key, llvm_ir, strlen(llvm_ir));
-      const uint64_t inputs = vp_link_inputs_stamp(vh, bd, linker, link_gfx_sw);
+      const uint64_t inputs = vp_link_inputs_stamp(vh, bd, linker, link);
       key = vp_hash(key, &inputs, sizeof inputs);
 
       char cdir[512];
@@ -311,13 +319,20 @@ vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
     * processed by the Vortex divergence pass over the whole kernel; --gc-sections
     * drops unused entry points). VX_types.h is the generated copy under $bd/sw. */
    char gfx_seg[1024] = "";
-   if (ok && link_gfx_sw) {
+   if (ok && link) {
       /* -DNDEBUG: the shared tex/OM headers (and cocogfx) use assert(); the
        * baremetal link has no __assert_func, so compile assertions out. */
+      char srcs[512] = "";
+      if (link & VP_LINK_GFX_SW)
+         snprintf(srcs, sizeof srcs, "%s/sw/gfx/gfx_sw_abi.cpp", vh);
+      if (link & VP_LINK_GFX_TESS) {
+         const size_t n = strlen(srcs);
+         snprintf(srcs + n, sizeof srcs - n, "%s%s/sw/gfx/gfx_tess_abi.cpp", n ? " " : "", vh);
+      }
       snprintf(gfx_seg, sizeof gfx_seg,
          "-std=c++17 -DNDEBUG -D__VORTEX__ -DGFX_SW_DIVERGENCE_OK "
-         "-I%s/sw/gfx -I%s/sw/common -I%s/third_party -I%s/sw %s/sw/gfx/gfx_sw_abi.cpp",
-         vh, vh, vh, bd, vh);
+         "-I%s/sw/gfx -I%s/sw/common -I%s/third_party -I%s/sw %s",
+         vh, vh, vh, bd, srcs);
    }
 
    /* compile + link the IR into a Vortex KMU kernel ELF */

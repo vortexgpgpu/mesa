@@ -36,6 +36,7 @@
 #include "vp_launch.h"
 #include "vp_raster.h"
 #include "gfx_frontend_abi.h" /* SETUP_CULL_* device face-cull modes */
+#include "gfx_tess.h"         /* GFX_TESS_MODE_* */
 
 #include "pipe/p_state.h"     /* full struct pipe_compute_state */
 #include "util/u_dual_blend.h"
@@ -122,7 +123,7 @@ vp_reg_del(const void *key)
  * device address, so whichever is resident must give it up before the other
  * can load. */
 static void vp_cso_evict_module(struct vp_cso *cso);
-static void vp_gs_evict_other(struct vp_cso *cso, bool device_counts);
+static void vp_gs_evict_other(struct vp_cso *cso, const struct vp_gs_variant *keep);
 static void vp_fs_variant_make_resident(struct vp_cso *cso, int want);
 static void vp_release_startup_fs(struct vp_context *vp);
 static void vp_forget_startup_fs(struct vp_context *vp, const struct vp_cso *cso);
@@ -343,6 +344,7 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_FORCED]        = "forced",
    [VP_CPU_TRACE_BARRIER] = "trace-barrier",
    [VP_CPU_GS]            = "geometry-shader",
+   [VP_CPU_TESS]          = "tessellation",
 };
 
 /* Counts one llvmpipe execution of `op` under `why`. Under STRICT each reason
@@ -719,6 +721,13 @@ vp_set_constant_buffer(struct pipe_context *pipe, enum pipe_shader_type shader,
       vp->gs_cbuf_off[index] = cb ? cb->buffer_offset : 0u;
       vp->gs_cbuf_sz[index]  = cb_bytes;
    }
+   if ((shader == PIPE_SHADER_TESS_CTRL || shader == PIPE_SHADER_TESS_EVAL) &&
+       index < GFX_FS_DESC_SLOTS) {
+      const bool ctrl = shader == PIPE_SHADER_TESS_CTRL;
+      (ctrl ? vp->tcs_cbuf : vp->tes_cbuf)[index]         = cb ? cb->buffer : NULL;
+      (ctrl ? vp->tcs_cbuf_off : vp->tes_cbuf_off)[index] = cb ? cb->buffer_offset : 0u;
+      (ctrl ? vp->tcs_cbuf_sz : vp->tes_cbuf_sz)[index]   = cb ? cb->buffer_size : 0u;
+   }
    vp->lp_set_constant_buffer(pipe, shader, index, take_ownership, cb);
 }
 
@@ -905,8 +914,8 @@ vp_vs_variant_select(struct vp_cso *cso, const struct vp_vs_fetch_key *key)
 }
 
 /* The fetch the bound vertex elements and the draw's input assembly need from
- * the current vertex shader. A point, line or triangle list draw without an
- * index buffer takes none. */
+ * the current vertex shader. A point, line, triangle or patch list draw without
+ * an index buffer takes none. */
 static void
 vp_vs_fetch_key_make(const struct vp_context *vp, const struct vp_cso *vs,
                      const struct pipe_draw_info *info, struct vp_vs_fetch_key *key)
@@ -915,12 +924,13 @@ vp_vs_fetch_key_make(const struct vp_context *vp, const struct vp_cso *vs,
    const bool indexed = info->index_size == 1 || info->index_size == 2 ||
                         info->index_size == 4;
    const bool shared = info->mode != MESA_PRIM_POINTS && info->mode != MESA_PRIM_LINES &&
-                       info->mode != MESA_PRIM_TRIANGLES;
+                       info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_PATCHES;
    if (indexed || shared) {
       key->ia_mode         = (uint8_t)(info->mode + 1u);
       key->ia_index_size   = indexed ? (uint8_t)info->index_size : 0u;
       key->ia_restart      = indexed && info->primitive_restart;
       key->ia_gs_input     = vp->cur_gs && info->mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY;
+      key->ia_patch_vertices = info->mode == MESA_PRIM_PATCHES ? vp->patch_vertices : 0u;
       /* Only triangle strips and fans order their vertices by the provoking vertex. */
       key->ia_provoke_last = (info->mode == MESA_PRIM_TRIANGLE_STRIP ||
                               info->mode == MESA_PRIM_TRIANGLE_FAN ||
@@ -1046,24 +1056,28 @@ vp_cso_evict_module(struct vp_cso *cso)
    if (cso->vx_kernel) { vx_kernel_release(cso->vx_kernel); cso->vx_kernel = NULL; }
    if (cso->vx_kernel_post) { vx_kernel_release(cso->vx_kernel_post); cso->vx_kernel_post = NULL; }
    if (cso->vx_module) { vx_module_release(cso->vx_module); cso->vx_module = NULL; }
-   vp_gs_evict_other(cso, false);
+   vp_gs_evict_other(cso, NULL);
 }
 
-/* Release the geometry kernel a draw does not run -- the one with device
- * counts when `device_counts` is clear, else the one with static counts -- so
- * the other can take the stage's device address. */
+/* Release the resident kernels of a geometry shader but those of `keep`, one
+ * of its variants or NULL for its own, so that one can take the stage's device
+ * address. */
 static void
-vp_gs_evict_other(struct vp_cso *cso, bool device_counts)
+vp_gs_evict_other(struct vp_cso *cso, const struct vp_gs_variant *keep)
 {
-   struct vp_gs_device_counts *gd = cso->gs_dev;
-   if (device_counts) {
+   if (keep) {
       if (cso->vx_kernel) { vx_kernel_release(cso->vx_kernel); cso->vx_kernel = NULL; }
       if (cso->vx_kernel_post) { vx_kernel_release(cso->vx_kernel_post); cso->vx_kernel_post = NULL; }
       if (cso->vx_module) { vx_module_release(cso->vx_module); cso->vx_module = NULL; }
-   } else if (gd) {
-      if (gd->kernel) { vx_kernel_release(gd->kernel); gd->kernel = NULL; }
-      if (gd->post) { vx_kernel_release(gd->post); gd->post = NULL; }
-      if (gd->module) { vx_module_release(gd->module); gd->module = NULL; }
+   }
+   struct vp_gs_variant *gv[2] = { cso->gs_dev, cso->gs_list };
+   for (unsigned i = 0; i < 2; i++) {
+      struct vp_gs_variant *v = gv[i];
+      if (!v || v == keep)
+         continue;
+      if (v->kernel) { vx_kernel_release(v->kernel); v->kernel = NULL; }
+      if (v->post) { vx_kernel_release(v->post); v->post = NULL; }
+      if (v->module) { vx_module_release(v->module); v->module = NULL; }
    }
 }
 
@@ -1183,7 +1197,7 @@ vp_create_gs_state(struct pipe_context *pipe, const struct pipe_shader_state *st
       cso->num_tex_partners = partners > 0 ? (unsigned)partners : 0u;
       const int pairs = vp_nir_tex_pairs(gs_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
       cso->num_tex_pairs = pairs > 0 ? (unsigned)pairs : 0u;
-      /* A second translation may find static counts on the device. */
+      /* The kernel's variants are translated again from it (vp_gs_variant). */
       cso->gs_nir = nir_shader_clone(NULL, gs_nir);
       char *ir = NULL;
       if (vp_nir_to_llvm_gs(gs_nir, &ir, &cso->gs_info, false)) {
@@ -1227,12 +1241,163 @@ vp_delete_gs_state(struct pipe_context *pipe, void *p)
    vp_cso_evict_module(cso);
    vp->lp_delete_gs_state(pipe, cso->lp_cso);
    vp_free_blob(cso->vxbin);
-   if (cso->gs_dev) {
-      vp_free_blob(cso->gs_dev->vxbin);
-      FREE(cso->gs_dev);
+   struct vp_gs_variant *gv[2] = { cso->gs_dev, cso->gs_list };
+   for (unsigned i = 0; i < 2; i++) {
+      if (gv[i]) {
+         vp_free_blob(gv[i]->vxbin);
+         FREE(gv[i]);
+      }
    }
    ralloc_free(cso->gs_nir);
    FREE(cso);
+}
+
+/* ---- graphics: tessellation-shader hooks ------------------ */
+
+static void
+vp_ts_opt(struct nir_shader *nir)
+{
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, nir, nir_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_cse);
+   } while (progress);
+}
+
+/* A tessellation control or evaluation shader: llvmpipe's CSO, and the
+ * device's kernel, translated from the device copy of the shader. */
+static void *
+vp_create_ts_state(struct pipe_context *pipe, const struct pipe_shader_state *state,
+                   bool ctrl)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   struct vp_cso *cso = CALLOC_STRUCT(vp_cso);
+   if (!cso)
+      return NULL;
+
+   struct nir_shader *ts_nir = NULL;
+   if (state->type == PIPE_SHADER_IR_NIR) {
+      struct nir_shader *nir = (struct nir_shader *)state->ir.nir;
+      ts_nir = vp_screen_take_dev_nir(pipe->screen, nir);
+      if (!ts_nir)
+         ts_nir = nir_shader_clone(NULL, nir);
+      vp_scan_descriptors(nir, cso->descs, &cso->num_descs);
+      cso->typeless_indexed = vp_nir_typeless_indexed(nir);
+      cso->indexed_cbufs = vp_nir_indexed_image_cbufs(nir);
+   }
+
+   cso->lp_cso = ctrl ? vp->lp_create_tcs_state(pipe, state)
+                      : vp->lp_create_tes_state(pipe, state);
+
+   if (ts_nir) {
+      vp_ts_opt(ts_nir);
+      if (getenv("VORTEXPIPE_DEBUG_NIR"))
+         nir_print_shader(ts_nir, stderr);
+      cso->ts_uses_tex = vp_nir_uses_tex(ts_nir);
+      cso->ts_stores = vp_nir_stores_memory(ts_nir);
+      cso->uses_addr_table = vp_nir_uses_addr_table(ts_nir);
+      const int partners = vp_nir_tex_partners(ts_nir, cso->tex_partners, VP_MAX_TEX_PARTNERS);
+      cso->num_tex_partners = partners > 0 ? (unsigned)partners : 0u;
+      const int pairs = vp_nir_tex_pairs(ts_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
+      cso->num_tex_pairs = pairs > 0 ? (unsigned)pairs : 0u;
+      char *ir = NULL;
+      const bool translated = ctrl ? vp_nir_to_llvm_tcs(ts_nir, &ir, &cso->tcs_info)
+                                   : vp_nir_to_llvm_tes(ts_nir, &ir, &cso->tes_info);
+      if (translated) {
+         const unsigned link = VP_LINK_GFX_TESS |
+                               (vp_nir_uses_sw_abi(ts_nir) ? VP_LINK_GFX_SW : 0u);
+         cso->ts_ok = vp_compile_vxbin_linked(ir, ctrl ? VP_STARTUP_TCS : VP_STARTUP_TES, link,
+                                              &cso->vxbin, &cso->vxbin_size);
+         if (!cso->ts_ok)
+            mesa_loge("vortexpipe: %s .vxbin compile failed; its draws run on llvmpipe",
+                      ctrl ? "TCS" : "TES");
+         else
+            vp_dbg("vortexpipe: compiled %s -> %zu bytes", ctrl ? "TCS" : "TES",
+                   cso->vxbin_size);
+      } else {
+         mesa_logw("vortexpipe: %s NIR->LLVM unavailable; its draws run on llvmpipe",
+                   ctrl ? "TCS" : "TES");
+      }
+      vp_free_ir(ir);
+      ralloc_free(ts_nir);
+   }
+   return cso;
+}
+
+static void *
+vp_create_tcs_state(struct pipe_context *pipe, const struct pipe_shader_state *state)
+{
+   return vp_create_ts_state(pipe, state, true);
+}
+
+static void *
+vp_create_tes_state(struct pipe_context *pipe, const struct pipe_shader_state *state)
+{
+   return vp_create_ts_state(pipe, state, false);
+}
+
+/* Each tessellation kernel loads at its stage's fixed device address. */
+static void
+vp_bind_tcs_state(struct pipe_context *pipe, void *p)
+{
+   struct vp_context *vp  = vp_reg_get(pipe);
+   struct vp_cso     *cso = p;
+   if (vp->cur_tcs && vp->cur_tcs != cso)
+      vp_cso_evict_module(vp->cur_tcs);
+   vp->cur_tcs = cso;
+   vp->lp_bind_tcs_state(pipe, cso ? cso->lp_cso : NULL);
+}
+
+static void
+vp_bind_tes_state(struct pipe_context *pipe, void *p)
+{
+   struct vp_context *vp  = vp_reg_get(pipe);
+   struct vp_cso     *cso = p;
+   if (vp->cur_tes && vp->cur_tes != cso)
+      vp_cso_evict_module(vp->cur_tes);
+   vp->cur_tes = cso;
+   vp->lp_bind_tes_state(pipe, cso ? cso->lp_cso : NULL);
+}
+
+static void
+vp_delete_tcs_state(struct pipe_context *pipe, void *p)
+{
+   struct vp_context *vp  = vp_reg_get(pipe);
+   struct vp_cso     *cso = p;
+   if (vp->cur_tcs == cso)
+      vp->cur_tcs = NULL;
+   vp_cso_evict_module(cso);
+   vp->lp_delete_tcs_state(pipe, cso->lp_cso);
+   vp_free_blob(cso->vxbin);
+   FREE(cso);
+}
+
+static void
+vp_delete_tes_state(struct pipe_context *pipe, void *p)
+{
+   struct vp_context *vp  = vp_reg_get(pipe);
+   struct vp_cso     *cso = p;
+   if (vp->cur_tes == cso)
+      vp->cur_tes = NULL;
+   vp_cso_evict_module(cso);
+   vp->lp_delete_tes_state(pipe, cso->lp_cso);
+   vp_free_blob(cso->vxbin);
+   FREE(cso);
+}
+
+/* The patch size is dynamic state: the control kernel reads it per draw. */
+static void
+vp_set_patch_vertices(struct pipe_context *pipe, uint8_t patch_vertices)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   vp->patch_vertices = patch_vertices;
+   vp->lp_set_patch_vertices(pipe, patch_vertices);
 }
 
 /* ---- graphics: fragment-shader hooks --------------------- */
@@ -2450,6 +2615,8 @@ vp_query_fold(struct pipe_context *pipe, struct vp_counting_query *cq)
       pq->stats.cs_invocations += cq->delta[GFX_QC_CS_INVOCATIONS];
       pq->stats.gs_invocations += cq->delta[GFX_QC_GS_INVOCATIONS];
       pq->stats.gs_primitives  += cq->delta[GFX_QC_GS_PRIMITIVES];
+      pq->stats.hs_invocations += cq->delta[GFX_QC_TCS_PATCHES];
+      pq->stats.ds_invocations += cq->delta[GFX_QC_TES_INVOCATIONS];
       /* llvmpipe sums fragment invocations from its per-thread counts. */
       pq->end[0] += cq->delta[GFX_QC_FS_INVOCATIONS];
       break;
@@ -5349,6 +5516,13 @@ vp_prim_verts(enum mesa_prim mode)
    }
 }
 
+/* Vertices per primitive of a draw: a patch has the bound patch size. */
+static unsigned
+vp_draw_prim_verts(const struct vp_context *vp, enum mesa_prim mode)
+{
+   return mode == MESA_PRIM_PATCHES ? MAX2(vp->patch_vertices, 1u) : vp_prim_verts(mode);
+}
+
 /* Vertices of a primitive's own, without the adjacent ones it carries. */
 static unsigned
 vp_prim_own_verts(enum mesa_prim mode)
@@ -5398,7 +5572,7 @@ vp_ia_make(struct pipe_context *pipe, const struct vp_context *vp,
                                    : info->restart_index & (isz == 2 ? 0xffffu : 0xffu);
    }
    /* With adjacency a primitive's vertices are all its geometry-shader inputs. */
-   ia->topology = vp_ia_topology(info->mode, &ia->per);
+   ia->topology = vp_ia_topology(info->mode, vp->patch_vertices, &ia->per);
    if (ia->topology == GFX_IA_TRI_STRIP_ADJ)
       ia->prims = ia->count >= 6 ? (ia->count - 4) / 2 : 0;
    else if (ia->topology == GFX_IA_LIST)
@@ -5438,22 +5612,48 @@ vp_render_condition_mem(struct pipe_context *pipe, struct pipe_resource *buffer,
 static void
 vp_count_draw(struct vp_context *vp, const struct pipe_draw_info *info,
               unsigned vertices, unsigned views, bool xfb, bool device_prims,
-              const struct vp_gs_info *gs)
+              const struct vp_gs_info *gs, const struct vp_ts_params *ts)
 {
    if (vp->queries_disabled)
       return;
    const uint64_t inst = (uint64_t)info->instance_count * views;
    const uint64_t prims = device_prims ? 0u
+      : info->mode == MESA_PRIM_PATCHES
+      ? (uint64_t)(vertices / vp_draw_prim_verts(vp, info->mode)) * inst
       : (uint64_t)u_decomposed_prims_for_vertices(info->mode, vertices) * inst;
    vp->host_qc[GFX_QC_IA_VERTICES]      += (uint64_t)vertices * inst;
    vp->host_qc[GFX_QC_VS_INVOCATIONS]   += (uint64_t)vertices * inst;
    vp->host_qc[GFX_QC_IA_PRIMITIVES]    += prims;
+   /* Every patch is a control-stage patch; with levels the host knows, each
+    * makes the same points and primitives, and otherwise the device counts
+    * them as it orders them. */
+   uint64_t gs_in = prims;
+   if (ts) {
+      vp->host_qc[GFX_QC_TCS_PATCHES] += prims;
+      uint64_t out = 0;
+      if (ts->static_levels) {
+         uint32_t c[3];
+         vp_ts_counts(ts->tes->mode, ts->tcs->levels, c);
+         vp->host_qc[GFX_QC_TES_INVOCATIONS] += prims * c[0];
+         out = prims * c[1];
+      } else if (gs) {
+         out = *ts->made;
+      }
+      if (!gs) {
+         vp->host_qc[GFX_QC_PRIMS_GENERATED]  += out;
+         vp->host_qc[GFX_QC_CLIP_INVOCATIONS] += out;
+         vp->host_qc[GFX_QC_CLIP_PRIMITIVES]  += out;
+         return;
+      }
+      /* The geometry shader's input primitives are the tessellator's. */
+      gs_in = out;
+   }
    /* A geometry shader with static counts emits a known number of primitives
     * per invocation; stream 0's reach the clipper. Otherwise the device counts
     * them as it orders them. */
    uint64_t out = prims;
    if (gs) {
-      const uint64_t threads = prims * gs->invocations;
+      const uint64_t threads = gs_in * gs->invocations;
       vp->host_qc[GFX_QC_GS_INVOCATIONS] += threads;
       out = 0;
       if (!gs->dynamic) {
@@ -5478,7 +5678,7 @@ vp_count_draw(struct vp_context *vp, const struct pipe_draw_info *info,
    vp->host_qc[GFX_QC_CLIP_PRIMITIVES]  += out;
 }
 
-/* Gather a vertex or geometry stage's bound constant buffers for
+/* Gather a vertex, geometry or tessellation stage's bound constant buffers for
  * vp_raster_draw: its own table, since the stage overlays its meanings on the
  * arg-block slots the compute path uses for constant buffers. With `resident`
  * clear only the buffers are mapped. A storage image the device cannot address
@@ -5486,7 +5686,7 @@ vp_count_draw(struct vp_context *vp, const struct pipe_draw_info *info,
  * vp_vs_consts_release. */
 static bool
 vp_vs_consts_gather(struct pipe_context *pipe, struct vp_context *vp, const struct vp_cso *vs,
-                    bool geom, bool resident, struct vp_fs_consts *c,
+                    enum pipe_shader_type stage, bool resident, struct vp_fs_consts *c,
                     struct pipe_transfer *xfer[GFX_FS_DESC_SLOTS], enum vp_cpu_reason *why)
 {
    bool ok = true;
@@ -5494,10 +5694,18 @@ vp_vs_consts_gather(struct pipe_context *pipe, struct vp_context *vp, const stru
    c->descs     = vs->descs;
    c->num_descs = vs->num_descs;
    c->uses_addr_table = vs->uses_addr_table;
-   struct pipe_resource *const *cbuf = geom ? vp->gs_cbuf : vp->vs_cbuf;
-   const unsigned *cbuf_off = geom ? vp->gs_cbuf_off : vp->vs_cbuf_off;
-   const unsigned *cbuf_sz = geom ? vp->gs_cbuf_sz : vp->vs_cbuf_sz;
-   const bool uses_tex = geom ? vs->gs_uses_tex : vs->vs_uses_tex;
+   const bool geom = stage == PIPE_SHADER_GEOMETRY;
+   const bool tess = stage == PIPE_SHADER_TESS_CTRL || stage == PIPE_SHADER_TESS_EVAL;
+   struct pipe_resource *const *cbuf = geom ? vp->gs_cbuf
+      : stage == PIPE_SHADER_TESS_CTRL ? vp->tcs_cbuf
+      : stage == PIPE_SHADER_TESS_EVAL ? vp->tes_cbuf : vp->vs_cbuf;
+   const unsigned *cbuf_off = geom ? vp->gs_cbuf_off
+      : stage == PIPE_SHADER_TESS_CTRL ? vp->tcs_cbuf_off
+      : stage == PIPE_SHADER_TESS_EVAL ? vp->tes_cbuf_off : vp->vs_cbuf_off;
+   const unsigned *cbuf_sz = geom ? vp->gs_cbuf_sz
+      : stage == PIPE_SHADER_TESS_CTRL ? vp->tcs_cbuf_sz
+      : stage == PIPE_SHADER_TESS_EVAL ? vp->tes_cbuf_sz : vp->vs_cbuf_sz;
+   const bool uses_tex = geom ? vs->gs_uses_tex : tess ? vs->ts_uses_tex : vs->vs_uses_tex;
    for (unsigned i = 0; i < GFX_FS_DESC_SLOTS; i++) {
       xfer[i] = NULL;
       if (!cbuf[i] || !cbuf_sz[i])
@@ -5511,7 +5719,7 @@ vp_vs_consts_gather(struct pipe_context *pipe, struct vp_context *vp, const stru
                              c->data[i], c->size[i], uses_tex,
                              vs->typeless_indexed, &c->heap[i])) {
          mesa_loge("vortexpipe: %s shader textures could not be made resident",
-                   geom ? "geometry" : "vertex");
+                   geom ? "geometry" : tess ? "tessellation" : "vertex");
          ok = false;
       }
    }
@@ -5698,7 +5906,7 @@ vp_xfb_before_llvmpipe(struct vp_context *vp)
  * that did run and *captured whether one of them captured. */
 static bool
 vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso *vs,
-                 struct vp_cso *gs, struct vp_gs_params *gsp,
+                 struct vp_cso *gs, struct vp_gs_params *gsp, struct vp_ts_params *tsp,
                  const struct pipe_draw_info *info, unsigned drawid_offset,
                  const struct pipe_draw_start_count_bias *draws, uint32_t count,
                  bool indexed, const struct vp_vertex_input *vin,
@@ -5712,29 +5920,51 @@ vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso
    *captured = false;
    struct vp_fs_consts vs_consts, gs_consts;
    struct pipe_transfer *xfer[GFX_FS_DESC_SLOTS], *gxfer[GFX_FS_DESC_SLOTS] = { NULL };
-   bool ok = vp_vs_consts_gather(pipe, vp, vs, false, true, &vs_consts, xfer, why);
+   bool ok = vp_vs_consts_gather(pipe, vp, vs, PIPE_SHADER_VERTEX, true, &vs_consts, xfer, why);
    memset(&gs_consts, 0, sizeof gs_consts);
    if (gs) {
-      ok = vp_vs_consts_gather(pipe, vp, gs, true, ok, &gs_consts, gxfer, why) && ok;
+      ok = vp_vs_consts_gather(pipe, vp, gs, PIPE_SHADER_GEOMETRY, ok, &gs_consts, gxfer, why) &&
+           ok;
       gsp->consts = &gs_consts;
    }
-   const struct vp_vs_layout *lay = gs ? &gs->gs_info.layout : &vs->vs_layout;
+   struct vp_fs_consts tcs_consts, tes_consts;
+   struct pipe_transfer *tcxfer[GFX_FS_DESC_SLOTS] = { NULL }, *texfer[GFX_FS_DESC_SLOTS] = { NULL };
+   memset(&tcs_consts, 0, sizeof tcs_consts);
+   memset(&tes_consts, 0, sizeof tes_consts);
+   if (tsp) {
+      ok = vp_vs_consts_gather(pipe, vp, vp->cur_tcs, PIPE_SHADER_TESS_CTRL, ok, &tcs_consts,
+                               tcxfer, why) && ok;
+      ok = vp_vs_consts_gather(pipe, vp, vp->cur_tes, PIPE_SHADER_TESS_EVAL, ok, &tes_consts,
+                               texfer, why) && ok;
+      tsp->tcs_consts = &tcs_consts;
+      tsp->tes_consts = &tes_consts;
+      tsp->query_block = rs->query_block;
+   }
+   const struct vp_vs_layout *lay = gs ? &gs->gs_info.layout
+                                  : tsp ? &tsp->tes->layout : &vs->vs_layout;
    if (gs)
       gsp->query_block = rs->query_block;
    struct vp_xfb_params xfbp;
+   const unsigned ts_per = tsp ? vp_prim_verts((enum mesa_prim)tsp->tes->prim) : 0u;
    if (ok && !vp_xfb_params_make(vp, lay,
-                                 gs ? gs->gs_info.out_verts : vp_prim_own_verts(info->mode),
-                                 gs ? gs->gs_info.out_verts : vp_prim_verts(info->mode),
+                                 gs ? gs->gs_info.out_verts
+                                    : tsp ? ts_per : vp_prim_own_verts(info->mode),
+                                 gs ? gs->gs_info.out_verts
+                                    : tsp ? ts_per : vp_prim_verts(info->mode),
                                  rs->query_block, &xfbp)) {
       mesa_loge("vortexpipe: transform-feedback buffers could not be made resident");
       ok = false;
    }
+   uint32_t xfb_flips = 0;
+   xfbp.commits = &xfb_flips;
    bool xfb_pending = ok && xfbp.mask != 0;
    const struct vp_om_params om = { .samples = 1u };
    const uint8_t vmask = vp->fb_viewmask;
    for (unsigned v = 0; ok && v < 8u; v++) {
       if (vmask && !(vmask & (1u << v)))
          continue;
+      if (tsp)
+         *tsp->made = 0;
       ok = vp_raster_draw(pipe->screen, vp->dev, vp->raster_pool,
                           vs->vxbin, vs->vxbin_size, &vs->vx_module, &vs->vx_kernel,
                           NULL, 0, NULL, NULL,
@@ -5744,15 +5974,15 @@ vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso
                           0, NULL, NULL, rs, vmask ? v : 0u, drawid_offset,
                           info->index_size ? draws[0].index_bias : (int32_t)draws[0].start,
                           false, false, false, vports, NULL, &vs_consts, NULL,
-                          xfb_pending ? &xfbp : NULL, gs ? gsp : NULL, cond);
+                          xfb_pending ? &xfbp : NULL, gs ? gsp : NULL, tsp, cond);
       if (ok && xfb_pending) {
-         vp_xfb_committed(vp, &xfbp,
-                          gs ? vp_gs_batches(gsp->info, lay->stride, gsp->in_prims) : 1u);
+         vp_xfb_committed(vp, &xfbp, xfb_flips);
          xfb_pending = false;
          *captured = true;
       }
       if (ok) {
-         vp_count_draw(vp, info, vertices, 1u, xfb_counts, ia && ia->restart, gsp ? gsp->info : NULL);
+         vp_count_draw(vp, info, vertices, 1u, xfb_counts, ia && ia->restart,
+                       gsp ? gsp->info : NULL, tsp);
          *drawn_views |= vmask ? (uint8_t)(1u << v) : 0u;
       }
       if (!vmask)
@@ -5760,67 +5990,90 @@ vp_draw_vs_batch(struct pipe_context *pipe, struct vp_context *vp, struct vp_cso
    }
    vp_vs_consts_release(pipe, &vs_consts, xfer);
    vp_vs_consts_release(pipe, &gs_consts, gxfer);
+   vp_vs_consts_release(pipe, &tcs_consts, tcxfer);
+   vp_vs_consts_release(pipe, &tes_consts, texfer);
    if (ok) {
       vp->draws_device++;
+      if (tsp) {
+         (*(tsp->static_levels ? &vp->ts_draws_static : &vp->ts_draws_dynamic))++;
+      }
       vp_dbg("vortexpipe: draw_vbo -> Vortex %s only (%u verts x %u instances, nothing "
-             "rasterized)", gs ? "VS+GS" : "VS", count, info->instance_count);
+             "rasterized)", gs ? "VS+GS" : tsp ? "VS+TCS+TES" : "VS", count,
+             info->instance_count);
    }
    return ok;
 }
 
 /* Whether a draw's geometry stage needs its counts found on the device: a
  * restart index leaves the input primitives to the device to count, so a
- * kernel with static counts cannot place its output in closed form. */
+ * kernel with static counts cannot place its output in closed form. After
+ * tessellation they are the tessellator's, which the host reads back. */
 static bool
 vp_gs_counts_on_device(const struct vp_cso *gs, const struct pipe_draw_info *info)
 {
    const bool indexed = info->index_size == 1 || info->index_size == 2 ||
                         info->index_size == 4;
-   return indexed && info->primitive_restart && !gs->gs_info.dynamic;
+   return indexed && info->primitive_restart && !gs->gs_info.dynamic &&
+          info->mode != MESA_PRIM_PATCHES;
 }
 
-/* The kernel of geometry shader `gs` that finds its counts on the device: its
- * own when they are not static, otherwise translated again, on first need. */
-static bool
-vp_gs_device_counts(struct vp_cso *gs)
+/* The variant of geometry shader `gs` a draw runs: the one reading its input
+ * primitives from the tessellator's list after tessellation, the one finding
+ * its static counts on the device under a restart index, or NULL for the
+ * shader's own kernel. */
+static struct vp_gs_variant *
+vp_gs_draw_variant(const struct vp_cso *gs, const struct pipe_draw_info *info)
 {
-   if (gs->gs_info.dynamic)
+   return info->mode == MESA_PRIM_PATCHES ? gs->gs_list
+        : vp_gs_counts_on_device(gs, info) ? gs->gs_dev : NULL;
+}
+
+/* Translate the variant a draw needs, on first need. False when it cannot be
+ * built. */
+static bool
+vp_gs_variant_make(struct vp_cso *gs, const struct pipe_draw_info *info)
+{
+   const bool listed = info->mode == MESA_PRIM_PATCHES;
+   if (!listed && !vp_gs_counts_on_device(gs, info))
       return true;
-   if (gs->gs_dev)
-      return gs->gs_dev->ok;
-   gs->gs_dev = CALLOC_STRUCT(vp_gs_device_counts);
-   if (!gs->gs_dev || !gs->gs_nir)
+   struct vp_gs_variant **v = listed ? &gs->gs_list : &gs->gs_dev;
+   if (*v)
+      return (*v)->ok;
+   *v = CALLOC_STRUCT(vp_gs_variant);
+   if (!*v || !gs->gs_nir)
       return false;
    struct nir_shader *nir = nir_shader_clone(NULL, gs->gs_nir);
    char *ir = NULL;
-   if (vp_nir_to_llvm_gs(nir, &ir, &gs->gs_dev->info, true))
-      gs->gs_dev->ok = vp_compile_vxbin(ir, VP_STARTUP_GS, vp_nir_uses_sw_abi(nir),
-                                        &gs->gs_dev->vxbin, &gs->gs_dev->vxbin_size);
-   if (!gs->gs_dev->ok)
-      mesa_loge("vortexpipe: GS .vxbin with device counts failed; its restart draws run on "
-                "llvmpipe");
+   if (listed ? vp_nir_to_llvm_gs_listed(nir, &ir, &(*v)->info)
+              : vp_nir_to_llvm_gs(nir, &ir, &(*v)->info, true))
+      (*v)->ok = vp_compile_vxbin(ir, VP_STARTUP_GS, vp_nir_uses_sw_abi(nir),
+                                  &(*v)->vxbin, &(*v)->vxbin_size);
+   if (!(*v)->ok)
+      mesa_loge("vortexpipe: GS .vxbin %s failed; its %s draws run on llvmpipe",
+                listed ? "after tessellation" : "with device counts",
+                listed ? "tessellated" : "restart");
    vp_free_ir(ir);
    ralloc_free(nir);
-   return gs->gs_dev->ok;
+   return (*v)->ok;
 }
 
 /* The description of the geometry kernel a draw runs. */
 static const struct vp_gs_info *
 vp_gs_draw_info(const struct vp_cso *gs, const struct pipe_draw_info *info)
 {
-   return vp_gs_counts_on_device(gs, info) ? &gs->gs_dev->info : &gs->gs_info;
+   const struct vp_gs_variant *v = vp_gs_draw_variant(gs, info);
+   return v ? &v->info : &gs->gs_info;
 }
 
-/* Whether the bound geometry shader runs on the device for draw `info` with
- * vertex shader `vs`; *why says what keeps it off. */
+/* Whether the bound geometry shader runs on the device for draw `info`, whose
+ * input primitives are of `mode` in records of layout `vl`; *why says what
+ * keeps it off. */
 static bool
-vp_gs_draw_ok(const struct vp_context *vp, const struct vp_cso *vs, struct vp_cso *gs,
-              const struct pipe_draw_info *info, enum vp_cpu_reason *why)
+vp_gs_draw_ok(const struct vp_context *vp, const struct vp_vs_layout *vl, struct vp_cso *gs,
+              const struct pipe_draw_info *info, enum mesa_prim mode, enum vp_cpu_reason *why)
 {
-   const enum mesa_prim mode = info->mode;
    *why = VP_CPU_GS;
-   if (!gs->gs_ok || !gs->vxbin ||
-       (vp_gs_counts_on_device(gs, info) && !vp_gs_device_counts(gs)))
+   if (!gs->gs_ok || !gs->vxbin || !vp_gs_variant_make(gs, info))
       return false;
    const struct vp_gs_info *gi = vp_gs_draw_info(gs, info);
    if (!vp_gs_batch_fits(gi, gi->layout.stride))
@@ -5829,9 +6082,8 @@ vp_gs_draw_ok(const struct vp_context *vp, const struct vp_cso *vs, struct vp_cs
       *why = VP_CPU_TOPOLOGY;
       return false;
    }
-   /* A built-in input the vertex shader does not write has no record slot to
+   /* A built-in input the stage before does not write has no record slot to
     * read. */
-   const struct vp_vs_layout *vl = &vs->vs_layout;
    if (((gi->inputs & VP_GS_IN_PSIZE) && vl->psize_off < 0) ||
        ((gi->inputs & VP_GS_IN_CLIP) && !vl->clip_present) ||
        ((gi->inputs & VP_GS_IN_CULL) && !vl->cull_count))
@@ -5849,6 +6101,47 @@ vp_gs_inputs(const struct vp_vs_layout *vl)
                             vl->cull_count ? vl->cull_off : 0u);
 }
 
+/* Whether the control stage's levels are known on the host: every store one
+ * constant, and every level the evaluation stage's domain reads stored. */
+static bool
+vp_ts_levels_static(const struct vp_cso *tcs, const struct vp_cso *tes)
+{
+   const unsigned d = GFX_TESS_MODE_DOMAIN(tes->tes_info.mode);
+   const unsigned need = d == GFX_TESS_DOMAIN_QUAD ? 0x3fu
+                       : d == GFX_TESS_DOMAIN_TRI ? 0x17u : 0x3u;
+   return tcs->tcs_info.static_levels && (tcs->tcs_info.levels_written & need) == need;
+}
+
+/* Whether the bound tessellation stages run on the device for a patch draw
+ * with vertex shader `vs`; *why says what keeps them off. */
+static bool
+vp_ts_draw_ok(struct pipe_screen *screen, const struct vp_context *vp, const struct vp_cso *vs,
+              const struct vp_cso *tcs, const struct vp_cso *tes, enum vp_cpu_reason *why)
+{
+   const struct vp_screen *vps = vp_reg_get(screen);
+   *why = VP_CPU_TESS;
+   if (!tcs || !tes || !tcs->ts_ok || !tes->ts_ok || !tcs->vxbin || !tes->vxbin)
+      return false;
+   const struct vp_tcs_info *ci = &tcs->tcs_info;
+   const struct vp_tes_info *ei = &tes->tes_info;
+   /* A patch's control points are one CTA. */
+   if ((ei->in_verts && ci->out_verts != ei->in_verts) || !vps ||
+       ci->out_verts > vps->hw_max_block_size)
+      return false;
+   if (!vp->patch_vertices || vp->patch_vertices > 32u)
+      return false;
+   /* A built-in input its source stage does not write has no record slot. */
+   const struct vp_vs_layout *vl = &vs->vs_layout, *cl = &ci->layout;
+   if (((ci->inputs & VP_GS_IN_PSIZE) && vl->psize_off < 0) ||
+       ((ci->inputs & VP_GS_IN_CLIP) && !vl->clip_present) ||
+       ((ci->inputs & VP_GS_IN_CULL) && !vl->cull_count) ||
+       ((ei->inputs & VP_GS_IN_PSIZE) && cl->psize_off < 0) ||
+       ((ei->inputs & VP_GS_IN_CLIP) && !cl->clip_present) ||
+       ((ei->inputs & VP_GS_IN_CULL) && !cl->cull_count))
+      return false;
+   return true;
+}
+
 static void
 vp_draw_vbo(struct pipe_context *pipe,
             const struct pipe_draw_info *info,
@@ -5860,6 +6153,10 @@ vp_draw_vbo(struct pipe_context *pipe,
    struct vp_context *vp = vp_reg_get(pipe);
    struct vp_cso     *vs = vp->cur_vs;
    struct vp_cso     *gs = vp->cur_gs;
+   /* A patch list runs the tessellation stages. */
+   const bool tess = info->mode == MESA_PRIM_PATCHES;
+   struct vp_cso     *tcs = tess ? vp->cur_tcs : NULL;
+   struct vp_cso     *tes = tess ? vp->cur_tes : NULL;
    /* The views of a multiview pass llvmpipe still has to draw, 0 for all. */
    uint8_t lp_views = 0;
    /* The device captured this draw before part of it failed. */
@@ -5967,7 +6264,8 @@ vp_draw_vbo(struct pipe_context *pipe,
    bool list_mode = info->mode == MESA_PRIM_TRIANGLES || info->mode == MESA_PRIM_LINES ||
                     info->mode == MESA_PRIM_POINTS ||
                     info->mode == MESA_PRIM_LINES_ADJACENCY ||
-                    info->mode == MESA_PRIM_TRIANGLES_ADJACENCY;
+                    info->mode == MESA_PRIM_TRIANGLES_ADJACENCY ||
+                    info->mode == MESA_PRIM_PATCHES;
    /* Instancing: a multi-instance draw runs on the device (the VS resolves
     * gl_InstanceIndex and the whole pipeline runs over instance_count ×
     * verts-per-instance vertices). Instance-RATE attributes ride the same path:
@@ -6003,16 +6301,33 @@ vp_draw_vbo(struct pipe_context *pipe,
    }
    /* A geometry shader runs on the device between the vertex kernel and
     * setup, or the whole draw runs on llvmpipe, which runs it too. */
-   if (simple && gs && !vp_gs_draw_ok(vp, vs, gs, info, &why))
+   if (simple && gs && !tess && !vp_gs_draw_ok(vp, &vs->vs_layout, gs, info, info->mode, &why))
       simple = false;
+   /* The tessellation stages run on the device between the vertex kernel and
+    * the geometry stage or setup, or the whole draw runs on llvmpipe. */
+   if (simple && tess && !vp_ts_draw_ok(pipe->screen, vp, vs, tcs, tes, &why))
+      simple = false;
+   /* A geometry shader after them reads the tessellated primitives through
+    * the tessellator's list, with its own kernel variant. */
+   if (simple && gs && tess &&
+       !vp_gs_draw_ok(vp, &tes->tes_info.layout, gs, info,
+                      (enum mesa_prim)tes->tes_info.prim, &why)) {
+      why = VP_CPU_TESS;
+      simple = false;
+   }
    const struct vp_gs_info *gsi = simple && gs ? vp_gs_draw_info(gs, info) : NULL;
 
    if (simple) {
       /* Vertices past the last complete primitive start none: the input
        * assembler drops them, so they are neither shaded nor counted. */
       unsigned vertices = draws[0].count;
-      if (!u_trim_pipe_prim(info->mode, &vertices))
+      if (tess) {
+         vertices -= vertices % vp->patch_vertices;
+         if (!vertices)
+            return;
+      } else if (!u_trim_pipe_prim(info->mode, &vertices)) {
          return;
+      }
       uint32_t count  = vertices;
       uint32_t stride = vs->vs_layout.stride;
       /* The draw has an input assembly whenever its vertex is not its
@@ -6053,9 +6368,12 @@ vp_draw_vbo(struct pipe_context *pipe,
        * capture is active. */
       /* The last stage before rasterization: its records are the ones setup,
        * the fragment stage and the capture read. */
-      const struct vp_vs_layout *lay = gs ? &gs->gs_info.layout : &vs->vs_layout;
+      const struct vp_vs_layout *lay = gs ? &gs->gs_info.layout
+                                     : tess ? &tes->tes_info.layout : &vs->vs_layout;
       const bool xfb_on = vp_xfb_active(vp);
-      if (xfb_on && lay->xfb_unsupported) {
+      /* A layout the capture cannot carry, and a geometry stage's capture
+       * after tessellation, run on llvmpipe. */
+      if (xfb_on && (lay->xfb_unsupported || (tess && gs && lay->xfb_mask))) {
          why = VP_CPU_XFB;
          goto llvmpipe;
       }
@@ -6086,7 +6404,8 @@ vp_draw_vbo(struct pipe_context *pipe,
          ia.query_block = vp_draw_query_block(vp);
          ia.query_scale = info->instance_count;
          ia.query_xfb   = xfb_counts;
-         ia.gs_invocations = gsi ? gsi->invocations : 0u;
+         ia.gs_invocations = gsi && !tess ? gsi->invocations : 0u;
+         ia.tess = tess;
       }
       const struct vp_ia_params *iap = dev_indexed ? &ia : NULL;
 
@@ -6155,26 +6474,68 @@ vp_draw_vbo(struct pipe_context *pipe,
       vports.layer_max = fb_layers - 1u;
       /* The primitives the rasterizer sees: the geometry shader's output
        * strips, split into lists, or the draw's own. */
-      const enum mesa_prim rast_mode = gs ? (enum mesa_prim)gs->gs_info.out_prim : info->mode;
+      const enum mesa_prim rast_mode = gs ? (enum mesa_prim)gs->gs_info.out_prim
+                                     : tess ? (enum mesa_prim)tes->tes_info.prim : info->mode;
+      /* The tessellation stages' view of the draw: its patches, every
+       * instance's, from the records the vertex kernel shades -- under a
+       * restart index a bound on them, whose count the device finds. */
+      struct vp_ts_params tsp;
+      memset(&tsp, 0, sizeof tsp);
+      uint64_t ts_made = 0;
+      if (tess) {
+         const struct vp_screen *vps = vp_reg_get(pipe->screen);
+         const uint32_t per_inst = count / vp->patch_vertices;
+         const unsigned M = tcs->tcs_info.out_verts;
+         tsp.tcs_vxbin      = tcs->vxbin;
+         tsp.tcs_vxbin_size = tcs->vxbin_size;
+         tsp.tcs_module_io  = &tcs->vx_module;
+         tsp.tcs_kernel_io  = &tcs->vx_kernel;
+         tsp.tes_vxbin      = tes->vxbin;
+         tsp.tes_vxbin_size = tes->vxbin_size;
+         tsp.tes_module_io  = &tes->vx_module;
+         tsp.tes_kernel_io  = &tes->vx_kernel;
+         /* The capture entry rides the module's second kernel handle. */
+         tsp.tes_xfb_io     = tes->tes_info.layout.xfb_mask ? &tes->vx_kernel_post : NULL;
+         tsp.tcs            = &tcs->tcs_info;
+         tsp.tes            = &tes->tes_info;
+         tsp.in_verts       = vp->patch_vertices;
+         tsp.patches        = per_inst * info->instance_count;
+         tsp.inst_patches   = info->instance_count > 1 ? per_inst : 0u;
+         /* A CTA is one warp of whole patches, so the control stage's barrier
+          * is one warp's and the CTAs spread over the cores -- or one patch
+          * of more control points than a warp has. Patches share a CTA only
+          * when every barrier is in uniform top-level control flow, which
+          * every invocation of the CTA reaches. */
+         tsp.cta_patches    = tcs->tcs_info.barrier_nested
+                                 ? 1u : MAX2(vps->hw_num_threads / M, 1u);
+         tsp.tcs_inputs     = vp_gs_inputs(&vs->vs_layout);
+         tsp.tes_inputs     = vp_gs_inputs(&tcs->tcs_info.layout);
+         /* Levels the host knows give every patch the same counts, which
+          * only places them when the host knows the patches too. */
+         tsp.static_levels  = vp_ts_levels_static(tcs, tes) && !(iap && ia.restart);
+         tsp.made           = &ts_made;
+      }
       /* The geometry kernel's view of the draw: its input primitives, every
        * instance's, as the list the vertex kernel shades. */
       struct vp_gs_params gsp;
       memset(&gsp, 0, sizeof gsp);
       if (gs) {
-         const uint32_t per_inst = count / gs->gs_info.in_verts;
-         /* The kernel that finds its counts on the device and the one with
-          * static counts share the stage's device address: one is resident. */
-         struct vp_gs_device_counts *gd = vp_gs_counts_on_device(gs, info) ? gs->gs_dev : NULL;
-         vp_gs_evict_other(gs, gd != NULL);
-         gsp.vxbin      = gd ? gd->vxbin : gs->vxbin;
-         gsp.vxbin_size = gd ? gd->vxbin_size : gs->vxbin_size;
-         gsp.module_io  = gd ? &gd->module : &gs->vx_module;
-         gsp.kernel_io  = gd ? &gd->kernel : &gs->vx_kernel;
-         gsp.post_io    = gd ? &gd->post : &gs->vx_kernel_post;
+         const uint32_t per_inst = tess ? 0u : count / gs->gs_info.in_verts;
+         /* The shader's kernel and its variants share the stage's device
+          * address: one is resident. */
+         struct vp_gs_variant *gv = vp_gs_draw_variant(gs, info);
+         vp_gs_evict_other(gs, gv);
+         gsp.vxbin      = gv ? gv->vxbin : gs->vxbin;
+         gsp.vxbin_size = gv ? gv->vxbin_size : gs->vxbin_size;
+         gsp.module_io  = gv ? &gv->module : &gs->vx_module;
+         gsp.kernel_io  = gv ? &gv->kernel : &gs->vx_kernel;
+         gsp.post_io    = gv ? &gv->post : &gs->vx_kernel_post;
          gsp.info       = gsi;
+         /* After tessellation the input primitives are the tessellator's,
+          * counted as it makes them. */
          gsp.in_prims   = per_inst * info->instance_count;
          gsp.inst_prims = info->instance_count > 1 ? per_inst : 0u;
-         gsp.inputs     = vp_gs_inputs(&vs->vs_layout);
+         gsp.inputs     = vp_gs_inputs(tess ? &tes->tes_info.layout : &vs->vs_layout);
       }
 
       /* Culling every face and discarding the rasterizer both leave nothing to
@@ -6186,9 +6547,10 @@ vp_draw_vbo(struct pipe_context *pipe,
                            vp->cur_rast->rasterizer_discard)) {
          /* A geometry shader whose counts are not static has to run for an
           * open query to count what it emits. */
-         const bool gs_counts = gs && gsi->dynamic && vp->n_open_counting_queries &&
-                                !vp->queries_disabled;
-         if (!vs->vs_stores && !(gs && gs->gs_stores) && !xfb_mask && !gs_counts) {
+         const bool gs_counts = ((gs && gsi->dynamic) || (tess && !tsp.static_levels)) &&
+                                vp->n_open_counting_queries && !vp->queries_disabled;
+         if (!vs->vs_stores && !(gs && gs->gs_stores) &&
+             !(tess && (tcs->ts_stores || tes->ts_stores)) && !xfb_mask && !gs_counts) {
             vp_dbg("vortexpipe: draw_vbo -> no primitive survives, nothing drawn");
             const unsigned views = vp->fb_viewmask ? util_bitcount(vp->fb_viewmask) : 1u;
             /* What a restart index leaves is counted where it is found. */
@@ -6203,7 +6565,8 @@ vp_draw_vbo(struct pipe_context *pipe,
             if (ixfer) pipe_buffer_unmap(pipe, ixfer);
             if (!counted)
                goto llvmpipe;
-            vp_count_draw(vp, info, vertices, views, xfb_counts, dev_prims, gsi);
+            vp_count_draw(vp, info, vertices, views, xfb_counts, dev_prims, gsi,
+                          tess ? &tsp : NULL);
             return;
          }
          bool drew = false;
@@ -6214,7 +6577,8 @@ vp_draw_vbo(struct pipe_context *pipe,
                                                                pipe->screen->caps.max_point_size);
             uint8_t drawn_views = 0;
             why = VP_CPU_DEVICE_ERROR;
-            drew = vp_draw_vs_batch(pipe, vp, vs, gs, &gsp, info, drawid_offset, draws, count,
+            drew = vp_draw_vs_batch(pipe, vp, vs, gs, &gsp, tess ? &tsp : NULL, info,
+                                    drawid_offset, draws, count,
                                     indexed,
                                     vs->vs_layout.needs_vertex_input ? &vin : NULL,
                                     iap, &rs, &vports, vertices,
@@ -6665,12 +7029,26 @@ vp_draw_vbo(struct pipe_context *pipe,
          struct vp_fs_consts vs_consts, gs_consts;
          struct pipe_transfer *vscbxfer[GFX_FS_DESC_SLOTS] = { NULL };
          struct pipe_transfer *gscbxfer[GFX_FS_DESC_SLOTS] = { NULL };
-         drew = vp_vs_consts_gather(pipe, vp, vs, false, drew, &vs_consts, vscbxfer, &why) && drew;
+         drew = vp_vs_consts_gather(pipe, vp, vs, PIPE_SHADER_VERTEX, drew, &vs_consts, vscbxfer,
+                                    &why) && drew;
          memset(&gs_consts, 0, sizeof gs_consts);
          if (gs) {
-            drew = vp_vs_consts_gather(pipe, vp, gs, true, drew, &gs_consts, gscbxfer, &why) &&
-                   drew;
+            drew = vp_vs_consts_gather(pipe, vp, gs, PIPE_SHADER_GEOMETRY, drew, &gs_consts,
+                                       gscbxfer, &why) && drew;
             gsp.consts = &gs_consts;
+         }
+         struct vp_fs_consts tcs_consts, tes_consts;
+         struct pipe_transfer *tcxfer[GFX_FS_DESC_SLOTS] = { NULL };
+         struct pipe_transfer *texfer[GFX_FS_DESC_SLOTS] = { NULL };
+         memset(&tcs_consts, 0, sizeof tcs_consts);
+         memset(&tes_consts, 0, sizeof tes_consts);
+         if (tess) {
+            drew = vp_vs_consts_gather(pipe, vp, tcs, PIPE_SHADER_TESS_CTRL, drew, &tcs_consts,
+                                       tcxfer, &why) && drew;
+            drew = vp_vs_consts_gather(pipe, vp, tes, PIPE_SHADER_TESS_EVAL, drew, &tes_consts,
+                                       texfer, &why) && drew;
+            tsp.tcs_consts = &tcs_consts;
+            tsp.tes_consts = &tes_consts;
          }
          if (drew && !vp_storage_images_addressable(pipe->screen, vp, fs->descs, fs->num_descs,
                                                     fs->indexed_cbufs,
@@ -6699,10 +7077,14 @@ vp_draw_vbo(struct pipe_context *pipe,
             const unsigned replays = vmask ? 8u : 1u;
             /* The capture runs in the first replay only: one draw, captured once. */
             struct vp_xfb_params xfbp;
+            const unsigned ts_per = tess ? vp_prim_verts((enum mesa_prim)tes->tes_info.prim)
+                                         : 0u;
             const bool xfb_ok = vp_xfb_params_make(vp, lay,
                                                    gs ? gs->gs_info.out_verts
+                                                      : tess ? ts_per
                                                       : vp_prim_own_verts(info->mode),
                                                    gs ? gs->gs_info.out_verts
+                                                      : tess ? ts_per
                                                       : vp_prim_verts(info->mode),
                                                    rs.query_block, &xfbp);
             if (!xfb_ok) {
@@ -6710,6 +7092,8 @@ vp_draw_vbo(struct pipe_context *pipe,
                          "resident");
                drew = false;
             }
+            uint32_t xfb_flips = 0;
+            xfbp.commits = &xfb_flips;
             bool xfb_pending = xfb_ok && xfbp.mask != 0;
             for (unsigned v = 0; xfb_ok && v < replays; v++) {
                if (vmask && !(vmask & (1u << v))) {
@@ -6733,6 +7117,8 @@ vp_draw_vbo(struct pipe_context *pipe,
                      vp_mrt_bind_targets(&mrt, vc);
                }
                gsp.query_block = rs.query_block;
+               tsp.query_block = rs.query_block;
+               ts_made = 0;
                drew = vp_raster_draw(pipe->screen, vp->dev, vp->raster_pool,
                                      vs->vxbin, vs->vxbin_size,
                                      &vs->vx_module, &vs->vx_kernel,
@@ -6754,16 +7140,15 @@ vp_draw_vbo(struct pipe_context *pipe,
                                      &fs_consts, &vs_consts,
                                      use_mrt ? &mrt : NULL,
                                      xfb_pending ? &xfbp : NULL,
-                                     gs ? &gsp : NULL, &cond);
+                                     gs ? &gsp : NULL, tess ? &tsp : NULL, &cond);
                if (drew && xfb_pending) {
-                  vp_xfb_committed(vp, &xfbp,
-                                   gs ? vp_gs_batches(gsp.info, gsp.info->layout.stride,
-                                                      gsp.in_prims) : 1u);
+                  vp_xfb_committed(vp, &xfbp, xfb_flips);
                   xfb_pending = false;
                   xfb_captured = true;
                }
                if (drew)
-                  vp_count_draw(vp, info, vertices, 1u, xfb_counts, iap && ia.restart, gsi);
+                  vp_count_draw(vp, info, vertices, 1u, xfb_counts, iap && ia.restart, gsi,
+                                tess ? &tsp : NULL);
                if (drew)
                   drawn_views |= vmask ? (uint8_t)(1u << v) : 0u;
                if (!drew) {
@@ -6787,6 +7172,8 @@ vp_draw_vbo(struct pipe_context *pipe,
          vp_tex_partners_free(&fs_consts.partners);
          vp_vs_consts_release(pipe, &vs_consts, vscbxfer);
          vp_vs_consts_release(pipe, &gs_consts, gscbxfer);
+         vp_vs_consts_release(pipe, &tcs_consts, tcxfer);
+         vp_vs_consts_release(pipe, &tes_consts, texfer);
          if (drew || views_done) {
             /* An attachment rendered in place has changed under any copy of it,
              * and the resident planes are ahead of their attachments -- also
@@ -6804,6 +7191,9 @@ vp_draw_vbo(struct pipe_context *pipe,
          }
          if (drew) {
             vp->draws_device++;
+            if (tess) {
+               (*(tsp.static_levels ? &vp->ts_draws_static : &vp->ts_draws_dynamic))++;
+            }
             vp_dbg("vortexpipe: draw_vbo -> Vortex VS+RASTER+OM (one OP_DRAW) "
                    "(%u verts x %u instances from %u, %ux%u, depth_test=%d, early_tests=%d, "
                    "earlyz=%d, textures=%u)",
@@ -6846,7 +7236,7 @@ vp_draw_vbo(struct pipe_context *pipe,
        * llvmpipe handles instancing. STRICT refuses it, since llvmpipe still
        * rasterizes. */
       if (vin_ok && !dev_indexed && info->instance_count == 1 &&
-          info->start_instance == 0 && !vp_strict_mode() && !xfb_on && !gs) {
+          info->start_instance == 0 && !vp_strict_mode() && !xfb_on && !gs && !tess) {
          vx_buffer_h vsbuf  = NULL;
          uint64_t    vsaddr = 0;
          if (vp_launch_vs(pipe->screen, vp->dev, vs->vxbin, vs->vxbin_size,
@@ -6949,6 +7339,9 @@ vp_context_destroy(struct pipe_context *pipe)
    if (attrib)
       fprintf(stderr, "vortexpipe-hostread: dispatch=%u cond=%u\n",
               vp->host_dispatch_reads, vp->host_cond_reads);
+   if (attrib && (vp->ts_draws_static || vp->ts_draws_dynamic))
+      fprintf(stderr, "vortexpipe-tess: static=%u dynamic=%u\n", vp->ts_draws_static,
+              vp->ts_draws_dynamic);
    /* Every llvmpipe execution this context made, by reason, in one line. */
    if (attrib || (vp_strict_mode() && vp->cpu_reported)) {
       char line[512];
@@ -8416,6 +8809,13 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    vp->lp_create_gs_state      = pipe->create_gs_state;
    vp->lp_bind_gs_state        = pipe->bind_gs_state;
    vp->lp_delete_gs_state      = pipe->delete_gs_state;
+   vp->lp_create_tcs_state     = pipe->create_tcs_state;
+   vp->lp_bind_tcs_state       = pipe->bind_tcs_state;
+   vp->lp_delete_tcs_state     = pipe->delete_tcs_state;
+   vp->lp_create_tes_state     = pipe->create_tes_state;
+   vp->lp_bind_tes_state       = pipe->bind_tes_state;
+   vp->lp_delete_tes_state     = pipe->delete_tes_state;
+   vp->lp_set_patch_vertices   = pipe->set_patch_vertices;
    vp->lp_draw_vbo             = pipe->draw_vbo;
    vp->lp_create_fs_state      = pipe->create_fs_state;
    vp->lp_bind_fs_state        = pipe->bind_fs_state;
@@ -8504,6 +8904,13 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    pipe->bind_vs_state        = vp_bind_vs_state;
    pipe->delete_vs_state      = vp_delete_vs_state;
    pipe->create_gs_state      = vp_create_gs_state;
+   pipe->create_tcs_state     = vp_create_tcs_state;
+   pipe->bind_tcs_state       = vp_bind_tcs_state;
+   pipe->delete_tcs_state     = vp_delete_tcs_state;
+   pipe->create_tes_state     = vp_create_tes_state;
+   pipe->bind_tes_state       = vp_bind_tes_state;
+   pipe->delete_tes_state     = vp_delete_tes_state;
+   pipe->set_patch_vertices   = vp_set_patch_vertices;
    pipe->bind_gs_state        = vp_bind_gs_state;
    pipe->delete_gs_state      = vp_delete_gs_state;
    pipe->draw_vbo             = vp_draw_vbo;

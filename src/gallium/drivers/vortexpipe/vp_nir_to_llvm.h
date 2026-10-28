@@ -277,24 +277,26 @@ vp_attr_limit(uint64_t buf_size, uint64_t offset, uint32_t stride, uint32_t fmt_
 struct vp_vs_fetch_key {
    uint16_t format[VP_MAX_VERTEX_ATTRIBS];
    /* The draw's input assembly, which the vertex fetch is compiled for too:
-    * its primitive mode (enum mesa_prim + 1; 0 for a point, line or triangle
-    * list draw without an index buffer, which takes no assembly), index size
-    * (0 without an index buffer), restart, the provoking-vertex mode of a
-    * triangle strip or fan, and whether a geometry
+    * its primitive mode (enum mesa_prim + 1; 0 for a point, line, triangle or
+    * patch list draw without an index buffer, which takes no assembly), index
+    * size (0 without an index buffer), restart, the provoking-vertex mode of a
+    * triangle strip or fan, whether a geometry
     * shader takes the primitives, which reads a triangle strip with adjacency
-    * in one order whatever the provoking vertex. The counts, first index
-    * and vertex offset stay run-time values in the draw's gfx_ia_t. */
+    * in one order whatever the provoking vertex, and a patch's control points.
+    * The counts, first index and vertex offset stay run-time values in the
+    * draw's gfx_ia_t. */
    uint8_t  ia_mode;
    uint8_t  ia_index_size;
    uint8_t  ia_restart;
    uint8_t  ia_provoke_last;
    uint8_t  ia_gs_input;
+   uint8_t  ia_patch_vertices;
 };
 
 /* The GFX_IA_* topology that assembles primitive mode `mode` (enum
  * mesa_prim), and in *per the vertices of each of its primitives, adjacent ones
- * included. */
-uint32_t vp_ia_topology(unsigned mode, uint32_t *per);
+ * included: `patch_vertices` for a patch. */
+uint32_t vp_ia_topology(unsigned mode, unsigned patch_vertices, uint32_t *per);
 
 /* vp_nir_to_llvm for a vertex shader whose inputs are fetched as `fetch`
  * describes (NULL: raw 32-bit components). */
@@ -333,6 +335,10 @@ struct vp_gs_info {
    unsigned max_prims;           /* most primitives one invocation emits */
    int      static_prims[4];     /* per stream: primitives every invocation emits, or -1 */
    bool     dynamic;             /* some stream's count is not static */
+   /* The input primitives are entries of a primitive list (pipe_list_entry_t,
+    * VP_GS_ARG_IN_LIST) naming their vertex records, as tessellation makes
+    * them, rather than consecutive records; gl_PrimitiveIDIn is the entry's. */
+   bool     list_input;
    /* The non-generic vertex outputs the shader reads (VP_GS_IN_*). */
    unsigned inputs;
 };
@@ -360,6 +366,8 @@ vp_gs_staged_regions(const struct vp_gs_info *gi)
  * counts (VP_GS_ARG_IA). */
 bool vp_nir_to_llvm_gs(struct nir_shader *nir, char **out_ir, struct vp_gs_info *info,
                        bool counts_on_device);
+/* The same, for input primitives from a primitive list (vp_gs_info::list_input). */
+bool vp_nir_to_llvm_gs_listed(struct nir_shader *nir, char **out_ir, struct vp_gs_info *info);
 
 /* The geometry kernel's arg block (i64 slots). The descriptor table and the
  * transform-feedback descriptor ride the slots the vertex stage gives them. */
@@ -378,7 +386,90 @@ bool vp_nir_to_llvm_gs(struct nir_shader *nir, char **out_ir, struct vp_gs_info 
 #define VP_GS_ARG_DENSE      14  /* not static: the dense primitive list (gs_post) */
 #define VP_GS_ARG_IA         15  /* not static: the vertex stage's gfx_ia_t when a
                                      * restart index leaves its count on the device */
-#define VP_GS_ARG_SLOTS      16
+#define VP_GS_ARG_IN_LIST    16  /* list_input: the input primitive list */
+#define VP_GS_ARG_SLOTS      17
+
+/* Tessellation control stage. One kernel thread runs one output control point:
+ * thread g of a launch is invocation g % out_verts of batch patch
+ * patch_base + g / out_verts, and a CTA holds whole patches, so barrier() is the
+ * CTA's. Input control point k of draw patch q is vertex record q * in_verts + k,
+ * in_verts being the draw's patch size. The thread writes its per-vertex outputs
+ * to the batch's control-point records -- patch p's point j is record
+ * p * out_verts + j, in the vertex record layout (layout) -- and per-patch
+ * outputs to the patch's patch record: the levels at VP_TS_PATCH_OUTER and
+ * VP_TS_PATCH_INNER, then the patch varyings by location from
+ * VP_TS_PATCH_VARYINGS, 16 bytes apiece. Its epilogue, after a barrier, has
+ * invocation 0 process the patch's levels (gfx_tess_patch_setup) into the
+ * batch's descriptors and counts when the launch passes them. */
+struct vp_tcs_info {
+   struct vp_vs_layout layout;   /* the per-vertex output record layout */
+   unsigned out_verts;           /* OutputVertices */
+   unsigned patch_stride;        /* bytes of a patch record */
+   unsigned inputs;              /* VP_GS_IN_* built-ins read from vertex records */
+   bool     barrier_nested;      /* a barrier inside control flow: one patch per CTA */
+   /* The levels every patch gets, when each element is written with one
+    * constant: outer[4] then inner[2]. levels_written holds the elements a
+    * store writes or, through a dynamic index, may write; every other element
+    * is 0. */
+   bool     static_levels;
+   unsigned levels_written;
+   float    levels[6];
+};
+
+#define VP_TS_PATCH_OUTER    0u
+#define VP_TS_PATCH_INNER    16u
+#define VP_TS_PATCH_VARYINGS 32u
+
+/* The control kernel's arg block (i64 slots). The descriptor table rides
+ * VP_ARG_DESC, as for the vertex stage. */
+#define VP_TCS_ARG_VSREC        0   /* the draw's vertex records */
+#define VP_TCS_ARG_VSTRIDE      1   /* their stride, bytes */
+#define VP_TCS_ARG_OUT          2   /* the batch's control-point records */
+#define VP_TCS_ARG_PATCH        3   /* the batch's patch records */
+#define VP_TCS_ARG_DESC_OUT     4   /* gfx_tess_patch_t per patch, 0 = no epilogue */
+#define VP_TCS_ARG_COUNTS       5   /* uint32[3] per patch: points, primitives, units */
+#define VP_TCS_ARG_PATCH_BASE   6   /* the launch's first patch in the batch */
+#define VP_TCS_ARG_DRAW_PATCH   7   /* the batch's first patch in the draw */
+#define VP_TCS_ARG_INST_PATCHES 9   /* patches per instance, 0 = one instance */
+#define VP_TCS_ARG_INPUTS       10  /* VP_GS_INPUTS_PACK of the vertex records */
+#define VP_TCS_ARG_VIEW         11  /* gl_ViewIndex */
+#define VP_TCS_ARG_IN_VERTS     13  /* gl_PatchVerticesIn */
+#define VP_TCS_ARG_MODE         14  /* GFX_TESS_MODE the evaluation stage sets */
+#define VP_TCS_ARG_IA           15  /* the vertex stage's gfx_ia_t when a restart index
+                                     * leaves the draw's patches on the device; 0 = none */
+#define VP_TCS_ARG_SLOTS        16
+
+/* Tessellation evaluation stage. One kernel thread runs one domain point of a
+ * batch (gfx_tess_draw_t): it places the point itself (gfx_tess_eval_point),
+ * reads its patch's control-point and patch records, and writes record g of
+ * the batch's evaluation records in the vertex record layout (layout). In point
+ * mode it also writes entry g of the primitive list. */
+struct vp_tes_info {
+   struct vp_vs_layout layout;   /* the output record layout */
+   unsigned mode;                /* GFX_TESS_MODE */
+   unsigned prim;                /* MESA_PRIM_POINTS, _LINES or _TRIANGLES rasterized */
+   unsigned in_verts;            /* control points per patch, 0 = the control stage's */
+   unsigned inputs;              /* VP_GS_IN_* built-ins read from control-point records */
+};
+
+#define VP_TES_ARG_CPREC        0   /* the batch's control-point records */
+#define VP_TES_ARG_CPSTRIDE     1   /* their stride, bytes */
+#define VP_TES_ARG_PATCH        2   /* the batch's patch records */
+#define VP_TES_ARG_PATCH_STRIDE 3
+#define VP_TES_ARG_DRAW         4   /* the batch's gfx_tess_draw_t */
+#define VP_TES_ARG_OUT          5   /* the batch's evaluation records */
+#define VP_TES_ARG_THREADS      6   /* domain points in the batch */
+#define VP_TES_ARG_LIST         7   /* point mode: the primitive list */
+#define VP_TES_ARG_INPUTS       10  /* VP_GS_INPUTS_PACK of the control-point records */
+#define VP_TES_ARG_VIEW         11  /* gl_ViewIndex */
+#define VP_TES_ARG_CP_PER       13  /* control points per patch (the control stage's) */
+#define VP_TES_ARG_COUNT_ADDR   14  /* the batch's domain points on the device (uint32),
+                                     * THREADS then a bound; 0 = THREADS */
+#define VP_TES_ARG_SLOTS        16
+
+/* Translate a tessellation control or evaluation shader and describe it. */
+bool vp_nir_to_llvm_tcs(struct nir_shader *nir, char **out_ir, struct vp_tcs_info *info);
+bool vp_nir_to_llvm_tes(struct nir_shader *nir, char **out_ir, struct vp_tes_info *info);
 
 /* Where gl_PointSize, gl_ClipDistance and gl_CullDistance sit in the vertex
  * records a geometry shader reads, as bytes from a record's start. */

@@ -761,8 +761,8 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
     * lavapipe inherits llvmpipe's advertised feature set, but llvmpipe
     * implements a number of optional Vulkan features purely in CPU
     * software that the Vortex on-device graphics pipeline does NOT
-    * implement. vp_raster is a VS -> GS -> raster -> FS SIMT pipeline: it
-    * has no tessellation/mesh/task stages. Advertising the missing stages as
+    * implement. vp_raster is a VS -> TCS -> TES -> GS -> raster -> FS SIMT
+    * pipeline: it has no mesh/task stages. Advertising the missing stages as
     * supported is dishonest -- an app (or the eventual dEQP-VK CTS run) that
     * enables one would silently drop to an llvmpipe CPU fallback rather than
     * run on Vortex, defeating the point of the device.
@@ -778,16 +778,13 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
     * software fallback exists, or unverified) and flagged for later review:
     * rayQuery / ray-tracing-pipeline (RTU + SW fallback), plain `multiview`
     * layered rendering, and pipelineStatisticsQuery. The unimplemented
-    * extensions themselves (tessellation/geometry) are still advertised;
+    * extensions themselves are still advertised;
     * extension-list pruning is a larger, separate change and is deferred.
     */
    {
       const char *dev_name =
          pdevice->pscreen->get_name(pdevice->pscreen);
       if (dev_name && !strncmp(dev_name, "vortexpipe", 10)) {
-         /* No tessellation stages in the vp_raster pipeline. */
-         features->tessellationShader          = false;
-         features->multiviewTessellationShader = false;
          /* No mesh / task pipeline on device. */
          features->taskShader                  = false;
          features->meshShader                  = false;
@@ -832,6 +829,12 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
              !pdevice->pscreen->caps.image_atomic_float_add)
             features->sparseImageFloat32AtomicAdd = false;
          features->sparseImageFloat32AtomicMinMax = false;
+         /* A patch's output control points run as one CTA, and a device
+          * with tessellation offers patches of 32. */
+         if (pdevice->pscreen->compute_caps.max_threads_per_block < 32) {
+            features->tessellationShader          = false;
+            features->multiviewTessellationShader = false;
+         }
       }
    }
 }
@@ -1329,8 +1332,9 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
 
    /* The Vortex device merges a second colour source into one attachment. */
    const char *dev_name = device->pscreen->get_name(device->pscreen);
-   if (dev_name && !strncmp(dev_name, "vortexpipe", 10))
+   if (dev_name && !strncmp(dev_name, "vortexpipe", 10)) {
       p->maxFragmentDualSrcAttachments = 1;
+   }
 }
 
 static VkResult VKAPI_CALL
@@ -1399,9 +1403,7 @@ lvp_physical_device_init(struct lvp_physical_device *device,
     * Only extensions with no remaining usable feature are withdrawn. Line
     * rasterization stays: wide lines are a core feature and are reported
     * unsupported, but the rasterization modes the extension adds are reached
-    * through the software fallback. multiview stays for the reason
-    * lvp_get_features() gives -- only its geometry and tessellation variants
-    * are withheld.
+    * through the software fallback.
     */
    {
       const char *dev_name = device->pscreen->get_name(device->pscreen);

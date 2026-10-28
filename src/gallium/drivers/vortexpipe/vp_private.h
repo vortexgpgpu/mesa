@@ -573,11 +573,22 @@ struct vp_cso {
    bool     gs_ok;
    bool     gs_stores;
    bool     gs_uses_tex;
-   /* A geometry shader with static counts, translated again on first need to
-    * find them on the device, for draws whose input primitives only the
-    * device counts (a restart index): its own NIR, kernel and residency. */
+   /* Variants of the kernel, each translated again on first need from the
+    * shader's own NIR, with its own kernel and residency: one that finds the
+    * shader's static counts on the device, for draws whose input primitives
+    * only the device counts (a restart index), and one that reads its input
+    * primitives from the tessellator's list, for draws after tessellation. */
    struct nir_shader *gs_nir;
-   struct vp_gs_device_counts *gs_dev;
+   struct vp_gs_variant *gs_dev;
+   struct vp_gs_variant *gs_list;
+   /* Tessellation control and evaluation shaders, as geometry shaders are
+    * described above: the kernel's description, whether translation
+    * succeeded, stores and texture use. */
+   struct vp_tcs_info tcs_info;
+   struct vp_tes_info tes_info;
+   bool     ts_ok;
+   bool     ts_stores;
+   bool     ts_uses_tex;
    unsigned tex_desc_cbuf[VX_TEX_STAGE_COUNT];
    unsigned tex_desc_offset[VX_TEX_STAGE_COUNT];
    /* Each TEX stage's sampler descriptor: its texture's own unless the op
@@ -794,11 +805,12 @@ enum vp_cpu_reason {
    VP_CPU_FORCED,          /* $VORTEXPIPE_FORCE_LLVMPIPE */
    VP_CPU_TRACE_BARRIER,   /* a ray-query trace open at a workgroup barrier */
    VP_CPU_GS,              /* geometry shader the device cannot run, or a batch too large */
+   VP_CPU_TESS,            /* tessellation shaders the device cannot run, or a patch too large */
    VP_CPU_REASON_COUNT
 };
 
-/* A geometry shader's kernel translated to find its counts on the device. */
-struct vp_gs_device_counts {
+/* A variant of a geometry shader's kernel (vp_cso::gs_dev, gs_list). */
+struct vp_gs_variant {
    bool               ok;
    struct vp_gs_info  info;
    void              *vxbin;
@@ -860,6 +872,9 @@ struct vp_context {
    struct vp_cso *cur_cso;                /* bound compute state */
    struct vp_cso *cur_vs;                 /* bound vertex shader */
    struct vp_cso *cur_gs;                 /* bound geometry shader */
+   struct vp_cso *cur_tcs;                /* bound tessellation control shader */
+   struct vp_cso *cur_tes;                /* bound tessellation evaluation shader */
+   unsigned       patch_vertices;         /* control points per input patch */
    struct vp_cso *cur_fs;                 /* bound fragment shader */
    /* Holder of the VP_STARTUP_FS device address. Compute kernels and fragment
     * shaders link at that one base, so exactly one image occupies it and the
@@ -917,6 +932,13 @@ struct vp_context {
    struct pipe_resource *gs_cbuf[GFX_FS_DESC_SLOTS];
    unsigned              gs_cbuf_off[GFX_FS_DESC_SLOTS];
    unsigned              gs_cbuf_sz[GFX_FS_DESC_SLOTS];
+   /* The tessellation stages' constant buffers, likewise. */
+   struct pipe_resource *tcs_cbuf[GFX_FS_DESC_SLOTS];
+   unsigned              tcs_cbuf_off[GFX_FS_DESC_SLOTS];
+   unsigned              tcs_cbuf_sz[GFX_FS_DESC_SLOTS];
+   struct pipe_resource *tes_cbuf[GFX_FS_DESC_SLOTS];
+   unsigned              tes_cbuf_off[GFX_FS_DESC_SLOTS];
+   unsigned              tes_cbuf_sz[GFX_FS_DESC_SLOTS];
    /* Raw compute shader buffers bound via set_shader_buffers (distinct from
     * the descriptor-set SSBOs, which live in the set-0 blob at cbuf[1]).
     * lavapipe binds internal buffers here — e.g. the RT trace-ray command
@@ -946,6 +968,15 @@ struct vp_context {
                                const struct pipe_shader_state *);
    void  (*lp_bind_gs_state)(struct pipe_context *, void *);
    void  (*lp_delete_gs_state)(struct pipe_context *, void *);
+   void *(*lp_create_tcs_state)(struct pipe_context *,
+                                const struct pipe_shader_state *);
+   void  (*lp_bind_tcs_state)(struct pipe_context *, void *);
+   void  (*lp_delete_tcs_state)(struct pipe_context *, void *);
+   void *(*lp_create_tes_state)(struct pipe_context *,
+                                const struct pipe_shader_state *);
+   void  (*lp_bind_tes_state)(struct pipe_context *, void *);
+   void  (*lp_delete_tes_state)(struct pipe_context *, void *);
+   void  (*lp_set_patch_vertices)(struct pipe_context *, uint8_t);
    void  (*lp_draw_vbo)(struct pipe_context *,
                         const struct pipe_draw_info *,
                         unsigned drawid_offset,
@@ -1132,6 +1163,8 @@ struct vp_context {
    bool lp_pending;
    /* vp_xfer when the context was created; the report is the difference. */
    struct vp_xfer_stats xfer_base;
+   /* Device tessellated draws, by where their levels were known. */
+   unsigned ts_draws_static, ts_draws_dynamic;
    unsigned cpu_work[VP_CPU_REASON_COUNT];
    uint32_t cpu_reported;                 /* reasons already logged, by bit */
    /* Viewport transforms (screen = ndc*scale + bias), one per slot, captured

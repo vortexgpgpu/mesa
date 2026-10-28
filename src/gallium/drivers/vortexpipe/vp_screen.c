@@ -1412,6 +1412,8 @@ vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
        (nir->info.stage == MESA_SHADER_COMPUTE ||
         nir->info.stage == MESA_SHADER_VERTEX ||
         nir->info.stage == MESA_SHADER_GEOMETRY ||
+        nir->info.stage == MESA_SHADER_TESS_CTRL ||
+        nir->info.stage == MESA_SHADER_TESS_EVAL ||
         nir->info.stage == MESA_SHADER_FRAGMENT)) {
       dev = nir_shader_clone(NULL, nir);
       lp_build_opt_nir(dev, vps->hw_num_threads);

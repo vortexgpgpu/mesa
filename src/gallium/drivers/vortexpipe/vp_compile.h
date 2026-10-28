@@ -30,6 +30,10 @@ extern "C" {
 /* The geometry shader's kernel, which runs between the vertex kernel and the
  * front end in the same draw. */
 #define VP_STARTUP_GS  0x80600000ull
+/* The tessellation control and evaluation kernels, which run between the vertex
+ * kernel and the geometry kernel or the front end in the same draw. */
+#define VP_STARTUP_TCS 0x80800000ull
+#define VP_STARTUP_TES 0x80a00000ull
 /* link_gfx_sw: co-compile the gfx_v2 §5 software-fallback C ABI
  * ($VORTEX_HOME/sw/gfx/gfx_sw_abi.cpp) into the kernel so the FS's
  * gfx_tex_sample_sw / gfx_om_fragment_sw calls resolve and inline (the divergent
@@ -37,6 +41,14 @@ extern "C" {
  * unit is routed to software; ignored otherwise (--gc-sections drops it). */
 bool vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
                       bool link_gfx_sw, void **out_blob, size_t *out_size);
+
+/* What vp_compile_vxbin_linked co-compiles into the kernel: the software
+ * fallback ABI (as link_gfx_sw above), and the tessellator's C ABI
+ * ($VORTEX_HOME/sw/gfx/gfx_tess_abi.cpp), which the tessellation stages call. */
+#define VP_LINK_GFX_SW   (1u << 0)
+#define VP_LINK_GFX_TESS (1u << 1)
+bool vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
+                             unsigned link, void **out_blob, size_t *out_size);
 
 void vp_free_blob(void *blob);
 

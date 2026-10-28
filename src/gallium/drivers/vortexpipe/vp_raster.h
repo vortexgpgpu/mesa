@@ -350,6 +350,9 @@ struct vp_xfb_params {
    uint32_t    parity;
    bool        upload;
    uint32_t    sizes[4];
+   /* Set by a draw that captured: how many times it moved the sizes to the
+    * other half. */
+   uint32_t   *commits;
 };
 
 /* A draw's geometry stage: the kernel the vertex stage feeds and the front end
@@ -370,13 +373,45 @@ struct vp_gs_params {
    const struct vp_fs_consts *consts;
 };
 
+/* A draw's tessellation stages: the control and evaluation kernels between the
+ * vertex kernel and the front end, with what the draw tells them. */
+struct vp_ts_params {
+   const void  *tcs_vxbin;
+   size_t       tcs_vxbin_size;
+   vx_module_h *tcs_module_io;
+   vx_kernel_h *tcs_kernel_io;
+   const void  *tes_vxbin;
+   size_t       tes_vxbin_size;
+   vx_module_h *tes_module_io;
+   vx_kernel_h *tes_kernel_io;
+   vx_kernel_h *tes_xfb_io;      /* the evaluation module's tes_xfb, when it captures */
+   const struct vp_tcs_info *tcs;
+   const struct vp_tes_info *tes;
+   uint32_t     in_verts;      /* control points per input patch */
+   uint32_t     patches;       /* patches of the draw, every instance */
+   uint32_t     inst_patches;  /* patches per instance, 0 = one instance */
+   uint32_t     cta_patches;   /* whole patches a control CTA holds */
+   uint64_t     tcs_inputs;    /* VP_GS_INPUTS_PACK of the vertex records */
+   uint64_t     tes_inputs;    /* ... and of the control-point records */
+   /* Levels every patch shares (vp_tcs_info::static_levels): processed on the
+    * host, so the batch needs no epilogue, no scan and no read-back. */
+   bool         static_levels;
+   /* The query counters the device's counts are added to, 0 = none. */
+   uint64_t     query_block;
+   const struct vp_fs_consts *tcs_consts;
+   const struct vp_fs_consts *tes_consts;
+   /* Added to by a draw whose levels only the device knows and a geometry
+    * stage follows: the primitives the tessellator made, which the host
+    * counts the geometry stage's invocations from. */
+   uint64_t    *made;
+};
+
+/* A patch's domain points, primitives and stitch units, as the tessellator
+ * makes them from levels outer[4], inner[2] for GFX_TESS_MODE `mode`. */
+void vp_ts_counts(uint32_t mode, const float *levels, uint32_t counts[3]);
+
 /* Whether one input primitive's geometry threads fit a batch of the draw. */
 bool vp_gs_batch_fits(const struct vp_gs_info *gi, uint32_t stride);
-
-/* The batches a draw of `in_prims` input primitives runs its geometry stage
- * in, each of which advances transform feedback's filled sizes once. */
-uint32_t vp_gs_batches(const struct vp_gs_info *gi, uint32_t stride, uint32_t in_prims);
-
 
 /* A draw's input assembly (gfx_ia_t) as the host issues it. The device reads
  * the application's index buffer where it lives -- `index_host` is its bytes,
@@ -402,6 +437,7 @@ struct vp_ia_params {
    uint32_t    query_scale;     /* draws each primitive counts for */
    bool        query_xfb;       /* and as needed by a stream query */
    uint32_t    gs_invocations;  /* a geometry stage's per primitive, 0 = none */
+   bool        tess;            /* the primitives are patches, the control stage's */
 };
 
 /* Build the resident SW-sampler descriptor for a texture whose (rebased) chain
@@ -491,6 +527,7 @@ bool vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                     const struct vp_mrt_params *mrt,
                     const struct vp_xfb_params *xfb,
                     const struct vp_gs_params *gs,
+                    const struct vp_ts_params *ts,
                     const struct vp_dev_args *pred);
 
 /* Count a draw's primitives into ia->query_block on the device, for a draw
