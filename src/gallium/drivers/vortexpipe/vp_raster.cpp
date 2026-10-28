@@ -1134,7 +1134,7 @@ vp_stage_table_build(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
                uint8_t *slot = sb->desc_stage[i] + ioff;
                uint64_t img_host = 0;
                memcpy(&img_host, slot + VP_JIT_IMG_BASE, sizeof img_host);
-               uint32_t isize = vp_desc_image_bytes(slot);
+               uint32_t isize = vp_screen_image_bytes(screen, slot);
                if (!img_host || !isize) {
                   continue;
                }
@@ -1891,7 +1891,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                   uint8_t *slot = fs_desc_stage[i] + ioff;
                   uint64_t img_host = 0;
                   memcpy(&img_host, slot + VP_JIT_IMG_BASE, sizeof img_host);
-                  uint32_t isize = vp_desc_image_bytes(slot);
+                  uint32_t isize = vp_screen_image_bytes(screen, slot);
                   if (!img_host || !isize) {
                      continue;
                   }

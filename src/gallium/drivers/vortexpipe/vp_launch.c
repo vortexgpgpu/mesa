@@ -1513,7 +1513,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
           * dispatch. */
          uint64_t host_base = 0;
          memcpy(&host_base, slot + VP_JIT_IMG_BASE, sizeof host_base);
-         uint32_t isize = vp_desc_image_bytes(slot);
+         uint32_t isize = vp_screen_image_bytes(screen, slot);
          if (!host_base || !isize)
             continue;
          if (!vp_screen_image_sparse(screen, q, slot, &isize)) {

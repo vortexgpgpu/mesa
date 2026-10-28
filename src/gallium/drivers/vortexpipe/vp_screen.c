@@ -1149,6 +1149,22 @@ vp_screen_host_extent(struct pipe_screen *screen, const void *host)
    return extent;
 }
 
+/* lavapipe writes only the fields a descriptor's kind uses -- a storage texel
+ * buffer from a device address leaves the strides unset -- and a descriptor
+ * buffer is application memory, so the rest of a slot holds whatever was there.
+ * The memory that holds the base bounds what the descriptor can reach; a base
+ * no allocation or reservation holds is no image the device can address (a null
+ * descriptor, or a mutable slot holding another type). */
+uint32_t
+vp_screen_image_bytes(struct pipe_screen *screen, const void *desc)
+{
+   const struct lp_descriptor *d = desc;
+   const uint64_t extent = vp_screen_host_extent(screen, d->image.base);
+   if (!extent)
+      return 0;
+   return (uint32_t)MIN2((uint64_t)vp_desc_image_bytes(desc), extent);
+}
+
 bool
 vp_screen_range_mapped(struct pipe_screen *screen, const void *host, uint64_t bytes)
 {

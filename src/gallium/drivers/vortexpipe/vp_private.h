@@ -266,6 +266,10 @@ uint32_t vp_desc_image_vx_format(const void *desc);
  * function-table slot of the device copy (read by typeless image loads). */
 uint32_t vp_desc_image_bytes(const void *desc);
 void vp_desc_image_stamp_format(void *desc);
+/* The bytes of host memory a storage-image descriptor's device copy covers:
+ * vp_desc_image_bytes from its base, bounded by the mapped allocation or sparse
+ * reservation that holds the base; 0 when none does. */
+uint32_t vp_screen_image_bytes(struct pipe_screen *screen, const void *desc);
 
 /* Device address for `bytes` of host memory at `host`, allocating and recording
  * a resident buffer on first use. Returns 0 on failure. `out_buf` receives the
