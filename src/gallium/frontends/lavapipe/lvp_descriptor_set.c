@@ -176,7 +176,9 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreateDescriptorSetLayout(
          break;
       }
 
-      set_layout->shader_stages |= binding->stageFlags;
+      /* VK_SHADER_STAGE_ALL sets bits for no stage; every user of the mask
+       * indexes per-stage state by them. */
+      set_layout->shader_stages |= binding->stageFlags & LVP_STAGE_MASK;
    }
 
    for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
