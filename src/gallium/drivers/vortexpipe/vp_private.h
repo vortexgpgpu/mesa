@@ -270,6 +270,9 @@ void vp_desc_image_stamp_format(void *desc);
  * vp_desc_image_bytes from its base, bounded by the mapped allocation or sparse
  * reservation that holds the base; 0 when none does. */
 uint32_t vp_screen_image_bytes(struct pipe_screen *screen, const void *desc);
+/* Make a device copy of an image descriptor whose base no memory holds the null
+ * image a descriptor set holds: no base, no extent. */
+void vp_desc_image_null(void *desc);
 
 /* Device address for `bytes` of host memory at `host`, allocating and recording
  * a resident buffer on first use. Returns 0 on failure. `out_buf` receives the

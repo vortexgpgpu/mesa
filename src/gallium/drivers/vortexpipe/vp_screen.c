@@ -1165,6 +1165,16 @@ vp_screen_image_bytes(struct pipe_screen *screen, const void *desc)
    return (uint32_t)MIN2((uint64_t)vp_desc_image_bytes(desc), extent);
 }
 
+void
+vp_desc_image_null(void *desc)
+{
+   struct lp_descriptor *d = desc;
+   d->image.base = NULL;
+   d->image.width = 0;
+   d->image.height = 0;
+   d->image.depth = 0;
+}
+
 bool
 vp_screen_range_mapped(struct pipe_screen *screen, const void *host, uint64_t bytes)
 {

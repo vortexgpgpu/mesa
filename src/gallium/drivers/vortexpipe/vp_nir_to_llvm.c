@@ -202,6 +202,7 @@ struct vp_tr {
    LLVMValueRef   tex_f32_slot; /* float[4] the float texture ABI writes, or NULL */
    LLVMValueRef   tex_i32_slot; /* int32[4] the integer texture ABI writes, or NULL */
    LLVMValueRef   zero_texel;   /* int32[4] of zeros a non-resident load reads, or NULL */
+   LLVMValueRef   null_sink;    /* int32[4] a null image's stores and atomics land in */
    /* SSA map: [def index][component] -> iN value (bit pattern).
     * For a deref instr, component 0 holds the iptr byte address. */
    LLVMValueRef  *val;
@@ -2323,6 +2324,8 @@ static void emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in);
 static LLVMValueRef emit_image_texel_off(struct vp_tr *t, nir_intrinsic_instr *in,
                                          LLVMValueRef desc, unsigned bpp,
                                          LLVMValueRef coords[3], LLVMValueRef *resident);
+static LLVMValueRef emit_image_null_addr(struct vp_tr *t, LLVMValueRef base,
+                                         LLVMValueRef addr, bool write);
 static LLVMValueRef emit_image_load_addr(struct vp_tr *t, LLVMValueRef addr,
                                          LLVMValueRef resident);
 
@@ -3963,6 +3966,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       LLVMValueRef resident = NULL;
       LLVMValueRef addr = LLVMBuildAdd(t->b, base,
          emit_image_texel_off(t, in, desc, bpp, NULL, sparse ? &resident : NULL), "");
+      addr = emit_image_null_addr(t, base, addr, store);
       if (sparse)
          addr = emit_image_load_addr(t, addr, resident);
       LLVMTypeRef i16 = LLVMInt16TypeInContext(t->ctx);
@@ -4138,10 +4142,18 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
                       in->intrinsic == nir_intrinsic_bindless_image_atomic_swap);
       LLVMValueRef desc = intr_src(t, in, 0);
       LLVMValueRef base = emit_desc_base(t, in, desc, true, "imgbase");
-      LLVMValueRef addr = emit_store_addr(t,
-         LLVMBuildAdd(t->b, base, emit_image_texel_off(t, in, desc, 4, NULL, NULL), ""));
+      LLVMValueRef addr = emit_store_addr(t, emit_image_null_addr(t, base,
+         LLVMBuildAdd(t->b, base, emit_image_texel_off(t, in, desc, 4, NULL, NULL), ""), true));
       LLVMValueRef p = LLVMBuildIntToPtr(t->b, addr, t->ptr, "");
       emit_atomic_at(t, in, p, 3, is_swap);
+      /* An atomic on a null image returns 0. */
+      LLVMValueRef old = ssa_get(t, in->def.index, 0);
+      if (old && t->ok) {
+         LLVMValueRef null = LLVMBuildICmp(t->b, LLVMIntEQ, base,
+                                           LLVMConstInt(LLVMTypeOf(base), 0, false), "");
+         ssa_set(t, in->def.index, 0,
+                 LLVMBuildSelect(t->b, null, LLVMConstNull(LLVMTypeOf(old)), old, "imgatom"));
+      }
       break;
    }
    /* A sparse op's residency code is nonzero when every texel it read is on a
@@ -4830,24 +4842,47 @@ emit_image_texel_off(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc
    return phi;
 }
 
+/* A private int32[4] in the entry block, zeroed when `zero`. */
+static LLVMValueRef
+entry_texel_slot(struct vp_tr *t, const char *name, bool zero)
+{
+   LLVMBasicBlockRef cur = LLVMGetInsertBlock(t->b);
+   LLVMValueRef first = LLVMGetFirstInstruction(t->entry);
+   if (first)
+      LLVMPositionBuilderBefore(t->b, first);
+   else
+      LLVMPositionBuilderAtEnd(t->b, t->entry);
+   LLVMTypeRef ty = LLVMArrayType(t->i32, 4);
+   LLVMValueRef slot = LLVMBuildAlloca(t->b, ty, name);
+   if (zero)
+      LLVMBuildStore(t->b, LLVMConstNull(ty), slot);
+   LLVMPositionBuilderAtEnd(t->b, cur);
+   return slot;
+}
+
+/* The address an access through a null image descriptor (robustness2
+ * nullDescriptor: no base) takes instead of its texel's: a load reads a zeroed
+ * texel, a store or an atomic lands in a private word nothing reads. */
+static LLVMValueRef
+emit_image_null_addr(struct vp_tr *t, LLVMValueRef base, LLVMValueRef addr, bool write)
+{
+   LLVMValueRef *slot = write ? &t->null_sink : &t->zero_texel;
+   if (!*slot)
+      *slot = entry_texel_slot(t, write ? "null_sink" : "zero_texel", !write);
+   LLVMValueRef saddr = LLVMBuildPtrToInt(t->b, *slot, LLVMTypeOf(addr), "");
+   LLVMValueRef null = LLVMBuildICmp(t->b, LLVMIntEQ, base,
+                                     LLVMConstInt(LLVMTypeOf(base), 0, false), "imgnull");
+   return LLVMBuildSelect(t->b, null, saddr, addr, write ? "img_waddr" : "img_raddr");
+}
+
 /* The address a sparse load reads: the texel's when it is resident, else a
  * zeroed texel, so a texel on an unbound tile reads as zero whatever was last
  * stored to that tile's host page. */
 static LLVMValueRef
 emit_image_load_addr(struct vp_tr *t, LLVMValueRef addr, LLVMValueRef resident)
 {
-   if (!t->zero_texel) {
-      LLVMBasicBlockRef cur = LLVMGetInsertBlock(t->b);
-      LLVMValueRef first = LLVMGetFirstInstruction(t->entry);
-      if (first)
-         LLVMPositionBuilderBefore(t->b, first);
-      else
-         LLVMPositionBuilderAtEnd(t->b, t->entry);
-      LLVMTypeRef ty = LLVMArrayType(t->i32, 4);
-      t->zero_texel = LLVMBuildAlloca(t->b, ty, "zero_texel");
-      LLVMBuildStore(t->b, LLVMConstNull(ty), t->zero_texel);
-      LLVMPositionBuilderAtEnd(t->b, cur);
-   }
+   if (!t->zero_texel)
+      t->zero_texel = entry_texel_slot(t, "zero_texel", true);
    LLVMValueRef zaddr = LLVMBuildPtrToInt(t->b, t->zero_texel, LLVMTypeOf(addr), "");
    return LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntNE, resident,
                                               LLVMConstInt(t->i32, 0, false), ""),
