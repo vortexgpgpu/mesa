@@ -905,15 +905,17 @@ emit_vx_wsync(struct vp_tr *t)
 
 /* A NIR barrier, mapped by what it orders.
  *
- * Global memory (buffers, images, device addresses) is reached through the
- * core's write-through L1, which other cores do not keep coherent, so ordering
- * it needs the device fence: the RISC-V fence waits for the warp's accesses,
- * drains the core's stores to the device's coherence point and drops the
- * L1's lines.
- * Shared memory is local to the core and needs none of that: a workgroup
- * execution barrier already waits for the warp's memory accesses, and alone a
- * shared-memory barrier only has to wait for the warp's own loads and atomics
- * (an atomic whose result is unused is not scoreboard-tracked).
+ * A workgroup execution barrier waits until the arriving warp's earlier
+ * accesses have reached the core's L1 and shared memory, which keep a line's
+ * accesses in order, so at workgroup memory scope it orders global and shared
+ * memory alike and needs no fence.
+ * Otherwise global memory (buffers, images, device addresses) is reached
+ * through the core's write-through L1, which other cores do not keep coherent,
+ * so ordering it needs the device fence: the RISC-V fence waits for the warp's
+ * accesses, drains the core's stores to the device's coherence point and drops
+ * the L1's lines.
+ * Alone, a shared-memory barrier only has to wait for the warp's own loads and
+ * atomics (an atomic whose result is unused is not scoreboard-tracked).
  *
  * A subgroup is one warp, whose active lanes run in lockstep, so a subgroup
  * execution barrier synchronizes nothing; the workgroup barrier must not
@@ -925,9 +927,10 @@ emit_barrier(struct vp_tr *t, nir_intrinsic_instr *in)
    const mesa_scope mem_scope  = nir_intrinsic_memory_scope(in);
    const nir_variable_mode modes = nir_intrinsic_memory_modes(in);
    const bool cta_exec = exec_scope >= SCOPE_WORKGROUP;
+   const bool cta_ordered = cta_exec && mem_scope <= SCOPE_WORKGROUP;
    bool global_fence = false, local_wait = false;
    if (mem_scope > SCOPE_INVOCATION) {
-      global_fence = (modes & ~nir_var_mem_shared) != 0;
+      global_fence = (modes & ~nir_var_mem_shared) != 0 && !cta_ordered;
       local_wait   = !global_fence && (modes & nir_var_mem_shared) && !cta_exec;
    }
    if (global_fence)
