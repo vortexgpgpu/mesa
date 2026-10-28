@@ -1,3 +1,6 @@
 gfx_frontend*.elf
 gfx_frontend*.vxbin
 *.o
+gfx_frontend*.config
+gfx_frontend_check/
+gfx_frontend*.d

@@ -95,7 +95,19 @@ all: $(OUTDIR)/gfx_frontend$(XLEN).vxbin
 # the image.
 DEPFILE := $(OUTDIR)/gfx_frontend$(XLEN).d
 
-$(OUTDIR)/gfx_frontend$(XLEN).elf: gfx_frontend_kernel.cpp Makefile
+# The trees, toolchain and flags the image is built from. Times alone cannot
+# tell an image built from another tree: a different VORTEX_HOME holds its own
+# copies of the headers, which may be older than the image. The configuration
+# is recorded beside the image and rewritten whenever it changes, which makes
+# the image out of date.
+CONFIG_FILE  := $(OUTDIR)/gfx_frontend$(XLEN).config
+BUILD_CONFIG := $(VORTEX_HOME) $(VORTEX_BUILD) $(VORTEX_TOOLDIR) $(STARTUP_ADDR) $(VX_CFLAGS) $(VX_LDFLAGS)
+ifneq ($(BUILD_CONFIG),$(shell cat $(CONFIG_FILE) 2>/dev/null))
+$(shell mkdir -p $(OUTDIR) && echo '$(BUILD_CONFIG)' > $(CONFIG_FILE))
+endif
+
+$(OUTDIR)/gfx_frontend$(XLEN).elf: gfx_frontend_kernel.cpp Makefile $(CONFIG_FILE) \
+                                   $(VORTEX_BUILD)/sw/kernel/libvortex2.a
 	$(CLANG) $(VX_CFLAGS) -MMD -MP -MF $(DEPFILE) -MT $@ gfx_frontend_kernel.cpp $(VX_LDFLAGS) -o $@
 
 -include $(DEPFILE)
@@ -104,6 +116,23 @@ $(OUTDIR)/gfx_frontend$(XLEN).vxbin: $(OUTDIR)/gfx_frontend$(XLEN).elf
 	OBJCOPY=$(OBJCOPY) python3 $(VORTEX_HOME)/sw/kernel/scripts/vxbin.py $< $@
 
 clean:
-	rm -f $(OUTDIR)/gfx_frontend*.elf $(OUTDIR)/gfx_frontend*.vxbin $(OUTDIR)/gfx_frontend*.d
+	rm -f $(OUTDIR)/gfx_frontend*.elf $(OUTDIR)/gfx_frontend*.vxbin $(OUTDIR)/gfx_frontend*.d \
+	  $(OUTDIR)/gfx_frontend*.config
+	rm -rf $(OUTDIR)/gfx_frontend_check
 
-.PHONY: all clean
+# check: the image builds, is then up to date, and is out of date for the same
+# sources reached through another VORTEX_HOME path -- a copy of the image under
+# gfx_frontend_check/ is asked, so the image itself stays current.
+CHECK_DIR := $(OUTDIR)/gfx_frontend_check
+check: all
+	@mkdir -p $(CHECK_DIR)
+	@cp -p $(OUTDIR)/gfx_frontend$(XLEN).* $(CHECK_DIR)/
+	@ln -sfn $(VORTEX_HOME) $(CHECK_DIR)/home
+	@$(MAKE) -s -q all OUTDIR=$(CHECK_DIR) || \
+	  { echo "FAILED: the image is out of date right after its build"; exit 1; }
+	@if $(MAKE) -s -q all OUTDIR=$(CHECK_DIR) VORTEX_HOME=$(CHECK_DIR)/home; then \
+	  echo "FAILED: an image built from $(VORTEX_HOME) counts as current for $(CHECK_DIR)/home"; \
+	  exit 1; fi
+	@echo "PASSED: the image rebuilds when VORTEX_HOME changes"
+
+.PHONY: all clean check
