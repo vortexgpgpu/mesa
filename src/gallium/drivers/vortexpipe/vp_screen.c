@@ -225,6 +225,7 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
    const uint8_t *lo = p;
    const uint8_t *hi = p + bytes;
    bool in_alloc = false;
+   vx_buffer_h vbuf = NULL;
    simple_mtx_lock(&vps->mem_lock);
    for (unsigned i = 0; i < vps->n_mem; i++) {
       const struct vp_mem_alloc *m = &vps->mem[i];
@@ -244,6 +245,7 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
          lo = sp->host;
          hi = sp->host + sp->size;
          in_alloc = true;
+         vbuf = sp->vbuf;
       } else if (bm && lo >= bm && hi <= bm + sp->bitmap_bytes) {
          lo = bm;
          hi = bm + sp->bitmap_bytes;
@@ -295,7 +297,13 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
     * else -- a host range outside any allocation, or a backend without the
     * import -- is mirrored. */
    bool alias = false;
-   if (in_alloc && p_atomic_read(&vps->import_host) &&
+   if (vbuf) {
+      /* The device's own reservation: its MMU maps the bound tiles onto the
+       * allocations behind them, so it is never copied. */
+      vx_buffer_retain(vbuf);
+      buf = vbuf;
+      alias = true;
+   } else if (in_alloc && p_atomic_read(&vps->import_host) &&
        ((uintptr_t)lo % VP_RESIDENT_PAGE) == 0) {
       buf = (vx_buffer_h)lo;
       vx_result_t r = vx_buffer_create(vps->dev, span,
@@ -546,6 +554,16 @@ vp_sparse_add(struct vp_screen *vps, struct pipe_resource *pres)
          return;
       memset(bitmap, 0, bitmap_bytes);
    }
+   /* Nothing is bound yet: every page of the device's reservation is unbound,
+    * as every tile of llvmpipe's is. */
+   vx_buffer_h vbuf = NULL;
+   if (vps->sparse_vm &&
+       vx_buffer_create(vps->dev, align(size, VP_RESIDENT_PAGE),
+                        VX_MEM_READ_WRITE | VX_MEM_SPARSE, &vbuf) != VX_SUCCESS) {
+      mesa_loge("vortexpipe: no device reservation for a %u-byte sparse resource", size);
+      free(bitmap);
+      return;
+   }
    simple_mtx_lock(&vps->mem_lock);
    if (vps->n_sparse == vps->sparse_cap) {
       const unsigned cap = vps->sparse_cap ? vps->sparse_cap * 2 : 16;
@@ -553,6 +571,8 @@ vp_sparse_add(struct vp_screen *vps, struct pipe_resource *pres)
       if (!t) {
          simple_mtx_unlock(&vps->mem_lock);
          free(bitmap);
+         if (vbuf)
+            vx_buffer_release(vbuf);
          return;
       }
       vps->sparse = t;
@@ -560,6 +580,7 @@ vp_sparse_add(struct vp_screen *vps, struct pipe_resource *pres)
    }
    vps->sparse[vps->n_sparse++] = (struct vp_sparse_res){
       .res = pres, .host = host, .size = size, .bitmap = bitmap, .bitmap_bytes = bitmap_bytes,
+      .vbuf = vbuf,
    };
    simple_mtx_unlock(&vps->mem_lock);
 }
@@ -571,14 +592,18 @@ vp_sparse_forget(struct vp_screen *vps, const struct pipe_resource *pres)
 {
    uint32_t *bitmap = NULL;
    uint32_t bitmap_bytes = 0;
+   vx_buffer_h vbuf = NULL;
    simple_mtx_lock(&vps->mem_lock);
    struct vp_sparse_res *sp = vp_sparse_find_locked(vps, pres);
    if (sp) {
       bitmap = sp->bitmap;
       bitmap_bytes = sp->bitmap_bytes;
+      vbuf = sp->vbuf;
       *sp = vps->sparse[--vps->n_sparse];
    }
    simple_mtx_unlock(&vps->mem_lock);
+   if (vbuf)
+      vx_buffer_release(vbuf);
    if (bitmap) {
       if (vps->dev)
          vp_resident_evict_range(vps, (const uint8_t *)bitmap, bitmap_bytes);
@@ -595,6 +620,31 @@ vp_resource_create_unbacked(struct pipe_screen *screen, const struct pipe_resour
    if (pres && (pres->flags & PIPE_RESOURCE_FLAG_SPARSE))
       vp_sparse_add(vps, pres);
    return pres;
+}
+
+/* Map pages [offset, offset + size) of a device reservation onto the
+ * allocation behind `pmem` from fd_offset (mapped at mem_host), or back to
+ * unbound. The allocation is imported, so its pages are the device's own. */
+static bool
+vp_sparse_vm_bind(struct pipe_screen *screen, vx_buffer_h vbuf, uint64_t offset, uint64_t size,
+                  struct pipe_memory_allocation *pmem, const uint8_t *mem_host,
+                  uint64_t fd_offset)
+{
+   vx_buffer_h mbuf = NULL;
+   uint32_t moff = 0;
+   if (pmem) {
+      if (!mem_host ||
+          !vp_screen_resident_addr(screen, mem_host + fd_offset, (uint32_t)size, &mbuf, &moff) ||
+          !vp_screen_resident_shared(screen, mem_host + fd_offset, (uint32_t)size)) {
+         mesa_loge("vortexpipe: sparse bind: the bound memory is not in the device's address space");
+         return false;
+      }
+   }
+   if (vx_buffer_bind(vbuf, offset, mbuf, moff, size) != VX_SUCCESS) {
+      mesa_loge("vortexpipe: sparse bind of %" PRIu64 " bytes at %" PRIu64 " failed", size, offset);
+      return false;
+   }
+   return true;
 }
 
 /* Every bind of a sparse resource passes through here. llvmpipe remaps the
@@ -615,6 +665,8 @@ vp_resource_bind_backing(struct pipe_screen *screen, struct pipe_resource *pres,
    uint32_t span = 0;
    uint32_t *bitmap = NULL;
    uint32_t bitmap_bytes = 0;
+   vx_buffer_h vbuf = NULL;
+   const uint8_t *mem_host = NULL;
    simple_mtx_lock(&vps->mem_lock);
    const struct vp_sparse_res *sp = vp_sparse_find_locked(vps, pres);
    if (sp && offset < sp->size) {
@@ -622,11 +674,19 @@ vp_resource_bind_backing(struct pipe_screen *screen, struct pipe_resource *pres,
       span = sp->size;
       bitmap = sp->bitmap;
       bitmap_bytes = sp->bitmap_bytes;
+      vbuf = sp->vbuf;
+   }
+   for (unsigned i = 0; vbuf && pmem && i < vps->n_mem; i++) {
+      if (vps->mem[i].pmem == pmem)
+         mem_host = vps->mem[i].host;
    }
    simple_mtx_unlock(&vps->mem_lock);
    if (!host)
       return ok;
    const uint64_t end = MIN2(offset + size, (uint64_t)span);
+   if (vbuf && !vp_sparse_vm_bind(screen, vbuf, offset, align64(end, VP_RESIDENT_PAGE) - offset,
+                                  pmem, mem_host, fd_offset))
+      return false;
    if (bitmap) {
       const uint64_t first = offset >> GFX_SPARSE_TILE_LOG2;
       const uint64_t last = DIV_ROUND_UP(end, 1u << GFX_SPARSE_TILE_LOG2);
@@ -1102,6 +1162,13 @@ vp_screen_range_mapped(struct pipe_screen *screen, const void *host, uint64_t by
    }
    simple_mtx_unlock(&vps->mem_lock);
    return hit;
+}
+
+bool
+vp_screen_sparse_vm(struct pipe_screen *screen)
+{
+   const struct vp_screen *vps = vp_reg_get(screen);
+   return vps->sparse_vm;
 }
 
 bool
@@ -1894,6 +1961,17 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
             vx_buffer_release(probe);
          }
          free(page);
+      }
+   }
+   /* A device with an MMU keeps its own reservation of every sparse resource
+    * and maps the bound tiles onto the imported allocations behind them, so
+    * unbound tiles read 0 and drop writes in hardware. */
+   if (vps->dev && vps->import_host && screen->caps.device_sparse_binding) {
+      vx_buffer_h probe = NULL;
+      if (vx_buffer_create(vps->dev, VP_RESIDENT_PAGE, VX_MEM_READ_WRITE | VX_MEM_SPARSE,
+                           &probe) == VX_SUCCESS) {
+         vps->sparse_vm = true;
+         vx_buffer_release(probe);
       }
    }
 

@@ -117,6 +117,9 @@ struct vp_screen {
     * import, or by VORTEXPIPE_NO_IMPORT, which leaves every entry a mirror.
     * Cleared under resident_lock and read without it, so accessed atomically. */
    bool                import_host;
+   /* Sparse resources are the device's own reservations (VX_MEM_SPARSE), their
+    * tiles mapped by its MMU, instead of imports of llvmpipe's reservations. */
+   bool                sparse_vm;
    /* Resources created without application memory that this screen backed
     * with an allocation of its own, so that they can be imported too. */
    struct hash_table  *owned_mem;
@@ -171,6 +174,7 @@ struct vp_sparse_res {
    uint32_t                    size;
    uint32_t                   *bitmap;        /* page aligned; NULL for a buffer */
    uint32_t                    bitmap_bytes;  /* whole pages */
+   vx_buffer_h                 vbuf;          /* the device's reservation (sparse_vm) */
 };
 
 /* What keeping the device's view of resource memory costs the host, counted
@@ -295,6 +299,9 @@ uint64_t vp_screen_host_extent(struct pipe_screen *screen, const void *host);
 /* Does all of [host, host+bytes) lie in one mapped device-memory allocation? */
 bool vp_screen_range_mapped(struct pipe_screen *screen, const void *host, uint64_t bytes);
 
+/* Are sparse resources the device's own reservations, mapped by its MMU? Only
+ * shader accesses are translated then, never a fixed-function unit's. */
+bool vp_screen_sparse_vm(struct pipe_screen *screen);
 /* Does all of [host, host+bytes) lie in one sparse resource's reservation? */
 bool vp_screen_range_sparse(struct pipe_screen *screen, const void *host, uint64_t bytes);
 

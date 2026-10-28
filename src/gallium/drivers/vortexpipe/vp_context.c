@@ -2824,7 +2824,9 @@ vp_plane_pitch(uint32_t w, uint32_t bpp, uint32_t layers)
 }
 
 /* The tile shape of level `level` of a sparse attachment the merger has to
- * address through its tiles; 0 for an attachment whose rows are linear. */
+ * address through its tiles; 0 for an attachment whose rows are linear and
+ * that the fixed-function merger can reach, which a reservation mapped by the
+ * MMU it cannot. */
 static uint32_t
 vp_fb_tiles(const struct pipe_resource *res, unsigned level)
 {
@@ -2832,6 +2834,8 @@ vp_fb_tiles(const struct pipe_resource *res, unsigned level)
       return 0;
    const uint32_t shape = vp_sparse_tile_shape(res->format, res->target, res->nr_samples);
    if (shape == VP_SPARSE_UNADDRESSABLE)
+      return shape;
+   if (vp_screen_sparse_vm(res->screen))
       return shape;
    const struct llvmpipe_resource *lpr = llvmpipe_resource_const(res);
    return vp_sparse_level_linear(shape,
