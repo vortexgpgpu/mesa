@@ -26,6 +26,7 @@
 #include "vp_private.h"      /* vp_dbg */
 #include "gfx_fs_desc_abi.h" /* GFX_FS_ARG_DESC, GFX_FS_ARG_APERTURE */
 #include "gfx_frontend_abi.h" /* rast_vary_t */
+#include "gfx_mesh_abi.h"    /* gfx_mesh_wg_t */
 #include "gallivm/lp_bld_jit_types.h" /* lp_descriptor, lp_jit_image */
 #include "gfx_sw_abi.h"      /* gfx_sw_texstate_t (logdim offset for auto-LOD) */
 #include "gfx_sparse.h"      /* gfx_sparse_t: a sparse view's descriptor fields */
@@ -45,6 +46,7 @@
 #include "util/format/u_formats.h"
 #include "util/format/u_format.h"
 #include "util/u_math.h"
+#include "util/hash_table.h"
 
 #include <llvm-c/Core.h>
 #include <llvm-c/Analysis.h>
@@ -150,6 +152,21 @@ vp_vary_nslots(const struct glsl_type *type)
 {
    unsigned n = glsl_count_attribute_slots(type, false);
    return n ? n : 1u;
+}
+
+/* Where a mesh shader output variable lives: the vertex records, the primitive
+ * records, or a primitive's list entry -- its vertex indices in words 0-2, its
+ * cull flag in the aux word. */
+enum vp_ms_out { VP_MS_VERTEX, VP_MS_PRIM, VP_MS_INDICES, VP_MS_CULL };
+
+static enum vp_ms_out
+vp_ms_out_class(const nir_variable *var)
+{
+   if (var->data.location == VARYING_SLOT_PRIMITIVE_INDICES)
+      return VP_MS_INDICES;
+   if (var->data.location == VARYING_SLOT_CULL_PRIMITIVE)
+      return VP_MS_CULL;
+   return var->data.per_primitive ? VP_MS_PRIM : VP_MS_VERTEX;
 }
 
 /* TEX unit: coordinates are S.23 fixed-point (VX_types.h VX_TEX_FXD_FRAC). */
@@ -374,6 +391,10 @@ struct vp_tr {
    LLVMValueRef   fs_vary_base;
    LLVMValueRef   fs_vsrec_base;
    LLVMValueRef   fs_vstride;
+   /* A mesh draw's per-primitive records and their stride (GFX_FS_ARG_PRIMREC),
+    * the base 0 for any other draw. */
+   LLVMValueRef   fs_primrec_base;
+   LLVMValueRef   fs_primrec_stride;
    /* Per-draw fragment bounds (GFX_FS_ARG_ZKILL/ZCLAMP/CLIP/PROVOKE): the depth
     * kill and clamp ranges as raw plane values, the clip-distance word, and the
     * record a flat input reads. */
@@ -417,6 +438,22 @@ struct vp_tr {
    LLVMValueRef   ts_cp_base;   /* iptr: TCS: the patch's first control-point record */
    LLVMValueRef   ts_patch_rec; /* iptr: the patch's patch record */
    LLVMValueRef   ts_coord[2];  /* i32: TES gl_TessCoord.xy, as bits */
+   /* task- and mesh-shader state (is_ts / is_ms only) */
+   bool           is_ts, is_ms;
+   struct vp_mesh_info *ms_info;
+   /* A task or mesh shader with DerivativeGroupQuadsKHR: each four adjacent
+    * lanes, the quad a derivative reads, hold a 2x2 block of local IDs. */
+   bool ms_quads;
+   /* The stage has derivatives: a fragment shader, or a task or mesh shader
+    * with a derivative group. Implicit-LOD texture ops take their λ from them. */
+   bool derivs;
+   LLVMValueRef   ms_wg;        /* iptr: this workgroup's gfx_mesh_wg_t */
+   LLVMValueRef   ms_payload;   /* iptr: its task payload */
+   LLVMValueRef   ms_vrec;      /* iptr: its first vertex record */
+   LLVMValueRef   ms_prec;      /* iptr: its first primitive record */
+   LLVMValueRef   ms_prims;     /* iptr: its first list entry */
+   LLVMValueRef   ms_vrec_index; /* i32: the first vertex record's index in the window */
+   LLVMValueRef   ms_sink;      /* iptr: where an output past the declared array goes */
    bool           ok;
 };
 
@@ -1252,7 +1289,7 @@ vp_deref_by_location(const struct vp_tr *t, nir_deref_instr *d)
    const nir_variable *root = nir_deref_instr_get_variable(d);
    if (!root || root->data.compact)
       return false;
-   return (t->is_vs && root->data.mode == nir_var_shader_out) ||
+   return ((t->is_vs || t->is_ms) && root->data.mode == nir_var_shader_out) ||
           (t->is_fs && root->data.mode == nir_var_shader_in) ||
           ((t->is_gs || t->is_tcs || t->is_tes) &&
            (root->data.mode == nir_var_shader_out || root->data.mode == nir_var_shader_in)) ||
@@ -1557,7 +1594,7 @@ emit_bda_fn(struct vp_tr *t)
 static LLVMValueRef
 emit_raw_ssbo_base(struct vp_tr *t, unsigned slot)
 {
-   if (t->is_vs || t->is_fs || !t->arg || slot >= VP_MAX_SSBO) {
+   if (t->is_vs || t->is_fs || t->is_ts || t->is_ms || !t->arg || slot >= VP_MAX_SSBO) {
       mesa_logw("vortexpipe: raw shader-buffer slot %u has no device binding here", slot);
       VP_FAIL(t);
       return LLVMConstInt(t->i64, 0, false);
@@ -2304,6 +2341,9 @@ emit_gs_input_offset(struct vp_tr *t, const nir_variable *v)
    return LLVMBuildAdd(t->b, base, vp_iptr_const(t, at + frac), "gsinoff");
 }
 
+static LLVMValueRef ms_out_element(struct vp_tr *t, const nir_variable *var, LLVMValueRef base,
+                                   LLVMValueRef idx);
+
 /* A NIR deref resolves to an i32 byte address, stored in component 0
  * of its SSA def. function_temp vars are LLVM allocas; shader_out
  * vars address into the per-vertex output record. */
@@ -2343,7 +2383,14 @@ emit_deref(struct vp_tr *t, nir_deref_instr *d)
          struct vp_var *e = vp_var_find(t, v);
          if (!e || e->out_off < 0) { VP_FAIL(t); return; }
          LLVMValueRef off = vp_iptr_const(t, (unsigned)e->out_off);
-         if (t->is_tcs) {
+         if (t->is_ms) {
+            /* The output's element 0 in the workgroup's records or entries;
+             * the element index (the outer array) steps them. */
+            const enum vp_ms_out cls = vp_ms_out_class(v);
+            LLVMValueRef base = cls == VP_MS_VERTEX ? t->ms_vrec
+                              : cls == VP_MS_PRIM   ? t->ms_prec : t->ms_prims;
+            addr = LLVMBuildAdd(t->b, base, off, "msvar");
+         } else if (t->is_tcs) {
             /* A patch output in the patch's record; a per-vertex one in the
              * patch's first control-point record, which the vertex index
              * (the outer array) steps from. */
@@ -2418,6 +2465,11 @@ emit_deref(struct vp_tr *t, nir_deref_instr *d)
                              ? t->gs_in_stride : vp_iptr_const(t, t->out_stride);
          addr = LLVMBuildAdd(t->b, base,
             LLVMBuildMul(t->b, vp_to_iptr(t, idx), stride, ""), "tscp");
+         break;
+      }
+      if (t->is_ms && parent->deref_type == nir_deref_type_var &&
+          parent->var->data.mode == nir_var_shader_out) {
+         addr = ms_out_element(t, parent->var, base, idx);
          break;
       }
       if (t->is_gs && parent->deref_type == nir_deref_type_var &&
@@ -3111,6 +3163,12 @@ emit_bary_combine(struct vp_tr *t, LLVMValueRef *const wt, const LLVMValueRef a[
 
 static void emit_gs_emit_vertex(struct vp_tr *t, nir_intrinsic_instr *in);
 static void emit_gs_set_counts(struct vp_tr *t, nir_intrinsic_instr *in);
+static LLVMValueRef ms_wg_u32(struct vp_tr *t, unsigned off);
+static LLVMValueRef ms_local_id(struct vp_tr *t, unsigned c);
+static void emit_ts_launch(struct vp_tr *t, nir_intrinsic_instr *in);
+static void emit_ms_set_counts(struct vp_tr *t, nir_intrinsic_instr *in);
+static LLVMValueRef ms_payload_addr(struct vp_tr *t, nir_intrinsic_instr *in, unsigned src);
+static LLVMValueRef ms_index_value(struct vp_tr *t, LLVMValueRef v);
 
 static void
 emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
@@ -3126,9 +3184,51 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       if (!t->is_gs) { VP_FAIL(t); break; }
       break;
    case nir_intrinsic_set_vertex_and_primitive_count:
+      if (t->is_ms) {
+         emit_ms_set_counts(t, in);
+         break;
+      }
       if (!t->is_gs) { VP_FAIL(t); break; }
       emit_gs_set_counts(t, in);
       break;
+   case nir_intrinsic_launch_mesh_workgroups:
+      if (!t->is_ts) { VP_FAIL(t); break; }
+      emit_ts_launch(t, in);
+      break;
+   case nir_intrinsic_load_task_payload: {
+      if (!t->ms_payload) { VP_FAIL(t); break; }
+      LLVMValueRef addr = ms_payload_addr(t, in, 0);
+      const unsigned esz = in->def.bit_size / 8u;
+      for (unsigned c = 0; c < in->def.num_components; c++) {
+         LLVMValueRef p = LLVMBuildIntToPtr(t->b, addk(t, addr, c * esz), t->ptr, "");
+         ssa_set(t, in->def.index, c, vp_load_mem(t, in->def.bit_size, p, "pld"));
+      }
+      break;
+   }
+   case nir_intrinsic_store_task_payload: {
+      if (!t->is_ts || !t->ms_payload) { VP_FAIL(t); break; }
+      LLVMValueRef addr = ms_payload_addr(t, in, 1);
+      const unsigned mask = nir_intrinsic_write_mask(in);
+      const unsigned esz = nir_src_bit_size(in->src[0]) / 8u;
+      for (unsigned c = 0; c < nir_src_num_components(in->src[0]); c++) {
+         if (!(mask & (1u << c)))
+            continue;
+         LLVMValueRef v = ssa_get(t, in->src[0].ssa->index, c);
+         if (!v) { VP_FAIL(t); break; }
+         LLVMBuildStore(t->b, vp_store_mem_val(t, nir_src_bit_size(in->src[0]), v),
+                        LLVMBuildIntToPtr(t->b, addk(t, addr, c * esz), t->ptr, ""));
+      }
+      break;
+   }
+   /* The payload is device memory every core reaches, so its atomics are
+    * global ones. */
+   case nir_intrinsic_task_payload_atomic:
+   case nir_intrinsic_task_payload_atomic_swap: {
+      if (!t->is_ts || !t->ms_payload) { VP_FAIL(t); break; }
+      LLVMValueRef p = LLVMBuildIntToPtr(t->b, ms_payload_addr(t, in, 0), t->ptr, "");
+      emit_atomic_at(t, in, p, 1, in->intrinsic == nir_intrinsic_task_payload_atomic_swap);
+      break;
+   }
    case nir_intrinsic_load_primitive_id:
       if (t->is_tcs || t->is_tes) {
          ssa_set(t, in->def.index, 0, t->ts_prim_id);
@@ -3187,6 +3287,20 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
    case nir_intrinsic_load_workgroup_id:
    case nir_intrinsic_load_local_invocation_id:
    case nir_intrinsic_load_num_workgroups: {
+      /* A task or mesh workgroup is one iteration of its stage kernel's grid,
+       * which hands it its place in the draw's grid. */
+      if (t->is_ts || t->is_ms) {
+         for (unsigned c = 0; c < in->def.num_components; c++) {
+            LLVMValueRef v =
+               in->intrinsic == nir_intrinsic_load_workgroup_id
+                  ? ms_wg_u32(t, offsetof(gfx_mesh_wg_t, wg_id) + 4u * c)
+             : in->intrinsic == nir_intrinsic_load_num_workgroups
+                  ? ms_wg_u32(t, offsetof(gfx_mesh_wg_t, num_wg) + 4u * c)
+                  : ms_local_id(t, c);
+            ssa_set(t, in->def.index, c, v);
+         }
+         break;
+      }
       unsigned base =
          in->intrinsic == nir_intrinsic_load_workgroup_id ? VX_CSR_CTA_BLOCK_ID_X
        : in->intrinsic == nir_intrinsic_load_num_workgroups ? VX_CSR_CTA_GRID_DIM_X
@@ -3821,6 +3935,17 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       break;
    }
    case nir_intrinsic_load_local_invocation_index:
+      if (t->ms_quads) {
+         /* x + y*bx + z*bx*by of the quad-ordered IDs. */
+         const unsigned bx = MAX2(t->ms_info->block[0], 1u);
+         const unsigned by = MAX2(t->ms_info->block[1], 1u);
+         LLVMValueRef v = LLVMBuildAdd(t->b, ms_local_id(t, 0),
+            LLVMBuildMul(t->b, ms_local_id(t, 1), LLVMConstInt(t->i32, bx, false), ""), "");
+         v = LLVMBuildAdd(t->b, v,
+            LLVMBuildMul(t->b, ms_local_id(t, 2), LLVMConstInt(t->i32, bx * by, false), ""), "qlii");
+         ssa_set(t, in->def.index, 0, v);
+         break;
+      }
       ssa_set(t, in->def.index, 0, emit_local_invocation_index(t));
       break;
    case nir_intrinsic_barrier:
@@ -3941,6 +4066,13 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       unsigned mask = nir_intrinsic_write_mask(in);
       unsigned nc   = nir_src_num_components(in->src[1]);
       unsigned esz  = nir_src_bit_size(in->src[1]) / 8u;
+      /* A mesh primitive's vertex indices and cull flag are list-entry words. */
+      const nir_variable *ov = t->is_ms ? nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]))
+                                        : NULL;
+      const bool ms_indices = ov && ov->data.mode == nir_var_shader_out &&
+                              vp_ms_out_class(ov) == VP_MS_INDICES;
+      const bool ms_cull = ov && ov->data.mode == nir_var_shader_out &&
+                           vp_ms_out_class(ov) == VP_MS_CULL;
       for (unsigned c = 0; c < nc; c++) {
          if (!(mask & (1u << c)))
             continue;
@@ -3949,6 +4081,15 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          LLVMValueRef a = LLVMBuildAdd(t->b, addr,
             vp_iptr_const(t, c * esz), "");
          LLVMValueRef p = LLVMBuildIntToPtr(t->b, a, t->ptr, "");
+         if (ms_indices) {
+            LLVMBuildStore(t->b, ms_index_value(t, vp_int_cast(t, v, t->i32)), p);
+            continue;
+         }
+         if (ms_cull) {
+            LLVMBuildStore(t->b, LLVMBuildZExt(t->b, LLVMBuildICmp(t->b, LLVMIntNE, v,
+                                  LLVMConstNull(LLVMTypeOf(v)), ""), t->i32, "mscull"), p);
+            continue;
+         }
          LLVMBuildStore(t->b, vp_store_mem_val(t, nir_src_bit_size(in->src[1]), v), p);
       }
       break;
@@ -6462,7 +6603,7 @@ emit_tex_lod_coords(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
 
 /* The level and tap of a sample: textureLod's explicit λ,
  * else the implicit one from the coordinate derivatives (textureBias adds its
- * bias). Outside the fragment stage there are no derivatives and λ is 0. */
+ * bias). A stage without derivatives has λ 0. */
 static void
 emit_tex_resolve_lod_for(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
                          LLVMValueRef lod_bits, LLVMValueRef bias_q8,
@@ -6473,7 +6614,7 @@ emit_tex_resolve_lod_for(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa
       return;
    }
    LLVMValueRef lam_q = LLVMConstInt(t->i32, 0, false);
-   if (t->is_fs) {
+   if (t->derivs) {
       LLVMValueRef c[3], dims[3];
       const unsigned n = emit_tex_lod_coords(t, tex, coord_ssa, c, dims);
       lam_q = LLVMBuildFPToSI(t->b, LLVMBuildFMul(t->b, emit_tex_lambda_coords(t, n, c, dims),
@@ -7117,7 +7258,7 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
    /* An anisotropic sampler walks its footprint in software; it is a descriptor
     * property, so the branch below stays uniform. */
    LLVMValueRef an_on = NULL, an_n = NULL, an_du = NULL, an_dv = NULL, an_lod = NULL, an_filter = NULL;
-   if (t->is_fs && (tex->op == nir_texop_tex || tex->op == nir_texop_txb)) {
+   if (t->derivs && (tex->op == nir_texop_tex || tex->op == nir_texop_txb)) {
       an_on = emit_tex_aniso(t, uf, vf, tex->op == nir_texop_txb ? bias_q8 : NULL,
                              &an_n, &an_du, &an_dv, &an_lod, &an_filter);
       use_sw = LLVMBuildOr(t->b, use_sw, an_on, "");
@@ -7258,8 +7399,8 @@ emit_tex_residency(struct vp_tr *t, nir_tex_instr *tex)
  * resident gfx_sw_texstate_t -- a modern GPU's texture header pool, indexed by
  * handle. The handle may differ per lane, so the sample runs
  * on the per-thread SW sampler; the FF TEX unit's DCR-banked stages cannot be
- * indexed by a descriptor. Without derivatives only explicit-LOD, fetch and
- * query ops are well defined outside a fragment shader. */
+ * indexed by a descriptor. In a stage without derivatives only explicit-LOD,
+ * fetch and query ops are well defined. */
 static void
 emit_tex(struct vp_tr *t, nir_tex_instr *tex)
 {
@@ -7292,13 +7433,13 @@ emit_tex(struct vp_tr *t, nir_tex_instr *tex)
       if (tex->src[i].src_type == nir_tex_src_texture_handle)
          handle = ssa_get(t, tex->src[i].src.ssa->index, 0);
    if (!handle ||
-       (!t->is_fs &&
+       (!t->derivs &&
         tex->op != nir_texop_txl && tex->op != nir_texop_txf &&
         tex->op != nir_texop_txf_ms &&
         tex->op != nir_texop_txs && tex->op != nir_texop_tg4 &&
         tex->op != nir_texop_query_levels && tex->op != nir_texop_texture_samples)) {
-      mesa_logw("vortexpipe: vp_nir_to_llvm: texture op %d outside a fragment "
-                "shader needs a bindless handle and an explicit LOD", tex->op);
+      mesa_logw("vortexpipe: vp_nir_to_llvm: texture op %d in a stage without "
+                "derivatives needs a bindless handle and an explicit LOD", tex->op);
       VP_FAIL(t);
       return;
    }
@@ -8829,6 +8970,297 @@ emit_tes_xfb(struct vp_tr *t)
    return fn;
 }
 
+/* ---- task and mesh stages ------------------------------------------------ */
+
+/* A field of the workgroup's gfx_mesh_wg_t. */
+static LLVMValueRef
+ms_wg_u32(struct vp_tr *t, unsigned off)
+{
+   return emit_load_i32(t, addk(t, t->ms_wg, off));
+}
+
+static LLVMValueRef
+ms_wg_addr(struct vp_tr *t, unsigned off, const char *name)
+{
+   LLVMValueRef v = LLVMBuildLoad2(t->b, t->i64,
+      LLVMBuildIntToPtr(t->b, addk(t, t->ms_wg, off), t->ptr, ""), name);
+   return t->iptr == t->i64 ? v : LLVMBuildTrunc(t->b, v, t->i32, "");
+}
+
+/* Record slots an arrayed mesh output takes per element: a compact array (clip
+ * and cull distances) packs four floats to a slot. */
+static unsigned
+ms_out_nslots(const nir_variable *var)
+{
+   const struct glsl_type *e = glsl_type_is_array(var->type) ? glsl_get_array_element(var->type)
+                                                             : var->type;
+   if (var->data.compact)
+      return DIV_ROUND_UP(glsl_get_length(e) + var->data.location_frac, 4);
+   return vp_vary_nslots(e);
+}
+
+/* Place a mesh shader's outputs. Per-vertex ones take the vertex record layout
+ * vs_scan_outputs gives a vertex shader's, by location. Per-primitive ones take
+ * the primitive record: gl_PrimitiveID, gl_Layer and gl_ViewportIndex in the
+ * first slot, a generic output in its location's slot. The vertex indices and
+ * the cull flag go to the primitive's list entry. */
+static void
+ms_scan_outputs(struct vp_tr *t, struct nir_shader *nir, struct vp_mesh_info *mi)
+{
+   struct vp_vs_layout *l = &mi->layout;
+   unsigned end = 1, pend = 1;
+   bool prim_rec = false;
+   nir_foreach_shader_out_variable(var, nir) {
+      const int slot = vp_vary_slot(var->data.location);
+      if (slot <= 0)
+         continue;
+      const unsigned e = (unsigned)slot + ms_out_nslots(var);
+      if (vp_ms_out_class(var) == VP_MS_PRIM)
+         pend = MAX2(pend, e);
+      else if (vp_ms_out_class(var) == VP_MS_VERTEX)
+         end = MAX2(end, e);
+   }
+   for (unsigned k = 0; k < VP_VS_MAX_SLOTS; k++)
+      l->slot_loc[k] = -1;
+   int loc_slot[NUM_TOTAL_VARYING_SLOTS];
+   for (unsigned k = 0; k < NUM_TOTAL_VARYING_SLOTS; k++)
+      loc_slot[k] = -1;
+   l->psize_off = l->vpi_off = l->layer_off = l->primid_off = -1;
+   nir_foreach_shader_out_variable(var, nir) {
+      if (t->nvars >= VP_MAXV) { VP_FAIL(t); return; }
+      const unsigned loc = var->data.location;
+      const unsigned frac = 4u * var->data.location_frac;
+      int off = -1;
+      switch (vp_ms_out_class(var)) {
+      case VP_MS_INDICES:
+         off = 0;
+         break;
+      case VP_MS_CULL:
+         off = (int)offsetof(pipe_list_entry_t, aux);
+         mi->writes_cull = true;
+         break;
+      case VP_MS_PRIM: {
+         prim_rec = true;
+         const int slot = vp_vary_slot(loc);
+         if (slot > 0) {
+            off = 16 * slot + (int)frac;
+         } else if (loc == VARYING_SLOT_PRIMITIVE_ID) {
+            off = l->primid_off = 0;
+         } else if (loc == VARYING_SLOT_LAYER) {
+            off = l->layer_off = 4;
+         } else if (loc == VARYING_SLOT_VIEWPORT) {
+            off = l->vpi_off = 8;
+         } else {
+            mesa_logw("vortexpipe: mesh per-primitive output at location %u has no "
+                      "primitive record slot", loc);
+            VP_FAIL(t);
+            return;
+         }
+      } break;
+      case VP_MS_VERTEX: {
+         int slot = vp_vary_slot(loc);
+         const unsigned n = ms_out_nslots(var);
+         if (slot < 0) {
+            if (loc + n > NUM_TOTAL_VARYING_SLOTS) { VP_FAIL(t); return; }
+            slot = loc_slot[loc] >= 0 ? loc_slot[loc] : (int)end;
+            for (unsigned k = 0; k < n; k++)
+               loc_slot[loc + k] = slot + (int)k;
+            end = MAX2(end, (unsigned)slot + n);
+         }
+         if (end > VP_VS_MAX_SLOTS) {
+            mesa_logw("vortexpipe: mesh vertex record needs %u slots, more than %u", end,
+                      VP_VS_MAX_SLOTS);
+            VP_FAIL(t);
+            return;
+         }
+         for (unsigned k = 0; k < n; k++)
+            l->slot_loc[slot + k] = (int)(loc + k);
+         off = 16 * slot + (int)frac;
+         if (loc == VARYING_SLOT_PSIZ)
+            l->psize_off = off;
+      } break;
+      }
+      t->vars[t->nvars].var     = var;
+      t->vars[t->nvars].alloca  = NULL;
+      t->vars[t->nvars].out_off = off;
+      t->nvars++;
+   }
+   if (pend > VP_VS_MAX_SLOTS) {
+      mesa_logw("vortexpipe: mesh primitive record needs %u slots, more than %u", pend,
+                VP_VS_MAX_SLOTS);
+      VP_FAIL(t);
+      return;
+   }
+   t->out_stride = 16u * end;
+   l->stride = t->out_stride;
+   l->nslots = end;
+   mi->prim_stride = prim_rec ? 16u * pend : 0u;
+   vs_scan_clip_cull(t, nir, l);
+}
+
+/* The address an access to element `idx` of mesh output `var` (at `base`, the
+ * element-0 address) reaches: its record or list entry, or the sink when the
+ * index is past the declared array, which the specification leaves undefined
+ * and the slot of the next workgroup must not see. */
+static LLVMValueRef
+ms_out_element(struct vp_tr *t, const nir_variable *var, LLVMValueRef base, LLVMValueRef idx)
+{
+   const struct vp_mesh_info *mi = t->ms_info;
+   unsigned stride, limit;
+   switch (vp_ms_out_class(var)) {
+   case VP_MS_VERTEX:
+      stride = t->out_stride;
+      limit = mi->max_vertices;
+      break;
+   case VP_MS_PRIM:
+      stride = mi->prim_stride;
+      limit = mi->max_prims;
+      break;
+   case VP_MS_INDICES:
+      /* A static count's entries are the dense list, as many per workgroup. */
+      stride = sizeof(pipe_list_entry_t);
+      limit = mi->static_prims >= 0 ? (unsigned)mi->static_prims : mi->max_prims;
+      break;
+   default:
+      stride = sizeof(pipe_list_entry_t);
+      limit = mi->max_prims;
+      break;
+   }
+   LLVMValueRef in = LLVMBuildICmp(t->b, LLVMIntULT, idx, LLVMConstInt(t->i32, limit, false),
+                                   "msin");
+   LLVMValueRef addr = LLVMBuildAdd(t->b, base,
+      LLVMBuildMul(t->b, vp_to_iptr(t, idx), vp_iptr_const(t, stride), ""), "msout");
+   return LLVMBuildSelect(t->b, in, addr, t->ms_sink, "msaddr");
+}
+
+/* The value a store to the vertex indices writes: with a static count, the
+ * index of the record across the window, clamped into the workgroup's own, as
+ * setup reads it from the dense list; otherwise the shader's own, which the
+ * compaction checks against the vertex count. */
+static LLVMValueRef
+ms_index_value(struct vp_tr *t, LLVMValueRef v)
+{
+   const struct vp_mesh_info *mi = t->ms_info;
+   if (mi->static_prims < 0)
+      return v;
+   LLVMValueRef top = LLVMConstInt(t->i32, mi->max_vertices - 1u, false);
+   LLVMValueRef c = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntULT, v, top, ""), v, top,
+                                    "msidx");
+   return LLVMBuildAdd(t->b, c, t->ms_vrec_index, "msrec");
+}
+
+/* gl_LocalInvocationID of a task or mesh invocation: the workgroup runs as a
+ * one-dimensional CTA, its thread the linear index. With quad derivative
+ * groups, lanes 4q..4q+3 take the 2x2 block quad q of the x-y plane names, row
+ * pairs left to right, as llvmpipe numbers them:
+ *    x = ((i & ~3) / 2 + i % 2) % bx,  y = ((i / bx) & ~1) + (i / 2) % 2. */
+static LLVMValueRef
+ms_local_id(struct vp_tr *t, unsigned c)
+{
+   const struct vp_mesh_info *mi = t->ms_info;
+   LLVMValueRef i = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X, "msltid");
+   const unsigned bx = MAX2(mi->block[0], 1u), by = MAX2(mi->block[1], 1u);
+   if (t->ms_quads && c < 2) {
+      LLVMValueRef k = c == 0
+         ? LLVMBuildOr(t->b,
+                       LLVMBuildLShr(t->b, LLVMBuildAnd(t->b, i, LLVMConstInt(t->i32, ~3u, false), ""),
+                                     LLVMConstInt(t->i32, 1, false), ""),
+                       LLVMBuildAnd(t->b, i, LLVMConstInt(t->i32, 1, false), ""), "")
+         : LLVMBuildOr(t->b,
+                       LLVMBuildAnd(t->b, LLVMBuildUDiv(t->b, i, LLVMConstInt(t->i32, bx, false), ""),
+                                    LLVMConstInt(t->i32, ~1u, false), ""),
+                       LLVMBuildAnd(t->b, LLVMBuildLShr(t->b, i, LLVMConstInt(t->i32, 1, false), ""),
+                                    LLVMConstInt(t->i32, 1, false), ""), "");
+      return LLVMBuildURem(t->b, k, LLVMConstInt(t->i32, c == 0 ? bx : by, false),
+                           c == 0 ? "qlidx" : "qlidy");
+   }
+   if (c == 0)
+      return bx == 1 ? LLVMConstInt(t->i32, 0, false)
+                     : LLVMBuildURem(t->b, i, LLVMConstInt(t->i32, bx, false), "lidx");
+   if (c == 1)
+      return LLVMBuildURem(t->b, LLVMBuildUDiv(t->b, i, LLVMConstInt(t->i32, bx, false), ""),
+                           LLVMConstInt(t->i32, by, false), "lidy");
+   return LLVMBuildUDiv(t->b, i, LLVMConstInt(t->i32, bx * by, false), "lidz");
+}
+
+/* Opens a block only the workgroup's first invocation runs; the block returned
+ * is where the others continue, and the caller closes it there. */
+static LLVMBasicBlockRef
+ms_first_invocation_begin(struct vp_tr *t, const char *name)
+{
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_w = LLVMAppendBasicBlockInContext(t->ctx, fn, name);
+   LLVMBasicBlockRef bb_end = LLVMAppendBasicBlockInContext(t->ctx, fn, "");
+   LLVMValueRef first = LLVMBuildICmp(t->b, LLVMIntEQ,
+                                      emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X, ""),
+                                      LLVMConstInt(t->i32, 0, false), "");
+   LLVMBuildCondBr(t->b, first, bb_w, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_w);
+   return bb_end;
+}
+
+static void
+ms_first_invocation_end(struct vp_tr *t, LLVMBasicBlockRef bb_end)
+{
+   LLVMBuildBr(t->b, bb_end);
+   LLVMPositionBuilderAtEnd(t->b, bb_end);
+}
+
+/* EmitMeshTasksEXT: the task's mesh grid and the workgroups it makes, as the
+ * workgroup's first invocation gives them. Their count is taken in 64 bits and
+ * held to the limit, which bounds every sum of counts the chunk scan forms. */
+static void
+emit_ts_launch(struct vp_tr *t, nir_intrinsic_instr *in)
+{
+   LLVMValueRef v[3];
+   for (unsigned c = 0; c < 3; c++) {
+      v[c] = ssa_get(t, in->src[0].ssa->index, c);
+      if (!v[c]) { VP_FAIL(t); return; }
+   }
+   LLVMBasicBlockRef bb_end = ms_first_invocation_begin(t, "ts_launch");
+   LLVMValueRef grid = ms_wg_addr(t, offsetof(gfx_mesh_wg_t, grid), "msgrid");
+   LLVMValueRef n = LLVMConstInt(t->i64, 1, false);
+   for (unsigned c = 0; c < 3; c++) {
+      emit_store_i32(t, addk(t, grid, 4u * c), v[c]);
+      n = LLVMBuildMul(t->b, n, LLVMBuildZExt(t->b, v[c], t->i64, ""), "");
+   }
+   LLVMValueRef top = LLVMConstInt(t->i64, GFX_MESH_MAX_WORKGROUPS, false);
+   n = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntULT, n, top, ""), n, top, "");
+   emit_store_i32(t, ms_wg_addr(t, offsetof(gfx_mesh_wg_t, count), "mscount"),
+                  LLVMBuildTrunc(t->b, n, t->i32, ""));
+   ms_first_invocation_end(t, bb_end);
+}
+
+/* SetMeshOutputsEXT: the workgroup's counts, as its first invocation gives
+ * them, which the compaction after the body reads. A static count needs
+ * neither. */
+static void
+emit_ms_set_counts(struct vp_tr *t, nir_intrinsic_instr *in)
+{
+   if (t->ms_info->static_prims >= 0)
+      return;
+   LLVMValueRef v[2];
+   for (unsigned k = 0; k < 2; k++) {
+      v[k] = ssa_get(t, in->src[k].ssa->index, 0);
+      if (!v[k]) { VP_FAIL(t); return; }
+   }
+   LLVMBasicBlockRef bb_end = ms_first_invocation_begin(t, "ms_counts");
+   LLVMValueRef counts = ms_wg_addr(t, offsetof(gfx_mesh_wg_t, counts), "mscounts");
+   for (unsigned k = 0; k < 2; k++)
+      emit_store_i32(t, addk(t, counts, 4u * k), v[k]);
+   ms_first_invocation_end(t, bb_end);
+}
+
+/* The task payload address of a payload access: the workgroup's payload, the
+ * access's base and its offset source. */
+static LLVMValueRef
+ms_payload_addr(struct vp_tr *t, nir_intrinsic_instr *in, unsigned src)
+{
+   return LLVMBuildAdd(t->b, LLVMBuildAdd(t->b, t->ms_payload,
+                          vp_iptr_const(t, nir_intrinsic_base(in)), ""),
+                       vp_to_iptr(t, intr_src(t, in, src)), "payload");
+}
+
 /* Whether the shader calls interpolateAtOffset/AtSample/AtCentroid. */
 static bool
 vp_nir_uses_interp_at(struct nir_shader *nir)
@@ -8933,7 +9365,7 @@ fs_scan_io(struct vp_tr *t, struct nir_shader *nir)
          /* A 64-bit input is flat by Vulkan rule, and a flat input is copied
           * word for word from the provoking record, which carries a double as
           * its two halves where the vertex shader stored it. */
-         if (glsl_type_contains_64bit(var->type) &&
+         if (glsl_type_contains_64bit(var->type) && !var->data.per_primitive &&
              var->data.interpolation != INTERP_MODE_FLAT) {
             mesa_logw("vortexpipe: FS input at location %u is 64-bit and not flat; "
                       "this draw runs on llvmpipe", var->data.location);
@@ -9645,6 +10077,20 @@ emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef vary,
          LLVMBuildICmp(t->b, LLVMIntEQ, t->fs_provoke, LLVMConstInt(t->i32, 2, false), ""),
          rec[2], rec[0], "vrec_pv");
    }
+   /* A mesh primitive's own record, which its per-primitive inputs and its
+    * gl_PrimitiveID are read from, flat. */
+   bool any_perprim = false;
+   for (unsigned i = 0; i < t->nvars; i++) {
+      const nir_variable *var = t->vars[i].var;
+      any_perprim |= var && var->data.mode == nir_var_shader_in && var->data.per_primitive &&
+                     t->vars[i].src_off >= 0;
+   }
+   LLVMValueRef prec = NULL;
+   if (any_perprim || t->fs_primid_off >= 0) {
+      LLVMValueRef pid = emit_load_i32(t, addk(t, vary, (unsigned)offsetof(rast_vary_t, prim_id)));
+      prec = LLVMBuildAdd(t->b, t->fs_primrec_base,
+         vp_to_iptr(t, LLVMBuildMul(t->b, pid, t->fs_primrec_stride, "")), "primrec");
+   }
    for (unsigned i = 0; i < t->nvars; i++) {
       const nir_variable *var = t->vars[i].var;
       if (!var || var->data.mode != nir_var_shader_in || t->vars[i].src_off < 0)
@@ -9663,6 +10109,15 @@ emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef vary,
       LLVMValueRef dst = addk(t, in_addr, (unsigned)t->vars[i].out_off);
       unsigned src = (unsigned)t->vars[i].src_off;
       LLVMValueRef base[3] = { rec[0], rec[1], rec[2] }, base_pv = rec_pv;
+      if (var->data.per_primitive) {
+         for (unsigned l = 0; l < nleaf; l++) {
+            for (unsigned w = 0; w < leaf_words[l]; w++) {
+               const unsigned c = leaf_off[l] + 4u * w;
+               emit_store_i32(t, addk(t, dst, c), emit_load_i32(t, addk(t, prec, src + c)));
+            }
+         }
+         continue;
+      }
       if (t->vars[i].clip_elem >= 0) {
          LLVMValueRef clip_off = vp_to_iptr(t, LLVMBuildAnd(t->b, t->fs_clip,
             LLVMConstInt(t->i32, 0xffff, false), ""));
@@ -9727,10 +10182,14 @@ emit_fs_fill_varyings(struct vp_tr *t, LLVMValueRef prim, LLVMValueRef vary,
    }
 
    /* gl_PrimitiveID: the primitive's, as setup numbered it or the geometry
-    * stage wrote it. */
-   if (t->fs_primid_off >= 0)
+    * stage wrote it, or the first word of a mesh primitive's record. */
+   if (t->fs_primid_off >= 0) {
+      LLVMValueRef mesh = LLVMBuildICmp(t->b, LLVMIntNE, t->fs_primrec_base,
+                                        LLVMConstNull(LLVMTypeOf(t->fs_primrec_base)), "");
       emit_store_i32(t, addk(t, in_addr, (unsigned)t->fs_primid_off),
-                     emit_load_i32(t, addk(t, vary, (unsigned)offsetof(rast_vary_t, prim_id))));
+                     emit_load_i32(t, LLVMBuildSelect(t->b, mesh, prec,
+                        addk(t, vary, (unsigned)offsetof(rast_vary_t, prim_id)), "primidaddr")));
+   }
 
    if (t->fs_pos_off >= 0) {
       LLVMValueRef slot = addk(t, in_addr, (unsigned)t->fs_pos_off);
@@ -10906,6 +11365,8 @@ emit_fs_wrapper(struct vp_tr *t, LLVMValueRef fs_main, LLVMTypeRef fs_main_ty)
    t->fs_vary_base  = emit_arg_i32(t, arg, GFX_FS_ARG_VARY);
    t->fs_vsrec_base = emit_arg_i32(t, arg, GFX_FS_ARG_VSREC);
    t->fs_vstride    = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_VSTRIDE));
+   t->fs_primrec_base   = emit_arg_i32(t, arg, GFX_FS_ARG_PRIMREC);
+   t->fs_primrec_stride = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_PRIMSTRIDE));
    t->view_index = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_VIEW));
    t->fs_layer_rows = (t->fs_ms_flags & VP_FS_LAYERED)
       ? emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_LAYER_ROWS)) : NULL;
@@ -11086,6 +11547,8 @@ emit_fs_wrapper_sw_raster(struct vp_tr *t, LLVMValueRef fs_main,
    t->fs_vary_base  = emit_arg_i32(t, arg, GFX_FS_ARG_VARY);
    t->fs_vsrec_base = emit_arg_i32(t, arg, GFX_FS_ARG_VSREC);
    t->fs_vstride    = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_VSTRIDE));
+   t->fs_primrec_base   = emit_arg_i32(t, arg, GFX_FS_ARG_PRIMREC);
+   t->fs_primrec_stride = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_PRIMSTRIDE));
    t->view_index = emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_VIEW));
    t->fs_layer_rows = (t->fs_ms_flags & VP_FS_LAYERED)
       ? emit_to_i32(t, emit_arg_i32(t, arg, GFX_FS_ARG_LAYER_ROWS)) : NULL;
@@ -11358,7 +11821,8 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
                     uint8_t srgb_mask, const uint8_t *int_fmt, unsigned zfmt,
                     unsigned ms_flags, const struct vp_vs_fetch_key *vs_fetch,
                     bool device_scratch, struct vp_gs_info *gs_info,
-                    struct vp_tcs_info *tcs_info, struct vp_tes_info *tes_info)
+                    struct vp_tcs_info *tcs_info, struct vp_tes_info *tes_info,
+                    struct vp_mesh_info *ms_info)
 {
    if (out_ir)
       *out_ir = NULL;
@@ -11419,6 +11883,14 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    t.tes_info = t.is_tes ? tes_info : NULL;
    t.in_flags = t.is_gs ? &gs_info->inputs : t.is_tcs ? &tcs_info->inputs
               : t.is_tes ? &tes_info->inputs : NULL;
+   t.is_ts = (nir->info.stage == MESA_SHADER_TASK);
+   t.is_ms = (nir->info.stage == MESA_SHADER_MESH);
+   if ((t.is_ts || t.is_ms) && !ms_info)
+      return false;
+   t.ms_info = (t.is_ts || t.is_ms) ? ms_info : NULL;
+   t.ms_quads = (t.is_ts || t.is_ms) && nir->info.derivative_group == DERIVATIVE_GROUP_QUADS;
+   t.derivs = t.is_fs ||
+              ((t.is_ts || t.is_ms) && nir->info.derivative_group != DERIVATIVE_GROUP_NONE);
    t.vs_fetch = t.is_vs ? vs_fetch : NULL;
    /* Per-unit SW routing (FS only). */
    t.sw_tex    = (t.is_fs && routing && routing->sw_tex);
@@ -11507,7 +11979,10 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       LLVMTypeRef p1[1] = { t.ptr };
       LLVMTypeRef kty = LLVMFunctionType(LLVMVoidTypeInContext(t.ctx),
                                          p1, 1, false);
-      fn = LLVMAddFunction(t.mod, "kernel_main", kty);
+      /* A task or mesh shader is the body its stage kernel calls per
+       * workgroup, its parameter that workgroup's gfx_mesh_wg_t. */
+      fn = LLVMAddFunction(t.mod, t.is_ts ? GFX_TASK_ENTRY : t.is_ms ? GFX_MESH_ENTRY
+                                                                     : "kernel_main", kty);
       t.arg = LLVMGetParam(fn, 0);
       LLVMSetValueName2(t.arg, "arg", 3);
    }
@@ -12028,6 +12503,34 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       emit_stage_bda_table(&t, nir);
    }
 
+   /* Task- and mesh-shader prologue: the output layout, then the workgroup's
+    * memory from its gfx_mesh_wg_t, and its descriptor table as the stage's
+    * constant-buffer table. */
+   if (t.is_ts || t.is_ms) {
+      if (t.is_ms)
+         ms_scan_outputs(&t, nir, ms_info);
+      t.ms_wg = LLVMBuildPtrToInt(t.b, t.arg, t.iptr, "mswg");
+      t.lmem_base = vp_to_iptr(&t, emit_csr_read(&t, VX_CSR_CTA_LMEM_ADDR, "lmem"));
+      t.ms_payload = ms_wg_addr(&t, offsetof(gfx_mesh_wg_t, payload), "payload");
+      t.draw_id = ms_wg_u32(&t, offsetof(gfx_mesh_wg_t, draw_id));
+      t.view_index = ms_wg_u32(&t, offsetof(gfx_mesh_wg_t, view));
+      if (t.is_ms) {
+         t.ms_vrec  = ms_wg_addr(&t, offsetof(gfx_mesh_wg_t, vrec), "msvrec");
+         t.ms_prec  = ms_wg_addr(&t, offsetof(gfx_mesh_wg_t, prec), "msprec");
+         t.ms_prims = ms_wg_addr(&t, offsetof(gfx_mesh_wg_t, prims), "msprims");
+         t.ms_vrec_index = ms_wg_u32(&t, offsetof(gfx_mesh_wg_t, vrec_index));
+         const unsigned sink = MAX3(t.out_stride, ms_info->prim_stride,
+                                    (unsigned)sizeof(pipe_list_entry_t));
+         LLVMValueRef a = LLVMBuildAlloca(t.b, LLVMArrayType(t.i32, sink / 4u), "mssink");
+         LLVMSetAlignment(a, 16);
+         t.ms_sink = emit_opaque(&t, LLVMBuildPtrToInt(t.b, a, t.iptr, ""));
+      }
+      t.arg = LLVMBuildIntToPtr(t.b, ms_wg_addr(&t, offsetof(gfx_mesh_wg_t, desc), "msdesc"),
+                                t.ptr, "msdesct");
+      t.cbuf = t.arg;
+      emit_stage_bda_table(&t, nir);
+   }
+
    /* Fragment-shader prologue: assign varying/output slots. fs_main's
     * two ptr params are the per-pixel interpolated-varyings input and
     * the colour-output area; the wrapper (emit_fs_wrapper) fills them. */
@@ -12052,7 +12555,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    /* Compute-shader prologue: the workgroup's shared-memory base, read
     * once so load/store_shared can address it. CSR-read is i32; widen
     * to iptr so address arithmetic against it has matching widths. */
-   if (!t.is_vs && !t.is_fs && !t.is_gs && !t.is_tcs && !t.is_tes) {
+   if (!t.is_vs && !t.is_fs && !t.is_gs && !t.is_tcs && !t.is_tes && !t.is_ts && !t.is_ms) {
       t.lmem_base = vp_to_iptr(&t,
          emit_csr_read(&t, VX_CSR_CTA_LMEM_ADDR, "lmem"));
       /* Its constant buffers -- push constants and every descriptor set's blob
@@ -12117,7 +12620,8 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
          fns[nfns++] = emit_gs_post(&t);
       if (t.is_tes && t.xfb_info && tes_info->layout.xfb_mask && !tes_info->layout.xfb_unsupported)
          fns[nfns++] = emit_tes_xfb(&t);
-      emit_kernel_annotation(&t, fns, nfns);
+      if (!t.is_ts && !t.is_ms)
+         emit_kernel_annotation(&t, fns, nfns);
    }
 
    char *err = NULL;
@@ -12128,7 +12632,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
              "Vortex kernel module",
              t.is_vs ? "vertex" : t.is_fs ? "fragment" : t.is_gs ? "geometry"
              : t.is_tcs ? "tessellation control" : t.is_tes ? "tessellation evaluation"
-             : "compute");
+             : t.is_ts ? "task" : t.is_ms ? "mesh" : "compute");
       char *ir = LLVMPrintModuleToString(t.mod);
       if (getenv("VORTEXPIPE_DEBUG_IR"))
          fprintf(stderr, "=== vortexpipe: generated LLVM IR ===\n%s"
@@ -12168,7 +12672,7 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
 {
    return vp_nir_to_llvm_impl(nir, out_ir, out_vs, routing, samples, bgra_mask,
                               wide_mask, srgb_mask, int_fmt, zfmt, ms_flags, NULL,
-                              device_scratch, NULL, NULL, NULL);
+                              device_scratch, NULL, NULL, NULL, NULL);
 }
 
 bool
@@ -12177,7 +12681,119 @@ vp_nir_to_llvm_vs(struct nir_shader *nir, char **out_ir,
                   const struct vp_vs_fetch_key *fetch)
 {
    return vp_nir_to_llvm_impl(nir, out_ir, out_vs, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
-                              0, fetch, false, NULL, NULL, NULL);
+                              0, fetch, false, NULL, NULL, NULL, NULL);
+}
+
+/* The one call of `op` in the shader, when there is exactly one and it sits
+ * in the entry function's top-level control flow, so every invocation makes it. */
+static nir_intrinsic_instr *
+vp_nir_single_top_call(struct nir_shader *nir, nir_intrinsic_op op)
+{
+   nir_intrinsic_instr *found = NULL;
+   unsigned n = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_function_impl(fi, nir) {
+      nir_foreach_block(blk, fi) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != op)
+               continue;
+            n++;
+            if (fi == impl && blk->cf_node.parent == &impl->cf_node)
+               found = in;
+         }
+      }
+   }
+   return n == 1 ? found : NULL;
+}
+
+/* The most mesh workgroups one task workgroup launches: the product of the
+ * upper bounds of the grid of every EmitMeshTasksEXT, clamped to the limit. */
+static uint32_t
+vp_nir_task_fanout_max(struct nir_shader *nir)
+{
+   nir_unsigned_upper_bound_config cfg;
+   memset(&cfg, 0, sizeof cfg);
+   cfg.min_subgroup_size = 1;
+   cfg.max_subgroup_size = 128;
+   cfg.max_workgroup_invocations = 1024;
+   for (unsigned c = 0; c < 3; c++) {
+      cfg.max_workgroup_count[c] = UINT32_MAX;
+      cfg.max_workgroup_size[c] = 1024;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(cfg.vertex_attrib_max); i++)
+      cfg.vertex_attrib_max[i] = UINT32_MAX;
+   struct hash_table *ht = _mesa_pointer_hash_table_create(NULL);
+   uint64_t most = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_launch_mesh_workgroups)
+               continue;
+            uint64_t n = 1;
+            for (unsigned c = 0; c < 3; c++) {
+               /* The grid is a vector built from its three counts. */
+               n *= nir_unsigned_upper_bound(
+                  nir, ht, nir_scalar_chase_movs(nir_get_scalar(in->src[0].ssa, c)), &cfg);
+               n = MIN2(n, (uint64_t)GFX_MESH_MAX_WORKGROUPS);
+            }
+            most = MAX2(most, n);
+         }
+      }
+   }
+   _mesa_hash_table_destroy(ht, NULL);
+   return (uint32_t)most;
+}
+
+bool
+vp_nir_to_llvm_mesh(struct nir_shader *nir, char **out_ir, struct vp_mesh_info *info)
+{
+   memset(info, 0, sizeof *info);
+   if (!nir || (nir->info.stage != MESA_SHADER_TASK && nir->info.stage != MESA_SHADER_MESH))
+      return false;
+   for (unsigned c = 0; c < 3; c++)
+      info->block[c] = MAX2(nir->info.workgroup_size[c], 1u);
+   info->invocations = info->block[0] * info->block[1] * info->block[2];
+   info->shared_size = nir->info.shared_size;
+   info->payload_size = nir->info.task_payload_size;
+   info->static_prims = -1;
+   if (nir->info.workgroup_size_variable)
+      return false;
+   if (nir->info.stage == MESA_SHADER_TASK) {
+      /* A grid every workgroup launches places each mesh workgroup's task
+       * without a scan. */
+      nir_intrinsic_instr *in = vp_nir_single_top_call(nir, nir_intrinsic_launch_mesh_workgroups);
+      if (in && nir_src_is_const(in->src[0])) {
+         info->fanout_fixed = true;
+         for (unsigned c = 0; c < 3; c++)
+            info->fanout[c] = nir_src_comp_as_uint(in->src[0], c);
+      }
+      info->fanout_max = vp_nir_task_fanout_max(nir);
+   } else {
+      info->prim_type = nir->info.mesh.primitive_type;
+      info->prim_verts = info->prim_type == MESA_PRIM_POINTS ? 1u
+                       : info->prim_type == MESA_PRIM_LINES ? 2u : 3u;
+      info->max_vertices = nir->info.mesh.max_vertices_out;
+      info->max_prims = nir->info.mesh.max_primitives_out;
+      if (!info->max_vertices || !info->max_prims) {
+         mesa_logw("vortexpipe: mesh shader with no output vertices or primitives");
+         return false;
+      }
+      /* A primitive count every workgroup sets, with no primitive culled,
+       * places each primitive in the draw's list in closed form. */
+      nir_intrinsic_instr *in =
+         vp_nir_single_top_call(nir, nir_intrinsic_set_vertex_and_primitive_count);
+      if (in && nir_src_is_const(in->src[1]) &&
+          !(nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_CULL_PRIMITIVE)))
+         info->static_prims = (int)MIN2(nir_src_as_uint(in->src[1]), info->max_prims);
+   }
+   return vp_nir_to_llvm_impl(nir, out_ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
+                              0, NULL, false, NULL, NULL, NULL, info);
 }
 
 static unsigned
@@ -12235,7 +12851,7 @@ vp_nir_to_llvm_gs_impl(struct nir_shader *nir, char **out_ir, struct vp_gs_info 
       return false;
    }
    return vp_nir_to_llvm_impl(nir, out_ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
-                              0, NULL, false, info, NULL, NULL);
+                              0, NULL, false, info, NULL, NULL, NULL);
 }
 
 void
@@ -12938,7 +13554,7 @@ vp_nir_to_llvm_tcs(struct nir_shader *nir, char **out_ir, struct vp_tcs_info *in
    info->barrier_nested = vp_tcs_barrier_nested(nir);
    vp_tcs_scan_levels(nir, info);
    return vp_nir_to_llvm_impl(nir, out_ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
-                              0, NULL, false, NULL, info, NULL);
+                              0, NULL, false, NULL, info, NULL, NULL);
 }
 
 bool
@@ -12972,5 +13588,5 @@ vp_nir_to_llvm_tes(struct nir_shader *nir, char **out_ir, struct vp_tes_info *in
               : out == GFX_TESS_OUT_LINE ? MESA_PRIM_LINES : MESA_PRIM_TRIANGLES;
    info->in_verts = nir->info.tess.tcs_vertices_out;
    return vp_nir_to_llvm_impl(nir, out_ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
-                              0, NULL, false, NULL, NULL, info);
+                              0, NULL, false, NULL, NULL, info, NULL);
 }

@@ -84,6 +84,7 @@ struct vp_screen {
    uint32_t hw_num_warps;
    uint32_t hw_num_clusters;
    uint32_t hw_max_block_size;
+   uint64_t hw_lmem_size;      /* a core's local memory, the most one CTA takes */
    uint64_t hw_isa_flags;
    bool     has_tex;
    bool     has_raster;
@@ -589,6 +590,13 @@ struct vp_cso {
    bool     ts_ok;
    bool     ts_stores;
    bool     ts_uses_tex;
+   /* Task and mesh shaders, the same way: the translated body's description
+    * (vxbin is the stage kernel and its body), whether translation succeeded,
+    * and the shader's memory stores and texture use. */
+   struct vp_mesh_info ms_info;
+   bool     ms_ok;
+   bool     ms_stores;
+   bool     ms_uses_tex;
    unsigned tex_desc_cbuf[VX_TEX_STAGE_COUNT];
    unsigned tex_desc_offset[VX_TEX_STAGE_COUNT];
    /* Each TEX stage's sampler descriptor: its texture's own unless the op
@@ -800,7 +808,7 @@ enum vp_cpu_reason {
    VP_CPU_CLEAR,           /* any clear entry point */
    VP_CPU_BLIT,            /* blit or resolve outside the device blit */
    VP_CPU_QUERY_RESULT,    /* query result written into a buffer */
-   VP_CPU_MESH,            /* mesh/task draw */
+   VP_CPU_MESH,            /* task or mesh shader the device cannot run */
    VP_CPU_XFB,             /* transform feedback the device cannot capture */
    VP_CPU_SPARSE,          /* sparse storage image the device cannot address */
    VP_CPU_NESTED_TRACE,    /* two traces open at once: a ray query in an any-hit or
@@ -878,6 +886,8 @@ struct vp_context {
    struct vp_cso *cur_tcs;                /* bound tessellation control shader */
    struct vp_cso *cur_tes;                /* bound tessellation evaluation shader */
    unsigned       patch_vertices;         /* control points per input patch */
+   struct vp_cso *cur_ts;                 /* bound task shader */
+   struct vp_cso *cur_ms;                 /* bound mesh shader */
    struct vp_cso *cur_fs;                 /* bound fragment shader */
    /* Holder of the VP_STARTUP_FS device address. Compute kernels and fragment
     * shaders link at that one base, so exactly one image occupies it and the
@@ -942,6 +952,13 @@ struct vp_context {
    struct pipe_resource *tes_cbuf[GFX_FS_DESC_SLOTS];
    unsigned              tes_cbuf_off[GFX_FS_DESC_SLOTS];
    unsigned              tes_cbuf_sz[GFX_FS_DESC_SLOTS];
+   /* Task- and mesh-stage constant buffers, the same way. */
+   struct pipe_resource *ts_cbuf[GFX_FS_DESC_SLOTS];
+   unsigned              ts_cbuf_off[GFX_FS_DESC_SLOTS];
+   unsigned              ts_cbuf_sz[GFX_FS_DESC_SLOTS];
+   struct pipe_resource *ms_cbuf[GFX_FS_DESC_SLOTS];
+   unsigned              ms_cbuf_off[GFX_FS_DESC_SLOTS];
+   unsigned              ms_cbuf_sz[GFX_FS_DESC_SLOTS];
    /* Raw compute shader buffers bound via set_shader_buffers (distinct from
     * the descriptor-set SSBOs, which live in the set-0 blob at cbuf[1]).
     * lavapipe binds internal buffers here — e.g. the RT trace-ray command
@@ -980,6 +997,14 @@ struct vp_context {
    void  (*lp_bind_tes_state)(struct pipe_context *, void *);
    void  (*lp_delete_tes_state)(struct pipe_context *, void *);
    void  (*lp_set_patch_vertices)(struct pipe_context *, uint8_t);
+   void *(*lp_create_ts_state)(struct pipe_context *,
+                               const struct pipe_shader_state *);
+   void  (*lp_bind_ts_state)(struct pipe_context *, void *);
+   void  (*lp_delete_ts_state)(struct pipe_context *, void *);
+   void *(*lp_create_ms_state)(struct pipe_context *,
+                               const struct pipe_shader_state *);
+   void  (*lp_bind_ms_state)(struct pipe_context *, void *);
+   void  (*lp_delete_ms_state)(struct pipe_context *, void *);
    void  (*lp_draw_vbo)(struct pipe_context *,
                         const struct pipe_draw_info *,
                         unsigned drawid_offset,
@@ -1159,8 +1184,9 @@ struct vp_context {
     * through the llvmpipe fallback", so a run can be shown to be real offload. */
    unsigned launches_device, launches_cpu;
    /* Launch arguments the host read itself rather than leaving them to the
-    * command processor: indirect dispatch records and render-condition words. */
-   unsigned host_dispatch_reads, host_cond_reads;
+    * command processor: indirect dispatch records and render-condition words,
+    * and the counts of a mesh draw the host sized its windows or passes by. */
+   unsigned host_dispatch_reads, host_cond_reads, host_mesh_reads;
    unsigned draws_device, draws_cpu;
    /* Work was handed to llvmpipe that may not have run yet (vp_cpu_sync). */
    bool lp_pending;

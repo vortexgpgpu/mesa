@@ -1111,6 +1111,9 @@ struct pipe_caps {
    unsigned shader_subgroup_supported_stages;
    unsigned shader_subgroup_supported_features;
    unsigned multiview;
+   /* Workgroup memory a mesh shader may declare, for a driver that sets it
+    * apart from the compute limit; 0 = the compute limit. */
+   unsigned max_mesh_shared_memory_size;
 
    enum pipe_vertex_input_alignment vertex_input_alignment;
    enum pipe_endian endianness;

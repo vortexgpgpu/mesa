@@ -331,6 +331,17 @@ static bool and_shader_cap(struct pipe_screen *pscreen,
 #define AND_SHADER_CAP(pscreen, cap) \
    and_shader_cap(pscreen, offsetof(struct pipe_shader_caps, cap))
 
+/* Whether a vortexpipe screen can run the task and mesh stages: a workgroup of
+ * 128 invocations, 32 KiB of task workgroup memory and 28 KiB of mesh workgroup
+ * memory, the specification's minimums, fit one of its CTAs. */
+static bool
+lvp_vortex_mesh_capable(struct pipe_screen *pscreen)
+{
+   return pscreen->compute_caps.max_threads_per_block >= 128 &&
+          pscreen->compute_caps.max_local_size >= 32768 &&
+          pscreen->caps.max_mesh_shared_memory_size >= 28672;
+}
+
 static void
 lvp_get_features(const struct lvp_physical_device *pdevice,
                  struct vk_features *features)
@@ -762,8 +773,9 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
     * implements a number of optional Vulkan features purely in CPU
     * software that the Vortex on-device graphics pipeline does NOT
     * implement. vp_raster is a VS -> TCS -> TES -> GS -> raster -> FS SIMT
-    * pipeline: it has no mesh/task stages. Advertising the missing stages as
-    * supported is dishonest -- an app (or the eventual dEQP-VK CTS run) that
+    * pipeline, or a task -> mesh -> raster -> FS one. Advertising a stage it
+    * cannot run as supported is dishonest -- an app (or the eventual dEQP-VK
+    * CTS run) that
     * enables one would silently drop to an llvmpipe CPU fallback rather than
     * run on Vortex, defeating the point of the device.
     *
@@ -785,11 +797,14 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
       const char *dev_name =
          pdevice->pscreen->get_name(pdevice->pscreen);
       if (dev_name && !strncmp(dev_name, "vortexpipe", 10)) {
-         /* No mesh / task pipeline on device. */
-         features->taskShader                  = false;
-         features->meshShader                  = false;
-         features->meshShaderQueries           = false;
-         features->multiviewMeshShader         = false;
+         /* A task or mesh workgroup runs as one CTA, its workgroup memory in
+          * the core's local memory, which below the minimums the
+          * specification sets for the stages cannot hold one. */
+         if (!lvp_vortex_mesh_capable(pdevice->pscreen)) {
+            features->taskShader               = false;
+            features->meshShader               = false;
+            features->meshShaderQueries        = false;
+         }
          /* 64-bit integer atomics are the device's .D atomics: native on a
           * 64-bit device, register pairs (the AMO64 extension) on a 32-bit
           * one, with compare-and-swap as amocas.d. The screen reports whether
@@ -1210,24 +1225,26 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
       .maxTaskWorkGroupCount[0] = 65536,
       .maxTaskWorkGroupCount[1] = 65536,
       .maxTaskWorkGroupCount[2] = 65536,
-      .maxTaskWorkGroupInvocations = 1024,
-      .maxTaskWorkGroupSize[0] = 1024,
-      .maxTaskWorkGroupSize[1] = 1024,
-      .maxTaskWorkGroupSize[2] = 1024,
+      .maxTaskWorkGroupInvocations = MIN2(1024, device->pscreen->compute_caps.max_threads_per_block),
+      .maxTaskWorkGroupSize[0] = MIN2(1024, device->pscreen->compute_caps.max_block_size[0]),
+      .maxTaskWorkGroupSize[1] = MIN2(1024, device->pscreen->compute_caps.max_block_size[1]),
+      .maxTaskWorkGroupSize[2] = MIN2(1024, device->pscreen->compute_caps.max_block_size[2]),
       .maxTaskPayloadSize = 16384,
-      .maxTaskSharedMemorySize = 32768,
+      .maxTaskSharedMemorySize = MIN2(32768, device->pscreen->compute_caps.max_local_size),
       .maxTaskPayloadAndSharedMemorySize = 32768,
 
       .maxMeshWorkGroupTotalCount = 4194304,
       .maxMeshWorkGroupCount[0] = 65536,
       .maxMeshWorkGroupCount[1] = 65536,
       .maxMeshWorkGroupCount[2] = 65536,
-      .maxMeshWorkGroupInvocations = 1024,
-      .maxMeshWorkGroupSize[0] = 1024,
-      .maxMeshWorkGroupSize[1] = 1024,
-      .maxMeshWorkGroupSize[2] = 1024,
+      .maxMeshWorkGroupInvocations = MIN2(1024, device->pscreen->compute_caps.max_threads_per_block),
+      .maxMeshWorkGroupSize[0] = MIN2(1024, device->pscreen->compute_caps.max_block_size[0]),
+      .maxMeshWorkGroupSize[1] = MIN2(1024, device->pscreen->compute_caps.max_block_size[1]),
+      .maxMeshWorkGroupSize[2] = MIN2(1024, device->pscreen->compute_caps.max_block_size[2]),
       .maxMeshOutputMemorySize = 32768, /* 32K min required */
-      .maxMeshSharedMemorySize = 28672,     /* 28K min required */
+      .maxMeshSharedMemorySize = device->pscreen->caps.max_mesh_shared_memory_size ?
+                                 device->pscreen->caps.max_mesh_shared_memory_size :
+                                 MIN2(28672, device->pscreen->compute_caps.max_local_size), /* 28K min required */
       .maxMeshOutputComponents = 128, /* 32x vec4 min required */
       .maxMeshOutputVertices = 256,
       .maxMeshOutputPrimitives = 256,
@@ -1410,8 +1427,14 @@ lvp_physical_device_init(struct lvp_physical_device *device,
    {
       const char *dev_name = device->pscreen->get_name(device->pscreen);
       if (dev_name && !strncmp(dev_name, "vortexpipe", 10)) {
-         /* No mesh or task pipeline on device. */
-         device->vk.supported_extensions.EXT_mesh_shader = false;
+         if (!lvp_vortex_mesh_capable(device->pscreen)) {
+            mesa_logi("lavapipe: VK_EXT_mesh_shader withdrawn: a workgroup of %u invocations "
+                      "and %u bytes of workgroup memory is below the 128 and 32768 the "
+                      "specification requires",
+                      device->pscreen->compute_caps.max_threads_per_block,
+                      device->pscreen->compute_caps.max_local_size);
+            device->vk.supported_extensions.EXT_mesh_shader = false;
+         }
          /* 64-bit integer atomics need the device's .D atomics
           * (lvp_get_features). */
          if (!device->pscreen->caps.shader_atomic_int64)

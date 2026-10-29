@@ -440,6 +440,41 @@ struct vp_ia_params {
    bool        tess;            /* the primitives are patches, the control stage's */
 };
 
+/* A mesh draw's task and mesh stages: the kernels that make the primitives the
+ * front end reads, in place of the vertex stage, with what the draw tells
+ * them. */
+struct vp_mesh_params {
+   const struct vp_mesh_info *ms, *ts;   /* ts NULL without a task stage */
+   const void  *ms_vxbin, *ts_vxbin;
+   size_t       ms_vxbin_size, ts_vxbin_size;
+   vx_module_h *ms_module_io, *ts_module_io;
+   vx_kernel_h *ms_kernel_io, *ts_kernel_io;
+   const struct vp_fs_consts *ms_consts, *ts_consts;
+   uint32_t     grid[3];       /* the draw's workgroup grid, of tasks or of meshes */
+   /* The query counters the run-time counts are added to, 0 = none: a layered
+    * draw's replays after the first count nothing again. */
+   uint64_t     query_block;
+   /* Added to for each count the host reads back to size what follows. */
+   unsigned    *host_reads;
+   /* An indirect draw without a task stage, its grid left on the device: the
+    * command's uint32[3] grid at record_addr (grid above is unused), the count
+    * buffer's word at count_addr (0 = none) and the command's index. The
+    * windows recorded hold a bound of its workgroups: past them,
+    * *overflow_first is the first workgroup left, which the caller draws as a
+    * continuation (first_mesh), and 0 otherwise. */
+   uint64_t     record_addr, count_addr;
+   uint32_t     draw_index;
+   uint32_t    *overflow_first;
+   uint32_t     first_mesh;
+};
+
+/* Whether one mesh workgroup's records and list entries fit the memory a window
+ * of them may hold. */
+bool vp_mesh_workgroup_fits(const struct vp_mesh_info *mi);
+
+/* Local memory a mesh workgroup takes: its shader's and its stage kernel's. */
+uint32_t vp_mesh_lmem_bytes(const struct vp_mesh_info *mi);
+
 /* Build the resident SW-sampler descriptor for a texture whose (rebased) chain
  * lives at device address `tex_dev`. */
 void vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev,
@@ -482,6 +517,10 @@ void vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev,
  *                 kernel's records; setup and the fragment stage read the
  *                 geometry stage's (gs->info->layout) through its primitive
  *                 list.
+ *   ms            a mesh draw's task and mesh stages, or NULL. With them there
+ *                 is no vertex stage (vs_vxbin NULL): setup and the fragment
+ *                 stage read the mesh stage's records, laid out as
+ *                 ms->ms->layout says, through the list it makes.
  *
  * A draw no primitive of which can reach the rasterizer -- rasterizer discard,
  * or both faces culled -- still runs its vertex shader for its side effects:
@@ -528,6 +567,7 @@ bool vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                     const struct vp_xfb_params *xfb,
                     const struct vp_gs_params *gs,
                     const struct vp_ts_params *ts,
+                    const struct vp_mesh_params *ms,
                     const struct vp_dev_args *pred);
 
 /* Count a draw's primitives into ia->query_block on the device, for a draw

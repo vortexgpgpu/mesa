@@ -167,7 +167,7 @@ vp_dir_stamp(const char *dir)
  * tree's headers. A cached binary is only valid while those are unchanged. */
 static uint64_t
 vp_link_inputs_stamp(const char *vh, const char *bd, const char *linker,
-                     unsigned link)
+                     unsigned link, const char *stage_src)
 {
    char path[1024];
    uint64_t acc = 0;
@@ -175,7 +175,7 @@ vp_link_inputs_stamp(const char *vh, const char *bd, const char *linker,
    acc += vp_file_stamp(path);
    snprintf(path, sizeof path, "%s/sw/kernel/scripts/%s", vh, linker);
    acc += vp_file_stamp(path);
-   if (link) {
+   if (link || stage_src) {
       snprintf(path, sizeof path, "%s/sw/VX_types.h", bd);
       acc += vp_file_stamp(path);
       snprintf(path, sizeof path, "%s/sw/gfx", vh);
@@ -217,12 +217,13 @@ vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
                  bool link_gfx_sw, void **out_blob, size_t *out_size)
 {
    return vp_compile_vxbin_linked(llvm_ir, startup_addr, link_gfx_sw ? VP_LINK_GFX_SW : 0u,
-                                  out_blob, out_size);
+                                  NULL, out_blob, out_size);
 }
 
 bool
 vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
-                        unsigned link, void **out_blob, size_t *out_size)
+                        unsigned link, const char *stage_src, void **out_blob,
+                        size_t *out_size)
 {
    *out_blob = NULL;
    *out_size = 0;
@@ -264,12 +265,13 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
    cache_path[0] = '\0';
    if (cache_enabled) {
       char cfg[1024];
-      snprintf(cfg, sizeof cfg, "%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%llx|%d",
+      snprintf(cfg, sizeof cfg, "%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%llx|%d|%s",
                VP_CACHE_VERSION, td, vh, bd, target, gnu_dir, march, mabi,
-               linker, libc, libcrt, startup_addr, (int)link);
+               linker, libc, libcrt, startup_addr, (int)link,
+               stage_src ? stage_src : "");
       uint64_t key = vp_hash(0xcbf29ce484222325ull, cfg, strlen(cfg));
       key = vp_hash(key, llvm_ir, strlen(llvm_ir));
-      const uint64_t inputs = vp_link_inputs_stamp(vh, bd, linker, link);
+      const uint64_t inputs = vp_link_inputs_stamp(vh, bd, linker, link, stage_src);
       key = vp_hash(key, &inputs, sizeof inputs);
 
       char cdir[512];
@@ -319,6 +321,14 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
     * processed by the Vortex divergence pass over the whole kernel; --gc-sections
     * drops unused entry points). VX_types.h is the generated copy under $bd/sw. */
    char gfx_seg[1024] = "";
+   char stage_seg[1024] = "";
+   /* The stage kernel whose shader body the IR is, from the Vortex tree. */
+   if (ok && stage_src) {
+      snprintf(stage_seg, sizeof stage_seg,
+         "-std=c++17 -fno-rtti -fno-exceptions -DNDEBUG -D__VORTEX__ "
+         "-I%s/sw/gfx -I%s/sw/kernel/include -I%s/sw/common -I%s/sw %s/sw/gfx/%s",
+         vh, vh, vh, bd, vh, stage_src);
+   }
    if (ok && link) {
       /* -DNDEBUG: the shared tex/OM headers (and cocogfx) use assert(); the
        * baremetal link has no __assert_func, so compile assertions out. */
@@ -394,7 +404,7 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
             "-Wno-unused-command-line-argument -Wno-override-module "
             "-O3 -mcmodel=medany -nostartfiles -nostdlib "
             "-fdata-sections -ffunction-sections -fuse-ld=lld "
-            "%s %s "
+            "%s %s %s "
             "-Wl,-Bstatic,--gc-sections,-T,%s/sw/kernel/scripts/%s,"
             "--defsym=STARTUP_ADDR=0x%llx "
             "%s/sw/kernel/libvortex2.a "
@@ -405,7 +415,7 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
             td, gnu_dir, target,
             td, gnu_dir,
             march, mabi,
-            p_obj, gfx_seg,
+            p_obj, gfx_seg, stage_seg,
             vh, linker,
             startup_addr,
             bd,

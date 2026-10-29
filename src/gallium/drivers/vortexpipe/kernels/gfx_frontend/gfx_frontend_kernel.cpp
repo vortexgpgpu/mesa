@@ -5,11 +5,11 @@
 // of the host graphics::Binning(), plus the input assembly of a draw with
 // primitive restart, the pass-end multisample resolve, the image blits, the
 // masked texel fill, the texel copy, the TEX unit's texture pack, the
-// device-wide scan and the tessellator's stitch kernel. The logic lives in
-// gfx_frontend_k.h, gfx_ia_k.h, gfx_resolve_k.h, gfx_blit_k.h, gfx_clear_k.h,
-// gfx_copy_k.h, gfx_tex_pack_k.h, gfx_scan_k.h and gfx_tess_k.h; this file is
-// the compile unit the Vortex kernel toolchain turns into a .vxbin (see
-// Makefile).
+// device-wide scan, the tessellator's stitch kernel and the mesh stage's list
+// compaction. The logic lives in gfx_frontend_k.h, gfx_ia_k.h, gfx_resolve_k.h,
+// gfx_blit_k.h, gfx_clear_k.h, gfx_copy_k.h, gfx_tex_pack_k.h, gfx_scan_k.h,
+// gfx_tess_k.h and gfx_mesh_post_k.h; this file is the compile unit the Vortex
+// kernel toolchain turns into a .vxbin (see Makefile).
 // Device-only (pulls vx_spawn2.h via those headers).
 //
 // The resolve and the blit ride in this module rather than ones of their own because
@@ -26,3 +26,4 @@
 #include "gfx_tex_pack_k.h"
 #include "gfx_scan_k.h"
 #include "gfx_tess_k.h"
+#include "gfx_mesh_post_k.h"

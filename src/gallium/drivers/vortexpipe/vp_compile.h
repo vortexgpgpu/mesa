@@ -44,11 +44,15 @@ bool vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
 
 /* What vp_compile_vxbin_linked co-compiles into the kernel: the software
  * fallback ABI (as link_gfx_sw above), and the tessellator's C ABI
- * ($VORTEX_HOME/sw/gfx/gfx_tess_abi.cpp), which the tessellation stages call. */
+ * ($VORTEX_HOME/sw/gfx/gfx_tess_abi.cpp), which the tessellation stages call;
+ * and `stage_src` -- a compile unit of $VORTEX_HOME/sw/gfx, or NULL -- compiled
+ * and linked beside the IR. A task or mesh shader's IR is the body that unit's
+ * stage kernel calls (gfx_task_k.cpp, gfx_mesh_k.cpp). */
 #define VP_LINK_GFX_SW   (1u << 0)
 #define VP_LINK_GFX_TESS (1u << 1)
 bool vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
-                             unsigned link, void **out_blob, size_t *out_size);
+                             unsigned link, const char *stage_src, void **out_blob,
+                             size_t *out_size);
 
 void vp_free_blob(void *blob);
 

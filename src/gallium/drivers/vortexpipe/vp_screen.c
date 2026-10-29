@@ -22,6 +22,7 @@
 #include "vp_private.h"
 #include "vp_raster.h"            /* vp_raster_frontend_release */
 #include "vp_compile.h"          /* vp_compile_set_zacas */
+#include "gfx_mesh_abi.h"         /* GFX_MESH_LMEM_BYTES */
 #include "llvmpipe/lp_public.h"
 #include "llvmpipe/lp_texture.h"   /* struct llvmpipe_resource: a resource's host base */
 #include "gallivm/lp_bld_jit_types.h" /* lp_descriptor, lp_texture_functions */
@@ -1414,6 +1415,8 @@ vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
         nir->info.stage == MESA_SHADER_GEOMETRY ||
         nir->info.stage == MESA_SHADER_TESS_CTRL ||
         nir->info.stage == MESA_SHADER_TESS_EVAL ||
+        nir->info.stage == MESA_SHADER_TASK ||
+        nir->info.stage == MESA_SHADER_MESH ||
         nir->info.stage == MESA_SHADER_FRAGMENT)) {
       dev = nir_shader_clone(NULL, nir);
       lp_build_opt_nir(dev, vps->hw_num_threads);
@@ -1852,6 +1855,9 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vps->hw_num_warps      = (uint32_t)nw;
          vps->hw_max_block_size = (uint32_t)(nt * nw);
          vps->hw_isa_flags      = isa;
+         uint64_t lmem = 0;
+         vps->hw_lmem_size = vx_device_query(vps->dev, VX_CAPS_LOCAL_MEM_SIZE, &lmem) == VX_SUCCESS
+                           ? lmem : 0u;
          uint64_t nc = 1;
          vps->hw_num_clusters = (vx_device_query(vps->dev, VX_CAPS_NUM_CLUSTERS, &nc) == VX_SUCCESS)
                               ? (uint32_t)nc : 1u;
@@ -1963,10 +1969,16 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 
       /* A workgroup's shared memory is the core's local memory, so
        * maxComputeSharedMemorySize cannot promise more than the core has. */
-      uint64_t lmem = 0;
-      if (vx_device_query(vps->dev, VX_CAPS_LOCAL_MEM_SIZE, &lmem) == VX_SUCCESS && lmem &&
-          caps->max_local_size > lmem)
+      const uint64_t lmem = vps->hw_lmem_size;
+      if (lmem && caps->max_local_size > lmem)
          caps->max_local_size = (unsigned)lmem;
+
+      /* A mesh workgroup's memory is the core's local memory too, less what
+       * the mesh stage kernel takes past the shader's for the largest
+       * workgroup lavapipe advertises; at most the 28 KiB the spec requires. */
+      const uint64_t mesh_scratch = GFX_MESH_LMEM_BYTES(MIN2(1024u, caps->max_threads_per_block));
+      ((struct pipe_caps *)&screen->caps)->max_mesh_shared_memory_size =
+         lmem > mesh_scratch ? (unsigned)MIN2(lmem - mesh_scratch, (uint64_t)28672) : 0u;
    }
 
    /* maxViewports: the slots the device front end selects from per primitive
@@ -2005,8 +2017,8 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 
    /* Tell the lavapipe frontend to leave Vulkan ray queries intact for
     * vortexpipe to lower (vp_nir_lower_ray_tracing_to_rtu) in the stages the
-    * device runs -- compute, vertex, tessellation, geometry, fragment and the
-    * ray-tracing stages of the pipelines it traces -- and to hand it a
+    * device runs -- compute, vertex, tessellation, geometry, task, mesh, fragment
+    * and the ray-tracing stages of the pipelines it traces -- and to hand it a
     * software-walked copy of each such shader for the llvmpipe fallback. A stage the device
     * runs cannot keep lavapipe's walk: the draw hands it the acceleration
     * structure in the RTU's layout, not the one the walk reads. The other
@@ -2015,8 +2027,9 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
       ((struct pipe_caps *)&screen->caps)->driver_ray_query_stages =
          BITFIELD_BIT(MESA_SHADER_COMPUTE) | BITFIELD_BIT(MESA_SHADER_VERTEX) |
          BITFIELD_BIT(MESA_SHADER_TESS_CTRL) | BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
-         BITFIELD_BIT(MESA_SHADER_GEOMETRY) |
-         BITFIELD_BIT(MESA_SHADER_FRAGMENT) | BITFIELD_BIT(MESA_SHADER_RAYGEN) |
+         BITFIELD_BIT(MESA_SHADER_GEOMETRY) | BITFIELD_BIT(MESA_SHADER_TASK) |
+         BITFIELD_BIT(MESA_SHADER_MESH) | BITFIELD_BIT(MESA_SHADER_FRAGMENT) |
+         BITFIELD_BIT(MESA_SHADER_RAYGEN) |
          BITFIELD_BIT(MESA_SHADER_ANY_HIT) | BITFIELD_BIT(MESA_SHADER_CLOSEST_HIT) |
          BITFIELD_BIT(MESA_SHADER_MISS) | BITFIELD_BIT(MESA_SHADER_INTERSECTION) |
          BITFIELD_BIT(MESA_SHADER_CALLABLE);

@@ -477,6 +477,52 @@ bool vp_nir_to_llvm_tes(struct nir_shader *nir, char **out_ir, struct vp_tes_inf
    ((uint64_t)((psize) & 0xffffu) | ((uint64_t)((clip) & 0xffffu) << 16) | \
     ((uint64_t)((cull) & 0xffffu) << 32))
 
+/* Task and mesh stages. The shader's body becomes an ordinary function --
+ * vp_task_main or vp_mesh_main (GFX_TASK_ENTRY, GFX_MESH_ENTRY) -- that the
+ * persistent stage kernel linked beside it (task_k, mesh_k: gfx_mesh_k.h) calls
+ * once per workgroup with the workgroup's gfx_mesh_wg_t. The workgroup runs as
+ * one CTA of `invocations` threads, linear in gl_LocalInvocationIndex.
+ *
+ * A task workgroup writes its payload at gfx_mesh_wg_t::payload in device
+ * memory, which the mesh workgroups it launches read, and EmitMeshTasksEXT
+ * writes its mesh grid and their count.
+ *
+ * A mesh workgroup writes vertex v's outputs into record v of its vertex
+ * records, laid out as a vertex shader's (`layout`); primitive p's
+ * per-primitive outputs into its primitive record p: gl_PrimitiveID, gl_Layer
+ * and gl_ViewportIndex in the first slot's words 0-2, a generic output in its
+ * location's slot as the fragment stage reads it; and its vertex indices into
+ * list entry p. With a static primitive count (static_prims >= 0) the entries
+ * are the draw's dense list, the indices already naming records across the
+ * window; otherwise they hold the raw indices and, in aux, the cull flag, and
+ * the stage kernel compacts the live primitives after the body. */
+struct vp_mesh_info {
+   /* Mesh: the vertex record layout. Its vpi_off, layer_off and primid_off
+    * are the offsets in the primitive record, where setup and the fragment
+    * stage read them for a mesh draw. */
+   struct vp_vs_layout layout;
+   unsigned block[3];            /* workgroup size */
+   unsigned invocations;         /* its product */
+   unsigned shared_size;         /* bytes of workgroup memory */
+   unsigned payload_size;        /* bytes of task payload */
+   /* mesh */
+   unsigned prim_type;           /* MESA_PRIM_POINTS, _LINES or _TRIANGLES */
+   unsigned prim_verts;          /* vertex indices per primitive: 1, 2 or 3 */
+   unsigned max_vertices, max_prims;
+   unsigned prim_stride;         /* bytes per primitive record, 0 = none written */
+   int      static_prims;        /* primitives every workgroup emits, or -1 */
+   bool     writes_cull;         /* the shader writes CullPrimitiveEXT */
+   /* task: with fanout_fixed, the grid every workgroup launches (possibly
+    * empty); otherwise the grid is decided at run time */
+   bool     fanout_fixed;
+   unsigned fanout[3];
+   unsigned fanout_max;          /* task: the most mesh workgroups one workgroup launches */
+};
+
+/* Translate a task or mesh shader into its body function and describe it in
+ * *info. */
+bool vp_nir_to_llvm_mesh(struct nir_shader *nir, char **out_ir, struct vp_mesh_info *info);
+
 /* Vertex stage: how many vertex invocations the draw actually has. Warps and
  * CTAs are filled, so more threads launch than that, and a thread past the end
  * has no vertex to shade. It sits in the first slot the vertex meanings above
