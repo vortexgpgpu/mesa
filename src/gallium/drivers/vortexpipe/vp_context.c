@@ -726,7 +726,7 @@ vp_set_constant_buffer(struct pipe_context *pipe, enum pipe_shader_type shader,
       const bool ctrl = shader == PIPE_SHADER_TESS_CTRL;
       (ctrl ? vp->tcs_cbuf : vp->tes_cbuf)[index]         = cb ? cb->buffer : NULL;
       (ctrl ? vp->tcs_cbuf_off : vp->tes_cbuf_off)[index] = cb ? cb->buffer_offset : 0u;
-      (ctrl ? vp->tcs_cbuf_sz : vp->tes_cbuf_sz)[index]   = cb ? cb->buffer_size : 0u;
+      (ctrl ? vp->tcs_cbuf_sz : vp->tes_cbuf_sz)[index]   = cb_bytes;
    }
    vp->lp_set_constant_buffer(pipe, shader, index, take_ownership, cb);
 }
