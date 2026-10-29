@@ -600,6 +600,9 @@ struct vp_cso {
     * dispatch builds one sampler descriptor per pair. */
    struct vp_tex_pair tex_pairs[VP_MAX_TEX_PAIRS];
    unsigned num_tex_pairs;
+   /* The descriptor blobs its texture handles come from (vp_nir_tex_handle_blobs),
+    * whose slot sidebands a draw or dispatch uploads. */
+   uint32_t tex_handle_blobs;
    struct vp_tex_partner tex_partners[VP_MAX_TEX_PARTNERS];
    unsigned num_tex_partners;
    /* Residency: the vxbin loaded onto the device once and reused across

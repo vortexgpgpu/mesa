@@ -1221,7 +1221,7 @@ vp_desc_sideband_upload(vx_device_h dev, vx_queue_h q, const struct vp_tex_heap 
    *buf = NULL;
    *stage = NULL;
    *table_dev = 0;
-   if (!heap->count && !heap->formats)
+   if (!heap->sampled && !heap->count && !heap->formats)
       return true;
    /* One entry past the heap's is the null view a slot without one (a null or
     * unwritten descriptor) samples. */

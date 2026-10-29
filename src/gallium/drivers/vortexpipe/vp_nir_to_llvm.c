@@ -12401,6 +12401,28 @@ vp_nir_fs_tex_stages(struct nir_shader *nir, unsigned *cbufs, unsigned *offs,
    return n;
 }
 
+uint32_t
+vp_nir_tex_handle_blobs(struct nir_shader *nir)
+{
+   uint32_t mask = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            const int si = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+            if (si < 0)
+               continue;
+            const int ci = vp_desc_addr_cbuf(tex->src[si].src.ssa, 0);
+            if (ci >= 0 && ci < 32)
+               mask |= 1u << ci;
+         }
+      }
+   }
+   return mask;
+}
+
 int
 vp_nir_tex_pairs(struct nir_shader *nir, struct vp_tex_pair *out, unsigned cap)
 {

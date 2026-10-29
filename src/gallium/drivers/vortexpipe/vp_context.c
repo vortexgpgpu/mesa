@@ -232,6 +232,7 @@ vp_create_compute_state(struct pipe_context *pipe,
       cso->num_tex_partners = cs_partners > 0 ? (unsigned)cs_partners : 0u;
       const int cs_pairs = vp_nir_tex_pairs(cs_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
       cso->num_tex_pairs = cs_pairs > 0 ? (unsigned)cs_pairs : 0u;
+      cso->tex_handle_blobs = vp_nir_tex_handle_blobs(cs_nir);
       cso->uses_addr_table  = vp_nir_uses_addr_table(cs_nir);
       cso->typeless_indexed = vp_nir_typeless_indexed(cs_nir);
       cso->indexed_cbufs    = vp_nir_indexed_image_cbufs(cs_nir);
@@ -392,7 +393,8 @@ static_assert(VP_CPU_REASON_COUNT <= 32, "cpu_reported is a 32-bit mask");
 static bool vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
                               const struct vp_desc *descs, uint32_t num_descs,
                               int cbuf, const uint8_t *blob, uint32_t bytes,
-                              bool want_tex, bool want_fmt, struct vp_tex_heap *heap);
+                              bool want_tex, bool want_fmt, bool sampled,
+                              struct vp_tex_heap *heap);
 static bool vp_desc_is_view(const struct vp_context *vp, const struct lp_descriptor *d);
 static bool vp_storage_images_addressable(struct pipe_screen *screen,
                                           const struct vp_context *vp,
@@ -566,7 +568,9 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
          if (cb.data[i] && (cso->bindless_tex || cso->typeless_indexed) &&
              !vp_build_tex_heap(pipe, vp, cso->descs, cso->num_descs, (int)i,
                                 cb.data[i], cb.size[i], cso->bindless_tex,
-                                cso->typeless_indexed, &cb.heap[i]))
+                                cso->typeless_indexed,
+                                cso->bindless_tex && ((cso->tex_handle_blobs >> i) & 1u),
+                                &cb.heap[i]))
             cb_ok = false;
       }
       if (cb_ok && !vp_build_tex_pairs(pipe, vp, cso->tex_pairs, cso->num_tex_pairs,
@@ -1033,6 +1037,7 @@ vp_create_vs_state(struct pipe_context *pipe,
       cso->num_tex_partners = vs_partners > 0 ? (unsigned)vs_partners : 0u;
       const int vs_pairs = vp_nir_tex_pairs(vs_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
       cso->num_tex_pairs = vs_pairs > 0 ? (unsigned)vs_pairs : 0u;
+      cso->tex_handle_blobs = vp_nir_tex_handle_blobs(vs_nir);
       vp_vs_scan_inputs(vs_nir, cso->vs_input_comps);
       const struct vp_vs_fetch_key raw = { { 0 } };
       vp_vs_variant_select(cso, &raw);
@@ -1212,6 +1217,7 @@ vp_create_gs_state(struct pipe_context *pipe, const struct pipe_shader_state *st
       cso->num_tex_partners = partners > 0 ? (unsigned)partners : 0u;
       const int pairs = vp_nir_tex_pairs(gs_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
       cso->num_tex_pairs = pairs > 0 ? (unsigned)pairs : 0u;
+      cso->tex_handle_blobs = vp_nir_tex_handle_blobs(gs_nir);
       /* The kernel's variants are translated again from it (vp_gs_variant). */
       cso->gs_nir = nir_shader_clone(NULL, gs_nir);
       char *ir = NULL;
@@ -1337,6 +1343,7 @@ vp_create_ts_state(struct pipe_context *pipe, const struct pipe_shader_state *st
       cso->num_tex_partners = partners > 0 ? (unsigned)partners : 0u;
       const int pairs = vp_nir_tex_pairs(ts_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
       cso->num_tex_pairs = pairs > 0 ? (unsigned)pairs : 0u;
+      cso->tex_handle_blobs = vp_nir_tex_handle_blobs(ts_nir);
       char *ir = NULL;
       const bool translated = ctrl ? vp_nir_to_llvm_tcs(ts_nir, &ir, &cso->tcs_info)
                                    : vp_nir_to_llvm_tes(ts_nir, &ir, &cso->tes_info);
@@ -1821,6 +1828,7 @@ vp_create_fs_state(struct pipe_context *pipe,
          ? vp_nir_tex_partners(cso->fs_nir, cso->tex_partners, VP_MAX_TEX_PARTNERS) : 0;
       cso->num_tex_partners = fs_partners > 0 ? (unsigned)fs_partners : 0u;
       cso->num_tex_pairs = fs_pairs > 0 ? (unsigned)fs_pairs : 0u;
+      cso->tex_handle_blobs = cso->fs_bindless_tex ? vp_nir_tex_handle_blobs(cso->fs_nir) : 0u;
       /* Prime the single-sample red-first variant here, through the same path a
        * draw resolves, so a pipeline that only ever needs one pays its compile
        * at creation rather than inside its first draw. No framebuffer is bound
@@ -4531,14 +4539,15 @@ fail:
  * made resident (once, then reused until the resource is written or destroyed),
  * the sampler its descriptor names by sampler_index, and the LOD clamp/bias and
  * border the descriptor carries. With `want_fmt`, each slot holding an image or
- * texture descriptor (vp_desc_is_view) records its view's VX format. A texture
- * the device cannot carry fails the whole launch over to llvmpipe rather than
- * sampling garbage. */
+ * texture descriptor (vp_desc_is_view) records its view's VX format. `sampled`,
+ * for a blob the shader's texture handles come from, has its sideband uploaded
+ * even with no view in it. A texture the device cannot carry fails the whole
+ * launch over to llvmpipe rather than sampling garbage. */
 static bool
 vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
                   const struct vp_desc *descs, uint32_t num_descs, int cbuf,
                   const uint8_t *blob, uint32_t bytes, bool want_tex, bool want_fmt,
-                  struct vp_tex_heap *heap)
+                  bool sampled, struct vp_tex_heap *heap)
 {
    STATIC_ASSERT(sizeof(struct lp_descriptor) == VP_DESC_STRIDE);
    uint32_t *slot = NULL;
@@ -4591,6 +4600,7 @@ vp_build_tex_heap(struct pipe_context *pipe, struct vp_context *vp,
    heap->slot = slot;
    heap->entries = ent;
    heap->formats = fmts;
+   heap->sampled = sampled;
    return true;
 
 fail:
@@ -5749,7 +5759,8 @@ vp_vs_consts_gather(struct pipe_context *pipe, struct vp_context *vp, const stru
       if ((uses_tex || vs->typeless_indexed) && resident && ok &&
           !vp_build_tex_heap(pipe, vp, vs->descs, vs->num_descs, (int)i,
                              c->data[i], c->size[i], uses_tex,
-                             vs->typeless_indexed, &c->heap[i])) {
+                             vs->typeless_indexed,
+                             uses_tex && ((vs->tex_handle_blobs >> i) & 1u), &c->heap[i])) {
          mesa_loge("vortexpipe: %s shader textures could not be made resident",
                    geom ? "geometry" : tess ? "tessellation" : "vertex");
          ok = false;
@@ -7039,6 +7050,7 @@ vp_draw_vbo(struct pipe_context *pipe,
                 !vp_build_tex_heap(pipe, vp, fs->descs, fs->num_descs, (int)i,
                                    fs_consts.data[i], fs_consts.size[i],
                                    fs->fs_bindless_tex, fs->typeless_indexed,
+                                   fs->fs_bindless_tex && ((fs->tex_handle_blobs >> i) & 1u),
                                    &fs_consts.heap[i])) {
                mesa_loge("vortexpipe: fragment shader textures could not be made "
                          "resident");

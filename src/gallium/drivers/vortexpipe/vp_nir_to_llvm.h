@@ -585,6 +585,10 @@ struct vp_tex_pair {
  * own sampler state. */
 int vp_nir_tex_pairs(struct nir_shader *nir, struct vp_tex_pair *out, unsigned cap);
 
+/* The constant-buffer indices (descriptor blobs) the shader's texture handles
+ * come from, as a mask: the blobs whose slot sideband its ops read. */
+uint32_t vp_nir_tex_handle_blobs(struct nir_shader *nir);
+
 /* The fixed half of an op that samples one descriptor indexed at run time with
  * one at a fixed place: the sampler, for an indexed texture, or the texture,
  * for an indexed sampler. */

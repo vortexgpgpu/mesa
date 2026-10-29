@@ -66,6 +66,9 @@ struct vp_tex_heap {
    const uint32_t          *slot;
    const gfx_sw_texstate_t *entries;
    const uint32_t          *formats;
+   /* The shader samples through this blob's sideband, which is then uploaded
+    * even with no view in the blob: every slot reads the null view. */
+   bool                     sampled;
 };
 
 /* One dispatch's partner tables (VP_DESC_SLOT_PARTNER): for partner j and blob
