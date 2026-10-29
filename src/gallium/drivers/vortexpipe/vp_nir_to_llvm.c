@@ -2469,7 +2469,9 @@ static void emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in);
 static LLVMValueRef emit_image_texel_off(struct vp_tr *t, nir_intrinsic_instr *in,
                                          LLVMValueRef desc, unsigned bpp,
                                          LLVMValueRef coords[3], LLVMValueRef *resident);
-static LLVMValueRef emit_image_null_addr(struct vp_tr *t, LLVMValueRef base,
+static LLVMValueRef emit_image_null(struct vp_tr *t, nir_intrinsic_instr *in,
+                                    LLVMValueRef base);
+static LLVMValueRef emit_image_null_addr(struct vp_tr *t, LLVMValueRef null,
                                          LLVMValueRef addr, bool write);
 static LLVMValueRef emit_image_load_addr(struct vp_tr *t, LLVMValueRef addr,
                                          LLVMValueRef resident);
@@ -4195,7 +4197,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       LLVMValueRef resident = NULL;
       LLVMValueRef addr = LLVMBuildAdd(t->b, base,
          emit_image_texel_off(t, in, desc, bpp, NULL, sparse ? &resident : NULL), "");
-      addr = emit_image_null_addr(t, base, addr, store);
+      LLVMValueRef null = emit_image_null(t, in, base);
+      addr = emit_image_null_addr(t, null, addr, store);
       if (sparse)
          addr = emit_image_load_addr(t, addr, resident);
       LLVMTypeRef i16 = LLVMInt16TypeInContext(t->ctx);
@@ -4288,6 +4291,9 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
             LLVMValueRef val;
             if (c >= nchan) {
                val = LLVMConstInt(lt, (c == 3) ? one : 0u, false);
+               /* A null descriptor reads 0 in every channel, alpha included. */
+               if (c == 3 && null)
+                  val = LLVMBuildSelect(t->b, null, LLVMConstInt(lt, 0, false), val, "");
             } else switch (cls) {
             case IMG_RAW32: {
                LLVMValueRef a = LLVMBuildAdd(t->b, addr,
@@ -4371,15 +4377,14 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
                       in->intrinsic == nir_intrinsic_bindless_image_atomic_swap);
       LLVMValueRef desc = intr_src(t, in, 0);
       LLVMValueRef base = emit_desc_base(t, in, desc, true, "imgbase");
-      LLVMValueRef addr = emit_store_addr(t, emit_image_null_addr(t, base,
+      LLVMValueRef null = emit_image_null(t, in, base);
+      LLVMValueRef addr = emit_store_addr(t, emit_image_null_addr(t, null,
          LLVMBuildAdd(t->b, base, emit_image_texel_off(t, in, desc, 4, NULL, NULL), ""), true));
       LLVMValueRef p = LLVMBuildIntToPtr(t->b, addr, t->ptr, "");
       emit_atomic_at(t, in, p, 3, is_swap);
       /* An atomic on a null image returns 0. */
       LLVMValueRef old = ssa_get(t, in->def.index, 0);
-      if (old && t->ok) {
-         LLVMValueRef null = LLVMBuildICmp(t->b, LLVMIntEQ, base,
-                                           LLVMConstInt(LLVMTypeOf(base), 0, false), "");
+      if (old && null && t->ok) {
          ssa_set(t, in->def.index, 0,
                  LLVMBuildSelect(t->b, null, LLVMConstNull(LLVMTypeOf(old)), old, "imgatom"));
       }
@@ -4841,6 +4846,22 @@ emit_image_typeless_format(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRe
    return LLVMBuildLoad2(t->b, t->i32, LLVMBuildIntToPtr(t->b, ent, t->ptr, ""), "imgfmt");
 }
 
+/* A typeless access through a null descriptor: the format-aware callee is
+ * steered to a private texel -- zeroed for a load, never read for a store -- at
+ * its origin, in a format of known size, since the descriptor's own format
+ * word holds none. */
+static void
+emit_image_typeless_null(struct vp_tr *t, LLVMValueRef null, LLVMValueRef *addr,
+                         LLVMValueRef c[3], LLVMValueRef *fmt, bool write)
+{
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   *addr = emit_image_null_addr(t, null, *addr, write);
+   for (unsigned i = 0; i < 3; i++)
+      c[i] = LLVMBuildSelect(t->b, null, zero, c[i], "");
+   *fmt = LLVMBuildSelect(t->b, null,
+                          LLVMConstInt(t->i32, VX_TEX_FORMAT_A8R8G8B8, false), *fmt, "");
+}
+
 /* A load from an image whose format the shader does not know -- an input
  * attachment, or a storage image read without a format. gfx_image_load_sw sizes
  * and decodes the texel by the view's VX texel format: four lanes, floats or the
@@ -4858,6 +4879,7 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    const bool sparse = img_is_sparse_load(in);
    LLVMValueRef desc = intr_src(t, in, 0);
    LLVMValueRef addr = emit_desc_base(t, in, desc, false, "imgbase");
+   LLVMValueRef null = emit_image_null(t, in, addr);
    if (dim == GLSL_SAMPLER_DIM_MS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
       LLVMValueRef sample = LLVMBuildZExt(t->b, ssa_get(t, in->src[2].ssa->index, 0),
                                           t->i64, "");
@@ -4878,6 +4900,8 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
       emit_image_texel_off(t, in, desc, 0, c, sparse ? &resident : NULL), "");
    if (sparse)
       addr = emit_image_load_addr(t, addr, resident);
+   if (null)
+      emit_image_typeless_null(t, null, &addr, c, &fmt, false);
    if (t->iptr != t->i64)
       addr = LLVMBuildTrunc(t->b, addr, t->iptr, "");
 
@@ -4895,7 +4919,11 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    for (unsigned k = 0; k < ncomp && k < 4; k++) {
       LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, k, false) };
       LLVMValueRef p = LLVMBuildGEP2(t->b, LLVMArrayType(t->i32, 4), out, idx, 2, "");
-      ssa_set(t, in->def.index, k, LLVMBuildLoad2(t->b, t->i32, p, "texel"));
+      LLVMValueRef v = LLVMBuildLoad2(t->b, t->i32, p, "texel");
+      /* A null descriptor reads 0 in every lane, alpha included. */
+      if (null)
+         v = LLVMBuildSelect(t->b, null, zero, v, "");
+      ssa_set(t, in->def.index, k, v);
    }
    if (sparse)
       emit_image_residency(t, in, resident);
@@ -5090,18 +5118,30 @@ entry_texel_slot(struct vp_tr *t, const char *name, bool zero)
    return slot;
 }
 
-/* The address an access through a null image descriptor (robustness2
- * nullDescriptor: no base) takes instead of its texel's: a load reads a zeroed
- * texel, a store or an atomic lands in a private word nothing reads. */
+/* Whether a storage image access goes through a null descriptor (robustness2
+ * nullDescriptor), whose base lavapipe clears: NULL when the access cannot
+ * (lavapipe marks only those that may ACCESS_MAY_BE_NULL). */
 static LLVMValueRef
-emit_image_null_addr(struct vp_tr *t, LLVMValueRef base, LLVMValueRef addr, bool write)
+emit_image_null(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef base)
 {
+   if (!(nir_intrinsic_access(in) & ACCESS_MAY_BE_NULL))
+      return NULL;
+   return LLVMBuildICmp(t->b, LLVMIntEQ, base, LLVMConstInt(LLVMTypeOf(base), 0, false),
+                        "imgnull");
+}
+
+/* The address an access through a null image descriptor takes instead of its
+ * texel's: a load reads a zeroed texel, a store or an atomic lands in a private
+ * word nothing reads. */
+static LLVMValueRef
+emit_image_null_addr(struct vp_tr *t, LLVMValueRef null, LLVMValueRef addr, bool write)
+{
+   if (!null)
+      return addr;
    LLVMValueRef *slot = write ? &t->null_sink : &t->zero_texel;
    if (!*slot)
       *slot = entry_texel_slot(t, write ? "null_sink" : "zero_texel", !write);
    LLVMValueRef saddr = LLVMBuildPtrToInt(t->b, *slot, LLVMTypeOf(addr), "");
-   LLVMValueRef null = LLVMBuildICmp(t->b, LLVMIntEQ, base,
-                                     LLVMConstInt(LLVMTypeOf(base), 0, false), "imgnull");
    return LLVMBuildSelect(t->b, null, saddr, addr, write ? "img_waddr" : "img_raddr");
 }
 
@@ -5134,6 +5174,7 @@ emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
    LLVMValueRef desc = intr_src(t, in, 0);
    LLVMValueRef addr = emit_desc_base(t, in, desc, true, "imgbase");
+   LLVMValueRef null = emit_image_null(t, in, addr);
    if (dim == GLSL_SAMPLER_DIM_MS) {
       LLVMValueRef sample = LLVMBuildZExt(t->b, ssa_get(t, in->src[2].ssa->index, 0),
                                           t->i64, "");
@@ -5150,6 +5191,8 @@ emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    LLVMValueRef c[3];
    img_texel_coords(t, in, &c[0], &c[1], &c[2]);
    addr = LLVMBuildAdd(t->b, addr, emit_image_texel_off(t, in, desc, 0, c, NULL), "");
+   if (null)
+      emit_image_typeless_null(t, null, &addr, c, &fmt, true);
    if (t->iptr != t->i64)
       addr = LLVMBuildTrunc(t->b, addr, t->iptr, "");
    LLVMValueRef lanes = tex_i32_scratch(t);
