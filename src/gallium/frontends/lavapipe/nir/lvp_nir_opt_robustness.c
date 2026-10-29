@@ -49,6 +49,24 @@ pass(nir_builder *b, nir_intrinsic_instr *instr, void *data)
       mark(instr, rs->storage_buffers, rs->null_storage_buffer_descriptor);
       break;
 
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_sparse_load:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_bindless_image_size:
+   case nir_intrinsic_bindless_image_samples:
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_sparse_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_samples:
+      if (state->device->vk.enabled_features.nullDescriptor)
+         nir_intrinsic_set_access(instr, nir_intrinsic_access(instr) | ACCESS_MAY_BE_NULL);
+      break;
+
    default:
       break;
    }

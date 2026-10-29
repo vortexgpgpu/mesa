@@ -30,6 +30,23 @@
 #include "util/u_inlines.h"
 #include "lp_texture.h"
 
+/* A null texture or image descriptor: the null handle's functions over cleared
+ * data, so no field of the view the slot held before -- its base, extent or
+ * residency -- outlives it. */
+static void
+lvp_desc_null_texture(struct lvp_device *device, struct lp_descriptor *desc)
+{
+   desc->texture = (struct lp_jit_texture){0};
+   desc->functions = device->null_texture_handle->functions;
+}
+
+static void
+lvp_desc_null_image(struct lvp_device *device, struct lp_descriptor *desc)
+{
+   desc->image = (struct lp_jit_image){0};
+   desc->functions = device->null_image_handle->functions;
+}
+
 static bool
 binding_has_immutable_samplers(const VkDescriptorSetLayoutBinding *binding)
 {
@@ -508,8 +525,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
                }
             } else {
                for (unsigned k = 0; k < bind_layout->stride; k++) {
-                  desc[didx + k].functions = device->null_texture_handle->functions;
-                  desc[didx + k].texture.sampler_index = 0;
+                  lvp_desc_null_texture(device, &desc[didx + k]);
                }
             }
          }
@@ -529,8 +545,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
                }
             } else {
                for (unsigned k = 0; k < bind_layout->stride; k++) {
-                  desc[didx + k].functions = device->null_texture_handle->functions;
-                  desc[didx + k].texture.sampler_index = 0;
+                  lvp_desc_null_texture(device, &desc[didx + k]);
                }
             }
          }
@@ -550,7 +565,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
                }
             } else {
                for (unsigned k = 0; k < bind_layout->stride; k++)
-                  desc[didx + k].functions = device->null_image_handle->functions;
+                  lvp_desc_null_image(device, &desc[didx + k]);
             }
          }
          break;
@@ -564,8 +579,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
                lp_jit_texture_from_pipe(&desc[j].texture, bview->sv);
                desc[j].functions = bview->texture_handle->functions;
             } else {
-               desc[j].functions = device->null_texture_handle->functions;
-               desc[j].texture.sampler_index = 0;
+               lvp_desc_null_texture(device, &desc[j]);
             }
          }
          break;
@@ -579,7 +593,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
                lp_jit_image_from_pipe(&desc[j].image, &bview->iv);
                desc[j].functions = bview->image_handle->functions;
             } else {
-               desc[j].functions = device->null_image_handle->functions;
+               lvp_desc_null_image(device, &desc[j]);
             }
          }
          break;
@@ -814,8 +828,7 @@ lvp_descriptor_set_update_with_template(VkDevice _device, VkDescriptorSet descri
                }
             } else {
                for (unsigned k = 0; k < bind_layout->stride; k++) {
-                  desc[idx + k].functions = device->null_texture_handle->functions;
-                  desc[idx + k].texture.sampler_index = 0;
+                  lvp_desc_null_texture(device, &desc[idx + k]);
                }
             }
             break;
@@ -831,8 +844,7 @@ lvp_descriptor_set_update_with_template(VkDevice _device, VkDescriptorSet descri
                }
             } else {
                for (unsigned k = 0; k < bind_layout->stride; k++) {
-                  desc[idx + k].functions = device->null_texture_handle->functions;
-                  desc[idx + k].texture.sampler_index = 0;
+                  lvp_desc_null_texture(device, &desc[idx + k]);
                }
             }
             break;
@@ -849,7 +861,7 @@ lvp_descriptor_set_update_with_template(VkDevice _device, VkDescriptorSet descri
                }
             } else {
                for (unsigned k = 0; k < bind_layout->stride; k++)
-                  desc[idx + k].functions = device->null_image_handle->functions;
+                  lvp_desc_null_image(device, &desc[idx + k]);
             }
             break;
          }
@@ -861,8 +873,7 @@ lvp_descriptor_set_update_with_template(VkDevice _device, VkDescriptorSet descri
                lp_jit_texture_from_pipe(&desc[idx].texture, bview->sv);
                desc[idx].functions = bview->texture_handle->functions;
             } else {
-               desc[j].functions = device->null_texture_handle->functions;
-               desc[j].texture.sampler_index = 0;
+               lvp_desc_null_texture(device, &desc[idx]);
             }
             break;
          }
@@ -874,7 +885,7 @@ lvp_descriptor_set_update_with_template(VkDevice _device, VkDescriptorSet descri
                lp_jit_image_from_pipe(&desc[idx].image, &bview->iv);
                desc[idx].functions = bview->image_handle->functions;
             } else {
-               desc[idx].functions = device->null_image_handle->functions;
+               lvp_desc_null_image(device, &desc[idx]);
             }
             break;
          }
@@ -1033,8 +1044,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorEXT(
          unsigned plane_count = size / sizeof(struct lp_descriptor);
 
          for (unsigned p = 0; p < plane_count; p++) {
-            desc[p].functions = device->null_texture_handle->functions;
-            desc[p].texture.sampler_index = 0;
+            lvp_desc_null_texture(device, &desc[p]);
          }
       }
 
@@ -1055,8 +1065,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorEXT(
          unsigned plane_count = size / sizeof(struct lp_descriptor);
 
          for (unsigned p = 0; p < plane_count; p++) {
-            desc[p].functions = device->null_texture_handle->functions;
-            desc[p].texture.sampler_index = 0;
+            lvp_desc_null_texture(device, &desc[p]);
          }
       }
       break;
@@ -1078,7 +1087,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorEXT(
          unsigned plane_count = size / sizeof(struct lp_descriptor);
 
          for (unsigned p = 0; p < plane_count; p++)
-            desc[p].functions = device->null_image_handle->functions;
+            lvp_desc_null_image(device, &desc[p]);
       }
       break;
    }
@@ -1089,8 +1098,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorEXT(
          lp_jit_texture_buffer_from_bda(&desc->texture, (void*)(uintptr_t)bda->address, bda->range, pformat);
          desc->functions = get_texture_handle_bda(device, bda->address, bda->range, pformat).functions;
       } else {
-         desc->functions = device->null_texture_handle->functions;
-         desc->texture.sampler_index = 0;
+         lvp_desc_null_texture(device, desc);
       }
       break;
    }
@@ -1101,7 +1109,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorEXT(
          lp_jit_image_buffer_from_bda(&desc->image, (void *)(uintptr_t)bda->address, bda->range, pformat);
          desc->functions = get_image_handle_bda(device, bda->address, bda->range, pformat).functions;
       } else {
-         desc->functions = device->null_image_handle->functions;
+         lvp_desc_null_image(device, desc);
       }
       break;
    }

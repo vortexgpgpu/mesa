@@ -4056,8 +4056,17 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
                         LLVMBuildIntToPtr(t->b, a, t->ptr, ""), "img_samples"),
          t->i32, "");
       LLVMValueRef one = LLVMConstInt(t->i32, 1, false);
-      ssa_set(t, in->def.index, 0,
-              LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntUGT, ns, one, ""), ns, one, ""));
+      LLVMValueRef n = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntUGT, ns, one, ""),
+                                       ns, one, "");
+      /* A null descriptor, its base cleared, has no samples. */
+      if (nir_intrinsic_access(in) & ACCESS_MAY_BE_NULL) {
+         LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64,
+            LLVMBuildIntToPtr(t->b, desc, t->ptr, ""), "imgbase");
+         n = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, base,
+                                                 LLVMConstInt(t->i64, 0, false), ""),
+                             LLVMConstInt(t->i32, 0, false), n, "samples");
+      }
+      ssa_set(t, in->def.index, 0, n);
       break;
    }
    /* imageSize: the extent lavapipe recorded in the descriptor's lp_jit_image --
