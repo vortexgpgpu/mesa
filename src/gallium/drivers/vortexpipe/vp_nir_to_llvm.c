@@ -317,7 +317,7 @@ struct vp_tr {
    unsigned       tex_stage;
    /* Bindless ops through a separate sampler reach their state at
     * pairs[k] of the descriptor table's VP_DESC_SLOT_TEXPAIR entry. */
-   struct vp_tex_pair tex_pairs[VP_MAX_TEX_PAIRS];
+   struct vp_tex_pair *tex_pairs;
    int            num_tex_pairs;
    struct vp_tex_partner tex_partners[VP_MAX_TEX_PARTNERS];
    int            num_tex_partners;
@@ -11422,9 +11422,9 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       t.fs_bindless_tex = stages < 0;
       t.num_tex_stages = stages > 0 ? (unsigned)stages : 0u;
    }
-   t.num_tex_pairs = vp_nir_tex_pairs(nir, t.tex_pairs, VP_MAX_TEX_PAIRS);
+   t.num_tex_pairs = vp_nir_tex_pairs(nir, &t.tex_pairs);
    if (t.num_tex_pairs < 0) {
-      mesa_logw("vortexpipe: more than %u (texture, sampler) pairs", VP_MAX_TEX_PAIRS);
+      mesa_logw("vortexpipe: out of memory for the (texture, sampler) pairs");
       VP_FAIL(&t);
    }
    t.num_tex_partners = vp_nir_tex_partners(nir, t.tex_partners, VP_MAX_TEX_PARTNERS);
@@ -12146,6 +12146,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    LLVMDisposeBuilder(t.b);
    LLVMDisposeModule(t.mod);
    LLVMContextDispose(t.ctx);
+   free(t.tex_pairs);
    return ok;
 }
 
@@ -12424,9 +12425,11 @@ vp_nir_tex_handle_blobs(struct nir_shader *nir)
 }
 
 int
-vp_nir_tex_pairs(struct nir_shader *nir, struct vp_tex_pair *out, unsigned cap)
+vp_nir_tex_pairs(struct nir_shader *nir, struct vp_tex_pair **out)
 {
-   unsigned n = 0;
+   struct vp_tex_pair *pairs = NULL;
+   unsigned n = 0, cap = 0;
+   *out = NULL;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(blk, impl) {
          nir_foreach_instr(instr, blk) {
@@ -12437,16 +12440,24 @@ vp_nir_tex_pairs(struct nir_shader *nir, struct vp_tex_pair *out, unsigned cap)
                 (p.smp_cbuf == p.tex_cbuf && p.smp_off == p.tex_off))
                continue;
             unsigned k = 0;
-            while (k < n && memcmp(&out[k], &p, sizeof p))
+            while (k < n && memcmp(&pairs[k], &p, sizeof p))
                k++;
-            if (k == n) {
-               if (n == cap)
+            if (k < n)
+               continue;
+            if (n == cap) {
+               cap = cap ? cap * 2 : 8;
+               struct vp_tex_pair *grown = realloc(pairs, cap * sizeof *pairs);
+               if (!grown) {
+                  free(pairs);
                   return -1;
-               out[n++] = p;
+               }
+               pairs = grown;
             }
+            pairs[n++] = p;
          }
       }
    }
+   *out = pairs;
    return (int)n;
 }
 

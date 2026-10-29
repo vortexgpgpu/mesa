@@ -230,7 +230,7 @@ vp_create_compute_state(struct pipe_context *pipe,
       const int cs_partners = vp_nir_tex_partners(cs_nir, cso->tex_partners,
                                                   VP_MAX_TEX_PARTNERS);
       cso->num_tex_partners = cs_partners > 0 ? (unsigned)cs_partners : 0u;
-      const int cs_pairs = vp_nir_tex_pairs(cs_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
+      const int cs_pairs = vp_nir_tex_pairs(cs_nir, &cso->tex_pairs);
       cso->num_tex_pairs = cs_pairs > 0 ? (unsigned)cs_pairs : 0u;
       cso->tex_handle_blobs = vp_nir_tex_handle_blobs(cs_nir);
       cso->uses_addr_table  = vp_nir_uses_addr_table(cs_nir);
@@ -284,6 +284,7 @@ vp_delete_compute_state(struct pipe_context *pipe, void *p)
    vp_cso_evict_module(cso);
    vp->lp_delete_compute_state(pipe, cso->lp_cso);
    vp_free_blob(cso->vxbin);
+   free(cso->tex_pairs);
    FREE(cso);
 }
 
@@ -1035,7 +1036,7 @@ vp_create_vs_state(struct pipe_context *pipe,
       const int vs_partners = vp_nir_tex_partners(vs_nir, cso->tex_partners,
                                                   VP_MAX_TEX_PARTNERS);
       cso->num_tex_partners = vs_partners > 0 ? (unsigned)vs_partners : 0u;
-      const int vs_pairs = vp_nir_tex_pairs(vs_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
+      const int vs_pairs = vp_nir_tex_pairs(vs_nir, &cso->tex_pairs);
       cso->num_tex_pairs = vs_pairs > 0 ? (unsigned)vs_pairs : 0u;
       cso->tex_handle_blobs = vp_nir_tex_handle_blobs(vs_nir);
       vp_vs_scan_inputs(vs_nir, cso->vs_input_comps);
@@ -1140,6 +1141,7 @@ vp_delete_vs_state(struct pipe_context *pipe, void *p)
    for (unsigned i = 0; i < cso->num_vs_variants; i++)
       vp_free_blob(cso->vs_variants[i].vxbin);
    ralloc_free(cso->vs_nir);
+   free(cso->tex_pairs);
    FREE(cso);
 }
 
@@ -1215,7 +1217,7 @@ vp_create_gs_state(struct pipe_context *pipe, const struct pipe_shader_state *st
       cso->uses_addr_table = vp_nir_uses_addr_table(gs_nir);
       const int partners = vp_nir_tex_partners(gs_nir, cso->tex_partners, VP_MAX_TEX_PARTNERS);
       cso->num_tex_partners = partners > 0 ? (unsigned)partners : 0u;
-      const int pairs = vp_nir_tex_pairs(gs_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
+      const int pairs = vp_nir_tex_pairs(gs_nir, &cso->tex_pairs);
       cso->num_tex_pairs = pairs > 0 ? (unsigned)pairs : 0u;
       cso->tex_handle_blobs = vp_nir_tex_handle_blobs(gs_nir);
       /* The kernel's variants are translated again from it (vp_gs_variant). */
@@ -1270,6 +1272,7 @@ vp_delete_gs_state(struct pipe_context *pipe, void *p)
       }
    }
    ralloc_free(cso->gs_nir);
+   free(cso->tex_pairs);
    FREE(cso);
 }
 
@@ -1341,7 +1344,7 @@ vp_create_ts_state(struct pipe_context *pipe, const struct pipe_shader_state *st
       cso->uses_addr_table = vp_nir_uses_addr_table(ts_nir);
       const int partners = vp_nir_tex_partners(ts_nir, cso->tex_partners, VP_MAX_TEX_PARTNERS);
       cso->num_tex_partners = partners > 0 ? (unsigned)partners : 0u;
-      const int pairs = vp_nir_tex_pairs(ts_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS);
+      const int pairs = vp_nir_tex_pairs(ts_nir, &cso->tex_pairs);
       cso->num_tex_pairs = pairs > 0 ? (unsigned)pairs : 0u;
       cso->tex_handle_blobs = vp_nir_tex_handle_blobs(ts_nir);
       char *ir = NULL;
@@ -1413,6 +1416,7 @@ vp_delete_tcs_state(struct pipe_context *pipe, void *p)
    vp_cso_evict_module(cso);
    vp->lp_delete_tcs_state(pipe, cso->lp_cso);
    vp_free_blob(cso->vxbin);
+   free(cso->tex_pairs);
    FREE(cso);
 }
 
@@ -1426,6 +1430,7 @@ vp_delete_tes_state(struct pipe_context *pipe, void *p)
    vp_cso_evict_module(cso);
    vp->lp_delete_tes_state(pipe, cso->lp_cso);
    vp_free_blob(cso->vxbin);
+   free(cso->tex_pairs);
    FREE(cso);
 }
 
@@ -1823,7 +1828,7 @@ vp_create_fs_state(struct pipe_context *pipe,
       /* Only a bindless FS reads pair entries; a staged one takes its sampler
        * state from the stage's own sampler descriptor. */
       const int fs_pairs = cso->fs_bindless_tex
-         ? vp_nir_tex_pairs(cso->fs_nir, cso->tex_pairs, VP_MAX_TEX_PAIRS) : 0;
+         ? vp_nir_tex_pairs(cso->fs_nir, &cso->tex_pairs) : 0;
       const int fs_partners = cso->fs_bindless_tex
          ? vp_nir_tex_partners(cso->fs_nir, cso->tex_partners, VP_MAX_TEX_PARTNERS) : 0;
       cso->num_tex_partners = fs_partners > 0 ? (unsigned)fs_partners : 0u;
@@ -1876,6 +1881,7 @@ vp_delete_fs_state(struct pipe_context *pipe, void *p)
    vp->lp_delete_fs_state(pipe, cso->lp_cso);
    if (cso->fs_nir)
       ralloc_free(cso->fs_nir);
+   free(cso->tex_pairs);
    FREE(cso);
 }
 

@@ -598,7 +598,7 @@ struct vp_cso {
    /* Every stage: the (texture, separate sampler) pairs its bindless ops
     * sample (vp_nir_tex_pairs, in the translator's order); the draw or
     * dispatch builds one sampler descriptor per pair. */
-   struct vp_tex_pair tex_pairs[VP_MAX_TEX_PAIRS];
+   struct vp_tex_pair *tex_pairs;
    unsigned num_tex_pairs;
    /* The descriptor blobs its texture handles come from (vp_nir_tex_handle_blobs),
     * whose slot sidebands a draw or dispatch uploads. */

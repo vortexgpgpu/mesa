@@ -576,14 +576,13 @@ struct vp_tex_pair {
    unsigned tex_cbuf, tex_off;
    unsigned smp_cbuf, smp_off;
 };
-#define VP_MAX_TEX_PAIRS 16
 
 /* The distinct pairs the shader samples through a separate sampler, in
- * first-use order, up to `cap`; returns how many, or -1 past `cap`. An op with a
- * descriptor indexed at run time has no pair: it samples through a partner
- * (vp_nir_tex_partners) or, for a combined descriptor, through that descriptor's
- * own sampler state. */
-int vp_nir_tex_pairs(struct nir_shader *nir, struct vp_tex_pair *out, unsigned cap);
+ * first-use order, in *out (malloc'd, NULL for none; the caller frees it);
+ * returns how many, or -1 when out of memory. An op with a descriptor indexed
+ * at run time has no pair: it samples through a partner (vp_nir_tex_partners)
+ * or, for a combined descriptor, through that descriptor's own sampler state. */
+int vp_nir_tex_pairs(struct nir_shader *nir, struct vp_tex_pair **out);
 
 /* The constant-buffer indices (descriptor blobs) the shader's texture handles
  * come from, as a mask: the blobs whose slot sideband its ops read. */
