@@ -1041,6 +1041,9 @@ static void emit_store_mesh_chan(struct lp_build_nir_soa_context *bld,
    } else
       attrib_index_val = lp_build_const_int32(gallivm, location + const_index);
    LLVMValueRef exec_mask = mask_vec(bld);
+   /* A boolean output (gl_CullPrimitiveEXT) is stored as a 32-bit word. */
+   if (bit_size == 1)
+      chan_val = LLVMBuildSExt(builder, chan_val, bld->uint_bld.vec_type, "");
    if (bit_size == 64) {
       LLVMValueRef split_vals[2];
       LLVMValueRef swizzle_index_val2 = lp_build_const_int32(gallivm, swizzle + 1);
