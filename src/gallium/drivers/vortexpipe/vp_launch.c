@@ -1198,8 +1198,9 @@ done:
 }
 
 /* The view a null descriptor stands for: one A8R8G8B8 texel of zeros, so every
- * sample of it reads (0, 0, 0, 0) as robustness2 requires. `zero_dev` is the
- * device address of VP_NULL_TEXEL_BYTES zeroed bytes. */
+ * sample of it reads (0, 0, 0, 0) as robustness2 requires, and no levels, so a
+ * size or level query of it answers 0. `zero_dev` is the device address of
+ * VP_NULL_TEXEL_BYTES zeroed bytes. */
 #define VP_NULL_TEXEL_BYTES 16u
 
 static void
@@ -1210,7 +1211,6 @@ vp_null_texstate(gfx_sw_texstate_t *e, uint64_t zero_dev)
    e->format = VX_TEX_FORMAT_A8R8G8B8;
    e->width  = 1;
    e->height = 1;
-   e->levels = 1;
 }
 
 bool

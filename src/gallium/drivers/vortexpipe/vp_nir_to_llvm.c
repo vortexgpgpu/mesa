@@ -5997,8 +5997,15 @@ emit_tex_size(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef lod_int)
       dims[layer_c] = LLVMBuildSelect(t->b,
          LLVMBuildICmp(t->b, LLVMIntULT, dl, one, ""), one, dl, "dl");
    }
+   /* A null view has no levels (vp_null_texstate), and no size. */
+   LLVMValueRef off_l = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, levels), false);
+   LLVMValueRef levels = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &off_l, 1, ""), "tlevels");
+   LLVMValueRef null = LLVMBuildICmp(t->b, LLVMIntEQ, levels,
+                                     LLVMConstInt(t->i32, 0, false), "tnull");
    for (unsigned c = 0; c < tex->def.num_components && c < 3; c++)
-      ssa_set(t, tex->def.index, c, dims[c]);
+      ssa_set(t, tex->def.index, c,
+              LLVMBuildSelect(t->b, null, LLVMConstInt(t->i32, 0, false), dims[c], ""));
 }
 
 /* Write a sampled vec4 to the def, applying the view's component swizzle. `chan`
