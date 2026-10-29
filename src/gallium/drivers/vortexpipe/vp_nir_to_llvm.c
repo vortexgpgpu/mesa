@@ -7294,6 +7294,7 @@ emit_tex(struct vp_tr *t, nir_tex_instr *tex)
    if (!handle ||
        (!t->is_fs &&
         tex->op != nir_texop_txl && tex->op != nir_texop_txf &&
+        tex->op != nir_texop_txf_ms &&
         tex->op != nir_texop_txs && tex->op != nir_texop_tg4 &&
         tex->op != nir_texop_query_levels && tex->op != nir_texop_texture_samples)) {
       mesa_logw("vortexpipe: vp_nir_to_llvm: texture op %d outside a fragment "
