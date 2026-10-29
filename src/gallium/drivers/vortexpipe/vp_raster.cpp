@@ -128,7 +128,8 @@ vp_log2u(uint32_t n)
 /* The resident SW-sampler descriptor for one texture view under one sampler.
  * Descriptor-only filter bits (the shader reads them; they never reach the HW
  * TEX_FILTER DCR): mag tap (bit0, from tex->filter), min tap (bit3), mip-linear
- * (bit1), mip-enable (bit2), extended format (bit5) and tiled (bit10). An
+ * (bit1), mip-enable (bit2), extended format (bit5), tiled (bit10) and 3D
+ * (bit11). An
  * extended-format sampler routes to the SW sampler, which decodes the formats the
  * FF unit has neither a decoder nor a texel stride for, and so does a sparse
  * texture's, which only the SW sampler addresses in its tiles. The mip-0 integer dims address any
@@ -162,6 +163,7 @@ vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev, const struct vp_tex_pa
       | (tex->mip_enable ? GFX_SW_TEX_FILTER_MIP_ENABLE : 0u)
       | (ts->format > (uint32_t)VX_TEX_FORMAT_FF_MAX ? GFX_SW_TEX_FILTER_EXT_FORMAT : 0u)
       | (tex->sparse.bitmap ? GFX_SW_TEX_FILTER_TILED : 0u)
+      | (tex->is_3d ? GFX_SW_TEX_FILTER_3D : 0u)
       | (tex->reduction << VX_TEX_FILTER_REDUCTION_SHIFT)
       | (tex->unnormalized ? GFX_SW_TEX_FILTER_UNNORM : 0u)
       | (tex->seamless ? GFX_SW_TEX_FILTER_SEAMLESS : 0u);
