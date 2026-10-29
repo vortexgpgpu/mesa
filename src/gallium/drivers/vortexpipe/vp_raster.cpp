@@ -1003,6 +1003,7 @@ struct vp_stage_bufs {
    vx_buffer_h res_bufs[VP_MAX_DESCS];       /* borrowed from the screen */
    uint8_t    *desc_stage[GFX_FS_DESC_SLOTS];
    vx_buffer_h pair_buf;
+   void       *pair_stage;
    vx_buffer_h partner_buf;
    void       *partner_stage;
 };
@@ -1020,6 +1021,7 @@ vp_stage_bufs_release(struct vp_stage_bufs *sb)
    for (uint8_t *st : sb->desc_stage)
       free(st);
    if (sb->pair_buf) vx_buffer_release(sb->pair_buf);
+   free(sb->pair_stage);
    if (sb->partner_buf) vx_buffer_release(sb->partner_buf);
    free(sb->partner_stage);
 }
@@ -1071,14 +1073,9 @@ vp_stage_table_build(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
    if (c && !vp_tex_partners_upload(dev, q, &c->partners, &sb->partner_buf,
                                     &sb->partner_stage, &table[VP_DESC_SLOT_PARTNER]))
       return false;
-   if (c && c->num_pairs) {
-      const uint32_t pbytes = c->num_pairs * (uint32_t)sizeof(gfx_sw_texstate_t);
-      VP_STAGE_CHECK(vx_buffer_create(dev, pbytes, 0, &sb->pair_buf), "vx_buffer_create(tex pairs)");
-      VP_STAGE_CHECK(vx_buffer_address(sb->pair_buf, &table[VP_DESC_SLOT_TEXPAIR]),
-                     "vx_buffer_address(tex pairs)");
-      VP_STAGE_CHECK(vx_enqueue_write(q, sb->pair_buf, 0, c->pairs, pbytes, 0, NULL, NULL),
-                     "vx_enqueue_write(tex pairs)");
-   }
+   if (c && !vp_tex_pairs_upload(dev, q, c->pairs, c->num_pairs, &sb->pair_buf,
+                                 &sb->pair_stage, &table[VP_DESC_SLOT_TEXPAIR]))
+      return false;
    for (uint32_t i = 0; c && i < GFX_FS_DESC_SLOTS; i++) {
       if (!c->data[i] || !c->size[i])
          continue;
@@ -1615,6 +1612,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    vx_buffer_h fs_heap_bufs[GFX_FS_DESC_SLOTS] = { NULL };  /* per-set bindless texture heap */
    void *fs_heap_stage[GFX_FS_DESC_SLOTS] = { NULL };     /* and its host staging */
    vx_buffer_h fs_pair_buf = NULL;                          /* separate texture/sampler pairs */
+   void *fs_pair_stage = NULL;
    vx_buffer_h fs_partner_buf = NULL;                       /* texture partner tables */
    void *fs_partner_stage = NULL;
    /* The same set for the vertex and geometry stages (vp_stage_table_build). */
@@ -1957,14 +1955,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                                                &fs_partner_stage,
                                                &fs_desc_table[VP_DESC_SLOT_PARTNER]))
          goto done;
-      if (fs_consts && fs_consts->num_pairs) {
-         const uint32_t pbytes = fs_consts->num_pairs * (uint32_t)sizeof(gfx_sw_texstate_t);
-         VP_CHECK(vx_buffer_create(dev, pbytes, 0, &fs_pair_buf), "vx_buffer_create(fs tex pairs)");
-         VP_CHECK(vx_buffer_address(fs_pair_buf, &fs_desc_table[VP_DESC_SLOT_TEXPAIR]),
-                  "vx_buffer_address(fs tex pairs)");
-         VP_CHECK(vx_enqueue_write(q, fs_pair_buf, 0, fs_consts->pairs, pbytes, 0, NULL, NULL),
-                  "vx_enqueue_write(fs tex pairs)");
-      }
+      if (fs_consts && !vp_tex_pairs_upload(dev, q, fs_consts->pairs, fs_consts->num_pairs,
+                                            &fs_pair_buf, &fs_pair_stage,
+                                            &fs_desc_table[VP_DESC_SLOT_TEXPAIR]))
+         goto done;
       for (uint32_t i = 0; fs_consts && i < GFX_FS_DESC_SLOTS; i++) {
          if (!fs_consts->data[i] || !fs_consts->size[i])
             continue;
@@ -3327,6 +3321,7 @@ done:
    for (void *h : fs_heap_stage)
       free(h);
    if (fs_pair_buf) vx_buffer_release(fs_pair_buf);
+   free(fs_pair_stage);
    if (fs_partner_buf) vx_buffer_release(fs_partner_buf);
    free(fs_partner_stage);
    vp_stage_bufs_release(&vs_bufs);

@@ -1312,6 +1312,39 @@ done:
    return false;
 }
 
+bool
+vp_tex_pairs_upload(vx_device_h dev, vx_queue_h q, const gfx_sw_texstate_t *pairs,
+                    uint32_t num, vx_buffer_h *buf, void **stage, uint64_t *dev_out)
+{
+   *buf = NULL;
+   *stage = NULL;
+   *dev_out = 0;
+   if (!num)
+      return true;
+   /* The null view's zero texel follows the entries. */
+   const uint32_t ent_bytes = num * (uint32_t)sizeof(gfx_sw_texstate_t);
+   const uint32_t bytes = ent_bytes + VP_NULL_TEXEL_BYTES;
+   gfx_sw_texstate_t *s = calloc(1, bytes);
+   if (!s) {
+      mesa_loge("vortexpipe: launch: texture pair entries OOM");
+      return false;
+   }
+   *stage = s;
+   uint64_t dev_addr = 0;
+   VP_CHECK(vx_buffer_create(dev, bytes, 0, buf), "vx_buffer_create(tex pairs)");
+   VP_CHECK(vx_buffer_address(*buf, &dev_addr), "vx_buffer_address(tex pairs)");
+   memcpy(s, pairs, ent_bytes);
+   for (uint32_t k = 0; k < num; k++)
+      if (!s[k].base)
+         vp_null_texstate(&s[k], dev_addr + ent_bytes);
+   VP_CHECK(vx_enqueue_write(q, *buf, 0, s, bytes, 0, NULL, NULL),
+            "vx_enqueue_write(tex pairs)");
+   *dev_out = dev_addr;
+   return true;
+done:
+   return false;
+}
+
 void
 vp_tex_partners_free(struct vp_tex_partners *p)
 {
@@ -1410,6 +1443,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
    void *hstages[GFX_FS_DESC_SLOTS] = { NULL };      /* and its host staging */
    vx_buffer_h tbuf = NULL;                          /* constant-buffer table */
    vx_buffer_h pbuf = NULL;                          /* separate texture/sampler pairs */
+   void *pstage = NULL;
    vx_buffer_h xbuf = NULL;                          /* texture partner tables */
    void *xstage = NULL;
    struct vp_bda bda = { 0 };                        /* BDA translation table */
@@ -1595,14 +1629,9 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       VP_CHECK(vx_enqueue_write(q, cbufs[i], 0, stages[i], cb->size[i], 0, NULL, NULL),
                "vx_enqueue_write(constant buffer)");
    }
-   if (cb->num_pairs) {
-      const uint32_t bytes = cb->num_pairs * (uint32_t)sizeof(gfx_sw_texstate_t);
-      VP_CHECK(vx_buffer_create(dev, bytes, 0, &pbuf), "vx_buffer_create(tex pairs)");
-      VP_CHECK(vx_buffer_address(pbuf, &cbuf_table[VP_DESC_SLOT_TEXPAIR]),
-               "vx_buffer_address(tex pairs)");
-      VP_CHECK(vx_enqueue_write(q, pbuf, 0, cb->pairs, bytes, 0, NULL, NULL),
-               "vx_enqueue_write(tex pairs)");
-   }
+   if (!vp_tex_pairs_upload(dev, q, cb->pairs, cb->num_pairs, &pbuf, &pstage,
+                            &cbuf_table[VP_DESC_SLOT_TEXPAIR]))
+      goto done;
    if (!vp_tex_partners_upload(dev, q, &cb->partners, &xbuf, &xstage,
                                &cbuf_table[VP_DESC_SLOT_PARTNER]))
       goto done;
@@ -1782,6 +1811,7 @@ done:
    }
    if (tbuf) vx_buffer_release(tbuf);
    if (pbuf) vx_buffer_release(pbuf);
+   free(pstage);
    if (xbuf) vx_buffer_release(xbuf);
    free(xstage);
    /* kbuf aliases *kernel_io and stays resident; the caller releases it. */

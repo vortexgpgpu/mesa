@@ -4422,7 +4422,8 @@ vp_texstate_from_descs(struct pipe_context *pipe, struct vp_context *vp,
  * each built from its texture's descriptor and its sampler's, read from the
  * bound blobs `data`/`size` (by constant-buffer index). A pair whose descriptors
  * lie outside their blobs or name no recorded view gets an all-zero entry, which
- * samples zeros. False when a texture cannot be carried. */
+ * the upload makes the null view (vp_tex_pairs_upload). False when a texture
+ * cannot be carried. */
 static bool
 vp_build_tex_pairs(struct pipe_context *pipe, struct vp_context *vp,
                    const struct vp_tex_pair *pairs, unsigned num_pairs,

@@ -86,6 +86,14 @@ bool vp_tex_partners_upload(vx_device_h dev, vx_queue_h q, const struct vp_tex_p
                             vx_buffer_h *buf, void **stage, uint64_t *dir_dev);
 void vp_tex_partners_free(struct vp_tex_partners *p);
 
+/* Upload a shader's `num` (texture, separate sampler) pair entries
+ * (VP_DESC_SLOT_TEXPAIR); *dev_out is their device address, 0 without pairs.
+ * An entry that names no view (base 0) samples the null view. *buf and the host
+ * staging *stage outlive the queue's finish; the caller releases and frees
+ * them. */
+bool vp_tex_pairs_upload(vx_device_h dev, vx_queue_h q, const gfx_sw_texstate_t *pairs,
+                         uint32_t num, vx_buffer_h *buf, void **stage, uint64_t *dev_out);
+
 /* A dispatch's constant buffers by lavapipe index: push constants at 0,
  * descriptor set N's blob (an array of struct lp_descriptor) at N+1; NULL/0
  * when unbound. heap[i] holds the bindless SW-sampler descriptors of blob i's
