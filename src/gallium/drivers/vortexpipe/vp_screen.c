@@ -2005,13 +2005,17 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 
    /* Tell the lavapipe frontend to leave Vulkan ray queries intact for
     * vortexpipe to lower (vp_nir_lower_ray_tracing_to_rtu) in the stages the
-    * device runs -- compute, vertex, fragment and the ray-tracing stages of
-    * the pipelines it traces -- and to hand it a software-walked copy of
-    * each such shader for the llvmpipe fallback. The other stages run on
-    * llvmpipe only and keep lavapipe's walk. */
+    * device runs -- compute, vertex, tessellation, geometry, fragment and the
+    * ray-tracing stages of the pipelines it traces -- and to hand it a
+    * software-walked copy of each such shader for the llvmpipe fallback. A stage the device
+    * runs cannot keep lavapipe's walk: the draw hands it the acceleration
+    * structure in the RTU's layout, not the one the walk reads. The other
+    * stages run on llvmpipe only and keep the walk. */
    if (vps->has_rtu)
       ((struct pipe_caps *)&screen->caps)->driver_ray_query_stages =
          BITFIELD_BIT(MESA_SHADER_COMPUTE) | BITFIELD_BIT(MESA_SHADER_VERTEX) |
+         BITFIELD_BIT(MESA_SHADER_TESS_CTRL) | BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
+         BITFIELD_BIT(MESA_SHADER_GEOMETRY) |
          BITFIELD_BIT(MESA_SHADER_FRAGMENT) | BITFIELD_BIT(MESA_SHADER_RAYGEN) |
          BITFIELD_BIT(MESA_SHADER_ANY_HIT) | BITFIELD_BIT(MESA_SHADER_CLOSEST_HIT) |
          BITFIELD_BIT(MESA_SHADER_MISS) | BITFIELD_BIT(MESA_SHADER_INTERSECTION) |

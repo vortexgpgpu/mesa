@@ -1184,9 +1184,24 @@ vp_create_gs_state(struct pipe_context *pipe, const struct pipe_shader_state *st
       vp_scan_descriptors(nir, cso->descs, &cso->num_descs);
       cso->typeless_indexed = vp_nir_typeless_indexed(nir);
       cso->indexed_cbufs = vp_nir_indexed_image_cbufs(nir);
+      cso->rtu_refused = vp_screen_take_rtu_refusal(pipe->screen, nir, &cso->rtu_refusal);
+      if (cso->rtu_refused) {
+         mesa_logw("vortexpipe: geometry shader holds RTU traces the device cannot run "
+                   "(%s); its draws run on llvmpipe", vp_cpu_reason_name[cso->rtu_refusal]);
+         ralloc_free(gs_nir);
+         gs_nir = NULL;
+      }
    }
 
-   cso->lp_cso = vp->lp_create_gs_state(pipe, state);
+   struct pipe_shader_state lp_state = *state;
+   if (state->fallback_nir) {
+      vp_screen_finalize_fallback(pipe->screen, state->fallback_nir);
+      lp_state.ir.nir = state->fallback_nir;
+      lp_state.fallback_nir = NULL;
+   }
+   cso->lp_cso = vp->lp_create_gs_state(pipe, &lp_state);
+   if (state->fallback_nir)
+      ralloc_free(state->ir.nir);
 
    if (gs_nir) {
       vp_gs_lower(gs_nir);
@@ -1290,10 +1305,26 @@ vp_create_ts_state(struct pipe_context *pipe, const struct pipe_shader_state *st
       vp_scan_descriptors(nir, cso->descs, &cso->num_descs);
       cso->typeless_indexed = vp_nir_typeless_indexed(nir);
       cso->indexed_cbufs = vp_nir_indexed_image_cbufs(nir);
+      cso->rtu_refused = vp_screen_take_rtu_refusal(pipe->screen, nir, &cso->rtu_refusal);
+      if (cso->rtu_refused) {
+         mesa_logw("vortexpipe: %s holds RTU traces the device cannot run (%s); its draws "
+                   "run on llvmpipe", ctrl ? "TCS" : "TES",
+                   vp_cpu_reason_name[cso->rtu_refusal]);
+         ralloc_free(ts_nir);
+         ts_nir = NULL;
+      }
    }
 
-   cso->lp_cso = ctrl ? vp->lp_create_tcs_state(pipe, state)
-                      : vp->lp_create_tes_state(pipe, state);
+   struct pipe_shader_state lp_state = *state;
+   if (state->fallback_nir) {
+      vp_screen_finalize_fallback(pipe->screen, state->fallback_nir);
+      lp_state.ir.nir = state->fallback_nir;
+      lp_state.fallback_nir = NULL;
+   }
+   cso->lp_cso = ctrl ? vp->lp_create_tcs_state(pipe, &lp_state)
+                      : vp->lp_create_tes_state(pipe, &lp_state);
+   if (state->fallback_nir)
+      ralloc_free(state->ir.nir);
 
    if (ts_nir) {
       vp_ts_opt(ts_nir);
@@ -6072,7 +6103,7 @@ static bool
 vp_gs_draw_ok(const struct vp_context *vp, const struct vp_vs_layout *vl, struct vp_cso *gs,
               const struct pipe_draw_info *info, enum mesa_prim mode, enum vp_cpu_reason *why)
 {
-   *why = VP_CPU_GS;
+   *why = gs->rtu_refused ? (enum vp_cpu_reason)gs->rtu_refusal : VP_CPU_GS;
    if (!gs->gs_ok || !gs->vxbin || !vp_gs_variant_make(gs, info))
       return false;
    const struct vp_gs_info *gi = vp_gs_draw_info(gs, info);
@@ -6119,7 +6150,9 @@ vp_ts_draw_ok(struct pipe_screen *screen, const struct vp_context *vp, const str
               const struct vp_cso *tcs, const struct vp_cso *tes, enum vp_cpu_reason *why)
 {
    const struct vp_screen *vps = vp_reg_get(screen);
-   *why = VP_CPU_TESS;
+   *why = tcs && tcs->rtu_refused ? (enum vp_cpu_reason)tcs->rtu_refusal
+        : tes && tes->rtu_refused ? (enum vp_cpu_reason)tes->rtu_refusal
+        : VP_CPU_TESS;
    if (!tcs || !tes || !tcs->ts_ok || !tes->ts_ok || !tcs->vxbin || !tes->vxbin)
       return false;
    const struct vp_tcs_info *ci = &tcs->tcs_info;
