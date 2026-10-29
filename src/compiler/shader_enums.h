@@ -1172,6 +1172,15 @@ enum gl_access_qualifier
     * atomic on a 32-bit device) lowers it to a read-modify-write atomic.
     */
    ACCESS_ATOMIC = (1 << 17),
+
+   /**
+    * The access may go through a null descriptor (VK_EXT_robustness2
+    * nullDescriptor), which reads as zero and drops writes. Together with
+    * ACCESS_IN_BOUNDS, the access is in bounds unless its descriptor is null:
+    * a backend still has to catch that, by testing for a null descriptor or
+    * by keeping the bounds check, which a null descriptor's zero size fails.
+    */
+   ACCESS_MAY_BE_NULL = (1 << 18),
 };
 
 /**

@@ -4022,6 +4022,16 @@ visit_store_var(struct lp_build_nir_soa_context *bld,
                   indir_index, src);
 }
 
+/* Whether a buffer access needs no bounds check. One the frontend knows in
+ * bounds unless its descriptor is null (ACCESS_MAY_BE_NULL) keeps the check,
+ * which also catches a null descriptor, of size zero. */
+static bool
+access_in_bounds(const nir_intrinsic_instr *instr)
+{
+   const enum gl_access_qualifier access = nir_intrinsic_access(instr);
+   return (access & (ACCESS_IN_BOUNDS | ACCESS_MAY_BE_NULL)) == ACCESS_IN_BOUNDS;
+}
+
 static void
 visit_load_ubo(struct lp_build_nir_soa_context *bld,
                nir_intrinsic_instr *instr,
@@ -4033,7 +4043,7 @@ visit_load_ubo(struct lp_build_nir_soa_context *bld,
    LLVMValueRef index = get_src(bld, &instr->src[0], 0);
    LLVMValueRef offset = get_src(bld, &instr->src[1], 0);
 
-   bool in_bounds = nir_intrinsic_access(instr) & ACCESS_IN_BOUNDS;
+   bool in_bounds = access_in_bounds(instr);
    if (!lp_exec_mask_is_nz(bld))
       in_bounds = false;
 
@@ -4115,7 +4125,7 @@ visit_load_ssbo(struct lp_build_nir_soa_context *bld,
 
    LLVMValueRef offset = get_src(bld, &instr->src[1], 0);
 
-   bool in_bounds = nir_intrinsic_access(instr) & ACCESS_IN_BOUNDS;
+   bool in_bounds = access_in_bounds(instr);
    if (!lp_exec_mask_is_nz(bld))
       in_bounds = false;
 
@@ -4140,7 +4150,7 @@ visit_store_ssbo(struct lp_build_nir_soa_context *bld,
    int nc = nir_src_num_components(instr->src[0]);
    int bitsize = nir_src_bit_size(instr->src[0]);
 
-   bool in_bounds = nir_intrinsic_access(instr) & ACCESS_IN_BOUNDS;
+   bool in_bounds = access_in_bounds(instr);
    if (!lp_exec_mask_is_nz(bld))
       in_bounds = false;
 
@@ -4177,7 +4187,7 @@ visit_ssbo_atomic(struct lp_build_nir_soa_context *bld,
    if (instr->intrinsic == nir_intrinsic_ssbo_atomic_swap)
       val2 = get_src(bld, &instr->src[3], 0);
 
-   bool in_bounds = nir_intrinsic_access(instr) & ACCESS_IN_BOUNDS;
+   bool in_bounds = access_in_bounds(instr);
    if (bld->exec_mask.has_mask && !nir_src_is_const(instr->src[1]))
       in_bounds = false;
 

@@ -1296,8 +1296,11 @@ create_shader_object(struct lvp_device *device, const VkShaderCreateInfoEXT *pCr
    shader->layout = lvp_pipeline_layout_create(device, &pci, pAllocator);
    shader->push_constant_size = shader->layout->push_constant_size;
 
-   if (pCreateInfo->codeType == VK_SHADER_CODE_TYPE_SPIRV_EXT)
-      lvp_shader_lower(device, nir, shader->layout, NULL);
+   if (pCreateInfo->codeType == VK_SHADER_CODE_TYPE_SPIRV_EXT) {
+      struct vk_pipeline_robustness_state robustness;
+      vk_pipeline_robustness_state_fill(&device->vk, &robustness, NULL, pCreateInfo->pNext);
+      lvp_shader_lower(device, nir, shader->layout, &robustness);
+   }
 
    lvp_shader_init(shader, nir);
 

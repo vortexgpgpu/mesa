@@ -1201,7 +1201,9 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
 
       /* VK_EXT_robustness2 */
       .robustStorageBufferAccessSizeAlignment = 1,
-      .robustUniformBufferAccessSizeAlignment = 1,
+      /* A uniform buffer's descriptor counts its size in dwords
+       * (lp_jit_buffer_from_pipe_const), so its range ends on one. */
+      .robustUniformBufferAccessSizeAlignment = 4,
 
       /* VK_EXT_mesh_shader */
       .maxTaskWorkGroupTotalCount = 4194304,

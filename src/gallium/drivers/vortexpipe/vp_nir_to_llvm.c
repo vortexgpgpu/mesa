@@ -1663,6 +1663,63 @@ emit_store_addr(struct vp_tr *t, LLVMValueRef addr)
    return LLVMBuildSelect(t->b, ok, addr, sink, "store_addr");
 }
 
+static LLVMValueRef entry_texel_slot(struct vp_tr *t, const char *name, bool zero);
+
+/* What a buffer access through the descriptor at `desc` is checked against:
+ * NULL when nothing -- lavapipe marks it ACCESS_IN_BOUNDS, the pipeline asking
+ * for no robustness, and no descriptor can be null. Otherwise the buffer's size
+ * from its lp_jit_buffer.num_elements, 0 for a null descriptor: in bytes
+ * (`unit`-byte elements) for an access left unmarked, which is bounds-checked,
+ * and as stored for one in bounds unless its descriptor is null
+ * (*null_only: ACCESS_IN_BOUNDS with ACCESS_MAY_BE_NULL), which only has to
+ * miss a null descriptor. */
+static LLVMValueRef
+emit_buf_limit(struct vp_tr *t, const nir_intrinsic_instr *in, LLVMValueRef desc,
+               unsigned unit, bool *null_only)
+{
+   const enum gl_access_qualifier access = nir_intrinsic_access(in);
+   *null_only = (access & ACCESS_IN_BOUNDS) && (access & ACCESS_MAY_BE_NULL);
+   if ((access & ACCESS_IN_BOUNDS) && !*null_only)
+      return NULL;
+   LLVMValueRef np = LLVMBuildIntToPtr(t->b,
+      LLVMBuildAdd(t->b, desc, LLVMConstInt(LLVMTypeOf(desc),
+                                            offsetof(struct lp_jit_buffer, num_elements),
+                                            false), ""),
+      t->ptr, "");
+   LLVMValueRef n = LLVMBuildZExt(t->b, LLVMBuildLoad2(t->b, t->i32, np, "bufelems"),
+                                  t->i64, "");
+   if (*null_only)
+      return n;
+   return LLVMBuildMul(t->b, n, LLVMConstInt(t->i64, unit, false), "buflimit");
+}
+
+/* Whether the `bytes` at byte `off` lie inside a buffer of `limit` bytes, or,
+ * for a null-only check, whether the buffer is there at all. */
+static LLVMValueRef
+emit_buf_in_bounds(struct vp_tr *t, LLVMValueRef limit, bool null_only, LLVMValueRef off,
+                   unsigned bytes)
+{
+   if (null_only)
+      return LLVMBuildICmp(t->b, LLVMIntNE, limit, LLVMConstInt(t->i64, 0, false), "bufnn");
+   LLVMValueRef end = LLVMBuildAdd(t->b, off, LLVMConstInt(t->i64, bytes, false), "");
+   return LLVMBuildICmp(t->b, LLVMIntULE, end, limit, "bufinb");
+}
+
+/* The address a robust access at `addr` uses: its own inside the buffer, else
+ * a zeroed private slot for a load, or one nothing reads for a store or an
+ * atomic, so an access past the end reads zero and writes nothing. */
+static LLVMValueRef
+emit_buf_guard(struct vp_tr *t, LLVMValueRef inb, LLVMValueRef addr, bool write)
+{
+   if (!inb)
+      return addr;
+   LLVMValueRef *slot = write ? &t->null_sink : &t->zero_texel;
+   if (!*slot)
+      *slot = entry_texel_slot(t, write ? "null_sink" : "zero_texel", !write);
+   LLVMValueRef saddr = LLVMBuildPtrToInt(t->b, *slot, LLVMTypeOf(addr), "");
+   return LLVMBuildSelect(t->b, inb, addr, saddr, write ? "buf_waddr" : "buf_raddr");
+}
+
 static void
 emit_alu(struct vp_tr *t, nir_alu_instr *alu)
 {
@@ -3281,7 +3338,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
     * fields rewritten from host to Vortex device addresses. */
    case nir_intrinsic_load_ssbo:
    case nir_intrinsic_load_ubo: {
-      LLVMValueRef base;
+      LLVMValueRef base, limit = NULL;
+      bool null_only = false;
       if (in->intrinsic == nir_intrinsic_load_ubo &&
           nir_src_is_const(in->src[0])) {
          /* Constant-buffer index form: base = cbuf[index] read directly. Push
@@ -3313,11 +3371,15 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
           * data base is the descriptor's lp_jit_buffer.ptr (its first 8 bytes),
           * which vp_launch relocates host->device before upload. */
          base = emit_desc_base(t, in, intr_src(t, in, 0), false, "ssbobase");
+         limit = emit_buf_limit(t, in, intr_src(t, in, 0),
+                                in->intrinsic == nir_intrinsic_load_ubo ? 4u : 1u, &null_only);
       }
       LLVMValueRef off  = LLVMBuildZExt(t->b, intr_src(t, in, 1),
                                         t->i64, "");
       LLVMValueRef addr = LLVMBuildAdd(t->b, base, off, "");
       if (vp_is_atomic64_access(t, in, in->def.bit_size, in->def.num_components)) {
+         addr = emit_buf_guard(t, limit ? emit_buf_in_bounds(t, limit, null_only, off, 8) : NULL,
+                               addr, false);
          ssa_set(t, in->def.index, 0, emit_atomic64_access(t, addr, NULL));
          break;
       }
@@ -3325,6 +3387,10 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       for (unsigned c = 0; c < in->def.num_components; c++) {
          LLVMValueRef a = LLVMBuildAdd(t->b, addr,
             LLVMConstInt(t->i64, c * esz, false), "");
+         if (limit)
+            a = emit_buf_guard(t, emit_buf_in_bounds(t, limit, null_only,
+               LLVMBuildAdd(t->b, off, LLVMConstInt(t->i64, c * esz, false), ""), esz),
+               a, false);
          LLVMValueRef p = LLVMBuildIntToPtr(t->b, a, t->ptr, "");
          ssa_set(t, in->def.index, c, vp_load_mem(t, in->def.bit_size, p, "buf"));
       }
@@ -3347,18 +3413,22 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
        * pointer is its first 8 bytes (see load_ssbo above). A constant
        * operand 1 is a raw shader-buffer slot: its data base is
        * arg[VP_ARG_SSBO_BASE + slot] directly (see load_ssbo). */
-      LLVMValueRef base;
+      LLVMValueRef base, limit = NULL;
+      bool null_only = false;
       if (nir_src_is_const(in->src[1])) {
          unsigned slot = (unsigned)nir_src_as_uint(in->src[1]);
          base = emit_raw_ssbo_base(t, slot);
       } else {
          base = emit_desc_base(t, in, intr_src(t, in, 1), true, "ssbobase");
+         limit = emit_buf_limit(t, in, intr_src(t, in, 1), 1u, &null_only);
       }
       LLVMValueRef off  = LLVMBuildZExt(t->b, intr_src(t, in, 2),
                                         t->i64, "");
       LLVMValueRef addr = emit_store_addr(t, LLVMBuildAdd(t->b, base, off, ""));
       if (vp_is_atomic64_access(t, in, nir_src_bit_size(in->src[0]),
                                 nir_src_num_components(in->src[0]))) {
+         addr = emit_buf_guard(t, limit ? emit_buf_in_bounds(t, limit, null_only, off, 8) : NULL,
+                               addr, true);
          emit_atomic64_access(t, addr, ssa_get(t, in->src[0].ssa->index, 0));
          break;
       }
@@ -3370,6 +3440,10 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          LLVMValueRef v = ssa_get(t, in->src[0].ssa->index, c);
          LLVMValueRef a = LLVMBuildAdd(t->b, addr,
             LLVMConstInt(t->i64, c * esz, false), "");
+         if (limit)
+            a = emit_buf_guard(t, emit_buf_in_bounds(t, limit, null_only,
+               LLVMBuildAdd(t->b, off, LLVMConstInt(t->i64, c * esz, false), ""), esz),
+               a, true);
          if (v)
             LLVMBuildStore(t->b, vp_store_mem_val(t, nir_src_bit_size(in->src[0]), v),
                            LLVMBuildIntToPtr(t->b, a, t->ptr, ""));
@@ -3387,8 +3461,19 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       /* A suppressed fragment may not touch memory, and an atomic is a write
        * like any other -- steer it to the sink exactly as store_ssbo is. */
       LLVMValueRef addr = emit_store_addr(t, LLVMBuildAdd(t->b, base, off, ""));
-      LLVMValueRef p    = LLVMBuildIntToPtr(t->b, addr, t->ptr, "");
+      bool null_only;
+      LLVMValueRef limit = emit_buf_limit(t, in, intr_src(t, in, 0), 1u, &null_only);
+      LLVMValueRef inb = limit ? emit_buf_in_bounds(t, limit, null_only, off,
+                                                    in->def.bit_size / 8u)
+                               : NULL;
+      LLVMValueRef p    = LLVMBuildIntToPtr(t->b, emit_buf_guard(t, inb, addr, true),
+                                            t->ptr, "");
       emit_atomic_at(t, in, p, 2, in->intrinsic == nir_intrinsic_ssbo_atomic_swap);
+      /* Past the end an atomic returns zero, not what the sink held. */
+      LLVMValueRef r = inb ? ssa_get(t, in->def.index, 0) : NULL;
+      if (r)
+         ssa_set(t, in->def.index, 0,
+                 LLVMBuildSelect(t->b, inb, r, LLVMConstNull(LLVMTypeOf(r)), "atomres"));
       break;
    }
    /* Raw global-address atomics: src[0] is the device address; data follows
@@ -4989,6 +5074,7 @@ entry_texel_slot(struct vp_tr *t, const char *name, bool zero)
       LLVMPositionBuilderAtEnd(t->b, t->entry);
    LLVMTypeRef ty = LLVMArrayType(t->i32, 4);
    LLVMValueRef slot = LLVMBuildAlloca(t->b, ty, name);
+   LLVMSetAlignment(slot, 16);
    if (zero)
       LLVMBuildStore(t->b, LLVMConstNull(ty), slot);
    LLVMPositionBuilderAtEnd(t->b, cur);
