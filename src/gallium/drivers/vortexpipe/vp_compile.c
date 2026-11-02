@@ -615,7 +615,7 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
    /* Cache lookup. The key covers the IR and every input that shapes the
     * toolchain invocation; VP_CACHE_VERSION is bumped whenever the command
     * built below changes in a way the listed inputs do not capture. */
-   enum { VP_CACHE_VERSION = 3 };
+   enum { VP_CACHE_VERSION = 4 };
    char cache_path[640];
    bool cache_enabled = !getenv("VORTEXPIPE_NO_CACHE");
    cache_path[0] = '\0';
@@ -676,6 +676,7 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
     * the kernel (compiled from the SSOT C++ headers, so the divergent OM merge is
     * processed by the Vortex divergence pass over the whole kernel; --gc-sections
     * drops unused entry points). VX_types.h is the generated copy under $bd/sw. */
+   char gfx_flags[768] = "";
    char gfx_seg[1024] = "";
    char stage_seg[1024] = "";
    /* The stage kernel whose shader body the IR is, from the Vortex tree. */
@@ -695,10 +696,11 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
          const size_t n = strlen(srcs);
          snprintf(srcs + n, sizeof srcs - n, "%s%s/sw/gfx/gfx_tess_abi.cpp", n ? " " : "", vh);
       }
-      snprintf(gfx_seg, sizeof gfx_seg,
+      snprintf(gfx_flags, sizeof gfx_flags,
          "-std=c++17 -DNDEBUG -D__VORTEX__ -DGFX_SW_DIVERGENCE_OK "
-         "-I%s/sw/gfx -I%s/sw/common -I%s/third_party -I%s/sw %s",
-         vh, vh, vh, bd, srcs);
+         "-I%s/sw/gfx -I%s/sw/common -I%s/third_party -I%s/sw",
+         vh, vh, vh, bd);
+      snprintf(gfx_seg, sizeof gfx_seg, "%s %s", gfx_flags, srcs);
    }
 
    /* compile + link the IR into a Vortex KMU kernel ELF */
@@ -734,10 +736,40 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
             "-Wno-unused-command-line-argument -Wno-override-module "
             "-O3 -mcmodel=medany -fdata-sections -ffunction-sections "
             "-fstack-size-section";
-      if (asprintf(&cmd,
+      /* The typeless image helpers (gfx_image_abi.cpp) join the kernel's IR
+       * rather than its link, so they inline: as calls, every texel access
+       * pays the frame of a helper that decodes any format. The helpers keep
+       * their own target features, so only the code inlined into the kernel
+       * gives up x31. */
+      char p_merged[256];
+      const char *p_kernel = p_ll;
+      if ((link & VP_LINK_GFX_SW) && strstr(llvm_ir, "@gfx_image_")) {
+         snprintf(p_merged, sizeof p_merged, "%s/kernel.bc", dir);
+         p_kernel = p_merged;
+         if (asprintf(&cmd,
+               "%s/llvm-vortex/bin/clang --target=%s --sysroot=%s/%s/%s "
+               "--gcc-toolchain=%s/%s -march=%s -mabi=%s %s %s -emit-llvm "
+               "-c %s/sw/gfx/gfx_image_abi.cpp -o %s/image_abi.bc 2>%s/clang.log && "
+               "%s/llvm-vortex/bin/llvm-link --only-needed --internalize "
+               "%s %s/image_abi.bc -o %s 2>>%s/clang.log",
+               td, target, td, gnu_dir, target, td, gnu_dir, march, mabi,
+               dev_flags, gfx_flags, vh, dir, dir,
+               td, p_ll, dir, p_merged, dir) < 0) {
+            cmd = NULL;
+            ok = false;
+         }
+         if (ok && system(cmd) != 0) {
+            mesa_loge("vortexpipe: linking the image helpers into the kernel failed "
+                      "(kept %s/clang.log)", dir);
+            ok = false;
+         }
+         free(cmd);
+         cmd = NULL;
+      }
+      if (ok && asprintf(&cmd,
             "%s/llvm-vortex/bin/clang --target=%s -march=%s -mabi=%s %s "
-            "-ffixed-x31 -c %s -o %s 2>%s/clang.log",
-            td, target, march, mabi, dev_flags, p_ll, p_obj, dir) < 0) {
+            "-ffixed-x31 -c %s -o %s 2>>%s/clang.log",
+            td, target, march, mabi, dev_flags, p_kernel, p_obj, dir) < 0) {
          cmd = NULL;
          ok = false;
       }
