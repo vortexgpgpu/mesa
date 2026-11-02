@@ -34,6 +34,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <elf.h>
 #include <sys/stat.h>
 
 #include "vp_private.h"   /* vp_dbg */
@@ -76,6 +77,361 @@ read_blob(const char *path, size_t *out_size)
    if (buf)
       *out_size = (size_t)sz;
    return buf;
+}
+
+/* ---- per-thread stack need -------------------------------------------- *
+ *
+ * Each hardware thread owns a fixed 1 << VX_MEM_STACK_LOG2_SIZE stack, and
+ * nothing at run time stops a frame from growing past it into the neighbouring
+ * thread's stack, where the two silently corrupt each other (a saved return
+ * address overwritten with the neighbour's data sends the thread into the
+ * weeds). So the linked kernel's deepest call chain is measured here and a
+ * kernel that cannot fit is refused at compile time.
+ *
+ * Frames come from the .stack_sizes section -fstack-size-section emits for the
+ * code compiled here; the prebuilt libraries (libc, compiler-rt, libvortex2)
+ * have none, and their small frames are read from the prologue's sp
+ * adjustment. Calls are the direct jal / c.jal / c.j / auipc+jalr ones; a
+ * jump that links nothing is a tail call, which frees its caller's frame
+ * first. An indirect call and recursion add nothing, so the result is the
+ * need along the deepest direct chain -- a kernel past the stack on that
+ * chain certainly overflows. */
+
+struct vp_elf_fn {
+   uint64_t addr, size, off;   /* off: file offset of the code */
+   uint64_t frame, need;
+   unsigned first_edge, num_edges;
+   uint8_t  walk;              /* 0 unvisited, 1 on the current chain, 2 done */
+};
+
+struct vp_elf_edge {
+   unsigned from, to;
+   bool tail;
+};
+
+static uint64_t
+vp_rd(const uint8_t *p, unsigned bytes)
+{
+   uint64_t v = 0;
+   for (unsigned i = 0; i < bytes; i++)
+      v |= (uint64_t)p[i] << (8 * i);
+   return v;
+}
+
+static int
+vp_fn_cmp(const void *a, const void *b)
+{
+   const struct vp_elf_fn *x = a, *y = b;
+   return x->addr < y->addr ? -1 : x->addr > y->addr;
+}
+
+static int
+vp_edge_cmp(const void *a, const void *b)
+{
+   const struct vp_elf_edge *x = a, *y = b;
+   return x->from != y->from ? (x->from < y->from ? -1 : 1)
+                             : (x->to < y->to ? -1 : x->to > y->to);
+}
+
+/* The function starting exactly at `addr`, or -1. */
+static int
+vp_fn_at(const struct vp_elf_fn *fns, unsigned n, uint64_t addr)
+{
+   unsigned lo = 0, hi = n;
+   while (lo < hi) {
+      const unsigned mid = (lo + hi) / 2;
+      if (fns[mid].addr < addr)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   return lo < n && fns[lo].addr == addr ? (int)lo : -1;
+}
+
+/* The sp adjustment of a prologue: addi sp,sp,-N or c.addi16sp sp,-N among
+ * the first instructions. */
+static uint64_t
+vp_prologue_frame(const uint8_t *code, uint64_t size)
+{
+   for (uint64_t pc = 0, n = 0; pc + 2 <= size && n < 4; n++) {
+      const uint32_t h = (uint32_t)vp_rd(code + pc, 2);
+      if ((h & 3) != 3) {
+         if ((h & 0xef83) == 0x6101) {
+            int32_t imm = ((h >> 12) & 1) << 9 | ((h >> 6) & 1) << 4 |
+                          ((h >> 5) & 1) << 6 | ((h >> 3) & 3) << 7 |
+                          ((h >> 2) & 1) << 5;
+            if (imm & 0x200)
+               imm -= 0x400;
+            return imm < 0 ? (uint64_t)-imm : 0;
+         }
+         pc += 2;
+         continue;
+      }
+      if (pc + 4 > size)
+         break;
+      const uint32_t w = (uint32_t)vp_rd(code + pc, 4);
+      if ((w & 0x000fffff) == 0x00010113) {
+         const int32_t imm = (int32_t)w >> 20;
+         return imm < 0 ? (uint64_t)-imm : 0;
+      }
+      pc += 4;
+   }
+   return 0;
+}
+
+static uint64_t
+vp_fn_need(struct vp_elf_fn *fns, const struct vp_elf_edge *edges, unsigned f)
+{
+   struct vp_elf_fn *fn = &fns[f];
+   if (fn->walk == 2)
+      return fn->need;
+   fn->walk = 1;
+   uint64_t deepest = 0, deepest_tail = 0;
+   for (unsigned e = fn->first_edge; e < fn->first_edge + fn->num_edges; e++) {
+      const unsigned c = edges[e].to;
+      if (fns[c].walk == 1)
+         continue;
+      const uint64_t need = vp_fn_need(fns, edges, c);
+      uint64_t *d = edges[e].tail ? &deepest_tail : &deepest;
+      if (need > *d)
+         *d = need;
+   }
+   const uint64_t called = fn->frame + deepest;
+   fn->need = called > deepest_tail ? called : deepest_tail;
+   fn->walk = 2;
+   return fn->need;
+}
+
+struct vp_elf_sec {
+   uint32_t name, type, link;
+   uint64_t flags, addr, off, size;
+};
+
+static bool
+vp_elf_sec_get(const uint8_t *elf, size_t size, bool is64, unsigned i,
+               struct vp_elf_sec *s)
+{
+   uint64_t shoff, shentsize;
+   if (is64) {
+      Elf64_Ehdr eh;
+      memcpy(&eh, elf, sizeof eh);
+      shoff = eh.e_shoff;
+      shentsize = eh.e_shentsize;
+   } else {
+      Elf32_Ehdr eh;
+      memcpy(&eh, elf, sizeof eh);
+      shoff = eh.e_shoff;
+      shentsize = eh.e_shentsize;
+   }
+   const uint64_t at = shoff + i * shentsize;
+   if (is64) {
+      Elf64_Shdr sh;
+      if (shentsize < sizeof sh || at + sizeof sh > size)
+         return false;
+      memcpy(&sh, elf + at, sizeof sh);
+      *s = (struct vp_elf_sec){ sh.sh_name, sh.sh_type, sh.sh_link, sh.sh_flags,
+                                sh.sh_addr, sh.sh_offset, sh.sh_size };
+   } else {
+      Elf32_Shdr sh;
+      if (shentsize < sizeof sh || at + sizeof sh > size)
+         return false;
+      memcpy(&sh, elf + at, sizeof sh);
+      *s = (struct vp_elf_sec){ sh.sh_name, sh.sh_type, sh.sh_link, sh.sh_flags,
+                                sh.sh_addr, sh.sh_offset, sh.sh_size };
+   }
+   return s->type == SHT_NOBITS || s->off + s->size <= size;
+}
+
+/* Bytes of stack kernel_main's deepest direct call chain needs; 0 when the
+ * ELF cannot be read. */
+static uint64_t
+vp_kernel_stack_need(const char *elf_path, bool is64)
+{
+   size_t size = 0;
+   uint8_t *elf = read_blob(elf_path, &size);
+   const size_t ehsize = is64 ? sizeof(Elf64_Ehdr) : sizeof(Elf32_Ehdr);
+   if (!elf || size < ehsize || memcmp(elf, ELFMAG, SELFMAG) ||
+       elf[EI_CLASS] != (is64 ? ELFCLASS64 : ELFCLASS32)) {
+      free(elf);
+      return 0;
+   }
+   unsigned shnum, shstrndx;
+   if (is64) {
+      Elf64_Ehdr eh;
+      memcpy(&eh, elf, sizeof eh);
+      shnum = eh.e_shnum;
+      shstrndx = eh.e_shstrndx;
+   } else {
+      Elf32_Ehdr eh;
+      memcpy(&eh, elf, sizeof eh);
+      shnum = eh.e_shnum;
+      shstrndx = eh.e_shstrndx;
+   }
+
+   struct vp_elf_sec names = {0}, sec, symtab = {0}, sizes = {0};
+   struct vp_elf_sec *secs = calloc(shnum ? shnum : 1, sizeof *secs);
+   bool ok = secs && vp_elf_sec_get(elf, size, is64, shstrndx, &names);
+   for (unsigned i = 0; ok && i < shnum; i++) {
+      ok = vp_elf_sec_get(elf, size, is64, i, &sec);
+      secs[i] = sec;
+      if (ok && sec.type == SHT_SYMTAB)
+         symtab = sec;
+      if (ok && sec.name < names.size &&
+          !strcmp((const char *)elf + names.off + sec.name, ".stack_sizes"))
+         sizes = sec;
+   }
+   ok = ok && symtab.type == SHT_SYMTAB && symtab.link < shnum;
+
+   /* Functions, by address; an alias (kernel_main and its __vx_kentry_ twin)
+    * is one function. */
+   const unsigned symsz = is64 ? sizeof(Elf64_Sym) : sizeof(Elf32_Sym);
+   const unsigned nsyms = ok ? (unsigned)(symtab.size / symsz) : 0;
+   struct vp_elf_fn *fns = calloc(nsyms ? nsyms : 1, sizeof *fns);
+   unsigned nfns = 0;
+   uint64_t entry = 0;
+   bool have_entry = false;
+   const struct vp_elf_sec strtab = ok ? secs[symtab.link] : (struct vp_elf_sec){0};
+   for (unsigned i = 0; ok && fns && i < nsyms; i++) {
+      uint64_t value, sz;
+      unsigned type, shndx, name;
+      const uint8_t *p = elf + symtab.off + (uint64_t)i * symsz;
+      if (is64) {
+         Elf64_Sym sym;
+         memcpy(&sym, p, sizeof sym);
+         value = sym.st_value; sz = sym.st_size; name = sym.st_name;
+         type = ELF64_ST_TYPE(sym.st_info); shndx = sym.st_shndx;
+      } else {
+         Elf32_Sym sym;
+         memcpy(&sym, p, sizeof sym);
+         value = sym.st_value; sz = sym.st_size; name = sym.st_name;
+         type = ELF32_ST_TYPE(sym.st_info); shndx = sym.st_shndx;
+      }
+      if (type != STT_FUNC || !sz || shndx == SHN_UNDEF || shndx >= shnum ||
+          !(secs[shndx].flags & SHF_EXECINSTR) || secs[shndx].type == SHT_NOBITS ||
+          value < secs[shndx].addr || value + sz > secs[shndx].addr + secs[shndx].size)
+         continue;
+      if (name < strtab.size &&
+          !strcmp((const char *)elf + strtab.off + name, "kernel_main")) {
+         entry = value;
+         have_entry = true;
+      }
+      fns[nfns++] = (struct vp_elf_fn){
+         .addr = value, .size = sz,
+         .off = secs[shndx].off + (value - secs[shndx].addr),
+      };
+   }
+   uint64_t need = 0;
+   if (fns && have_entry) {
+      qsort(fns, nfns, sizeof *fns, vp_fn_cmp);
+      unsigned n = 0;
+      for (unsigned i = 0; i < nfns; i++) {
+         if (n && fns[n - 1].addr == fns[i].addr)
+            continue;
+         fns[n++] = fns[i];
+      }
+      nfns = n;
+
+      for (unsigned i = 0; i < nfns; i++)
+         fns[i].frame = vp_prologue_frame(elf + fns[i].off, fns[i].size);
+      const unsigned asz = is64 ? 8 : 4;
+      for (uint64_t at = sizes.off, end = sizes.off + sizes.size; sizes.size && at + asz < end;) {
+         const uint64_t addr = vp_rd(elf + at, asz);
+         at += asz;
+         uint64_t frame = 0;
+         for (unsigned shift = 0; at < end && shift < 64; shift += 7) {
+            const uint8_t b = elf[at++];
+            frame |= (uint64_t)(b & 0x7f) << shift;
+            if (!(b & 0x80))
+               break;
+         }
+         const int f = vp_fn_at(fns, nfns, addr);
+         if (f >= 0)
+            fns[f].frame = frame;
+      }
+
+      /* Direct calls. A jump that stays inside its function is a branch. */
+      unsigned nedges = 0, cap = 64;
+      struct vp_elf_edge *edges = malloc(cap * sizeof *edges);
+      for (unsigned f = 0; edges && f < nfns; f++) {
+         const uint8_t *code = elf + fns[f].off;
+         int auipc_rd = -1;
+         uint64_t auipc_val = 0;
+         for (uint64_t pc = 0; pc + 2 <= fns[f].size;) {
+            const uint64_t addr = fns[f].addr + pc;
+            const uint32_t h = (uint32_t)vp_rd(code + pc, 2);
+            bool call = false, tail = false;
+            uint64_t target = 0;
+            int rd = -1;
+            if ((h & 3) != 3) {
+               if (((h & 0xe003) == 0x2001 && !is64) || (h & 0xe003) == 0xa001) {
+                  int32_t imm = ((h >> 12) & 1) << 11 | ((h >> 11) & 1) << 4 |
+                                ((h >> 9) & 3) << 8 | ((h >> 8) & 1) << 10 |
+                                ((h >> 7) & 1) << 6 | ((h >> 6) & 1) << 7 |
+                                ((h >> 3) & 7) << 1 | ((h >> 2) & 1) << 5;
+                  if (imm & 0x800)
+                     imm -= 0x1000;
+                  target = addr + (int64_t)imm;
+                  call = true;
+                  tail = (h & 0xe003) == 0xa001;
+               }
+               pc += 2;
+            } else {
+               if (pc + 4 > fns[f].size)
+                  break;
+               const uint32_t w = (uint32_t)vp_rd(code + pc, 4);
+               const unsigned op = w & 0x7f, wrd = (w >> 7) & 0x1f, rs1 = (w >> 15) & 0x1f;
+               if (op == 0x6f) {
+                  int32_t imm = ((w >> 31) & 1) << 20 | ((w >> 21) & 0x3ff) << 1 |
+                                ((w >> 20) & 1) << 11 | ((w >> 12) & 0xff) << 12;
+                  if (imm & 0x100000)
+                     imm -= 0x200000;
+                  target = addr + (int64_t)imm;
+                  call = true;
+                  tail = wrd == 0;
+               } else if (op == 0x67 && (int)rs1 == auipc_rd) {
+                  target = auipc_val + (int64_t)((int32_t)w >> 20);
+                  call = true;
+                  tail = wrd == 0;
+               } else if (op == 0x17) {
+                  rd = (int)wrd;
+                  auipc_val = addr + (int64_t)(int32_t)(w & 0xfffff000);
+               }
+               pc += 4;
+            }
+            auipc_rd = rd;
+            if (!call || (target >= fns[f].addr && target < fns[f].addr + fns[f].size))
+               continue;
+            const int to = vp_fn_at(fns, nfns, target);
+            if (to < 0)
+               continue;
+            if (nedges == cap) {
+               struct vp_elf_edge *grown = realloc(edges, 2 * cap * sizeof *edges);
+               if (!grown) {
+                  free(edges);
+                  edges = NULL;
+                  break;
+               }
+               edges = grown;
+               cap *= 2;
+            }
+            edges[nedges++] = (struct vp_elf_edge){ f, (unsigned)to, tail };
+         }
+      }
+      if (edges) {
+         qsort(edges, nedges, sizeof *edges, vp_edge_cmp);
+         for (unsigned e = 0; e < nedges; e++) {
+            if (!e || edges[e].from != edges[e - 1].from)
+               fns[edges[e].from].first_edge = e;
+            fns[edges[e].from].num_edges++;
+         }
+         need = vp_fn_need(fns, edges, (unsigned)vp_fn_at(fns, nfns, entry));
+         free(edges);
+      }
+   }
+   free(fns);
+   free(secs);
+   free(elf);
+   return need;
 }
 
 static bool vp_zacas;
@@ -259,7 +615,7 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
    /* Cache lookup. The key covers the IR and every input that shapes the
     * toolchain invocation; VP_CACHE_VERSION is bumped whenever the command
     * built below changes in a way the listed inputs do not capture. */
-   enum { VP_CACHE_VERSION = 2 };
+   enum { VP_CACHE_VERSION = 3 };
    char cache_path[640];
    bool cache_enabled = !getenv("VORTEXPIPE_NO_CACHE");
    cache_path[0] = '\0';
@@ -376,7 +732,8 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
             "-mllvm -disable-loop-idiom-all "
             "-mllvm -vortex-divergence-max-bbs=65536 "
             "-Wno-unused-command-line-argument -Wno-override-module "
-            "-O3 -mcmodel=medany -fdata-sections -ffunction-sections";
+            "-O3 -mcmodel=medany -fdata-sections -ffunction-sections "
+            "-fstack-size-section";
       if (asprintf(&cmd,
             "%s/llvm-vortex/bin/clang --target=%s -march=%s -mabi=%s %s "
             "-ffixed-x31 -c %s -o %s 2>%s/clang.log",
@@ -404,6 +761,7 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
             "-Wno-unused-command-line-argument -Wno-override-module "
             "-O3 -mcmodel=medany -nostartfiles -nostdlib "
             "-fdata-sections -ffunction-sections -fuse-ld=lld "
+            "-fstack-size-section "
             "%s %s %s "
             "-Wl,-Bstatic,--gc-sections,-T,%s/sw/kernel/scripts/%s,"
             "--defsym=STARTUP_ADDR=0x%llx "
@@ -432,6 +790,20 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
       }
       free(cmd);
       cmd = NULL;
+   }
+
+   if (ok) {
+      const uint64_t need = vp_kernel_stack_need(p_elf, is64);
+      const uint64_t have = 1ull << VX_MEM_STACK_LOG2_SIZE;
+      if (need > have) {
+         mesa_loge("vortexpipe: kernel needs %llu bytes of stack per thread, "
+                   "the device gives each %llu (kept %s)",
+                   (unsigned long long)need, (unsigned long long)have, dir);
+         ok = false;
+      } else {
+         vp_dbg("vortexpipe: kernel stack need %llu of %llu bytes",
+                (unsigned long long)need, (unsigned long long)have);
+      }
    }
 
    /* package the ELF into a .vxbin */
