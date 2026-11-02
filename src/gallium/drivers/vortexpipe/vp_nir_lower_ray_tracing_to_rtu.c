@@ -133,7 +133,7 @@ rq_state_create(struct rq_ctx *c, nir_variable *query)
    const struct glsl_type *u = glsl_uint_type(), *f = glsl_float_type();
    const struct glsl_type *v3 = glsl_vec_type(3);
    const char *n = query->name;
-   s->scene      = rq_var_create(c, len, u, n, "scene");
+   s->scene      = rq_var_create(c, len, glsl_uint64_t_type(), n, "scene");
    s->flags      = rq_var_create(c, len, u, n, "flags");
    s->cull       = rq_var_create(c, len, u, n, "cull");
    s->origin     = rq_var_create(c, len, v3, n, "origin");
@@ -189,7 +189,7 @@ sts_is_terminal(nir_builder *b, nir_def *status)
 static nir_def *
 inst_word(nir_builder *b, nir_def *scene, nir_def *inst, unsigned off)
 {
-   nir_def *entry = nir_isub(b, nir_u2u64(b, scene),
+   nir_def *entry = nir_isub(b, scene,
                              nir_u2u64(b, nir_imul_imm(b, nir_iadd_imm(b, inst, 1),
                                                        VP_RTU_INST_TABLE_STRIDE)));
    return nir_build_load_global(b, 1, 32, nir_iadd_imm(b, entry, off));
@@ -345,8 +345,9 @@ lower_initialize(nir_builder *b, struct rq_ctx *c, nir_intrinsic_instr *in,
    /* A query re-initialized mid-traversal still owns an open trace. */
    drain(b, c, index, s);
 
-   /* RV32 device addresses are 32 bits wide; the scene register is XLEN. */
-   rq_store(b, index, &s->scene, accel->bit_size == 32 ? accel : nir_u2u32(b, accel));
+   /* The trace narrows the scene to the XLEN-wide config register, so rv64
+    * keeps the whole address. */
+   rq_store(b, index, &s->scene, nir_u2u64(b, accel));
    rq_store(b, index, &s->flags,
             nir_iand_imm(b, nir_u2u32(b, in->src[2].ssa), RQ_RAY_FLAGS_MASK));
    rq_store(b, index, &s->cull, nir_iand_imm(b, nir_u2u32(b, in->src[3].ssa), 0xff));
