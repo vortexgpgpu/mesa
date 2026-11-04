@@ -1369,24 +1369,25 @@ vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
       nir_remove_non_entrypoints(nir);
    }
    /* After inlining, so a ray query inside a ray-tracing stage function is in
-    * the entrypoint the lowering walks. A query the launch's any-hit or
-    * intersection stage opens, or a query proceeded while another holds its
-    * candidate, would need a second candidate in flight for the warp, which
-    * the RTU does not stage; a trace held open at a workgroup barrier keeps the
-    * core's slot from the warps that barrier waits for. The device cannot run
-    * either shader. */
+    * the entrypoint the lowering walks, and a ray-tracing launch counts its own
+    * trace under the queries its any-hit and intersection stages hold. A
+    * shader that may hold more traces open at once than a warp can would wait
+    * at a TRACE for a trace only it can close: the device cannot run it. */
    if (vps && vps->has_rtu) {
-      enum vp_cpu_reason refusal = VP_CPU_REASON_COUNT;
-      if (vp_nir_ray_query_in_candidate_loop(nir) || vp_nir_ray_queries_interleave(nir))
-         refusal = VP_CPU_NESTED_TRACE;
-      else if (vp_nir_ray_query_trace_at_barrier(nir))
-         refusal = VP_CPU_TRACE_BARRIER;
-      if (vps->rtu_refused_nir && refusal != VP_CPU_REASON_COUNT) {
-         simple_mtx_lock(&vps->dev_nir_lock);
-         _mesa_hash_table_insert(vps->rtu_refused_nir, nir, (void *)(uintptr_t)refusal);
-         simple_mtx_unlock(&vps->dev_nir_lock);
+      /* Queries initialized together trace at their first proceed instead when
+       * that holds fewer traces open. */
+      bool lazy = false;
+      if (vp_nir_rtu_traces_open(nir, false) > vps->hw_rtu_trace_depth) {
+         lazy = true;
+         if (vps->rtu_refused_nir &&
+             vp_nir_rtu_traces_open(nir, true) > vps->hw_rtu_trace_depth) {
+            simple_mtx_lock(&vps->dev_nir_lock);
+            _mesa_hash_table_insert(vps->rtu_refused_nir, nir,
+                                    (void *)(uintptr_t)VP_CPU_NESTED_TRACE);
+            simple_mtx_unlock(&vps->dev_nir_lock);
+         }
       }
-      vp_nir_lower_ray_tracing_to_rtu(nir);
+      vp_nir_lower_ray_tracing_to_rtu(nir, lazy);
    }
    /* Promote indexable scratch to SSA/vars where possible (after inlining, so
     * callee scratch is covered). A compute shader is promoted when its state is
@@ -1870,6 +1871,10 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 #else
          vps->has_om_srgb = false;
 #endif
+         uint64_t depth = 1;
+         vps->hw_rtu_trace_depth =
+            (vx_device_query(vps->dev, VX_CAPS_RTU_TRACE_DEPTH, &depth) == VX_SUCCESS && depth)
+            ? (uint32_t)depth : 1u;
          const bool zacas = (isa & VX_ISA_EXT_ZACAS) != 0;
          vps->has_zacas = zacas;
          uint64_t cpi = 0;

@@ -671,6 +671,20 @@ vp_int_cast(struct vp_tr *t, LLVMValueRef v, LLVMTypeRef ty)
 }
 
 
+/* A warp-level op acts for the lanes executing it as one: a ballot or shuffle
+ * reads the active mask, a trace or wait takes its handle from the first active
+ * lane. It must stay in the control flow it was written in -- a pass that sinks
+ * it out of a divergent region or duplicates it into one runs it for another
+ * set of lanes. */
+static LLVMValueRef
+vp_convergent(struct vp_tr *t, LLVMValueRef call)
+{
+   unsigned conv = LLVMGetEnumAttributeKindForName("convergent", 10);
+   LLVMAddCallSiteAttribute(call, LLVMAttributeFunctionIndex,
+                            LLVMCreateEnumAttribute(t->ctx, conv, 0));
+   return call;
+}
+
 /* vx ballot (custom-0, funct3=3, funct7=1): rd = per-lane predicate reduced to
  * a warp bitmask (bit i = lane i's predicate). Side-effecting so the optimizer
  * cannot hoist it across the divergent control flow whose mask it reports. */
@@ -685,7 +699,7 @@ emit_ballot(struct vp_tr *t, LLVMValueRef pred_i32)
                                       /*HasSideEffects*/ true, false,
                                       LLVMInlineAsmDialectATT, false);
    LLVMValueRef a[1] = { pred_i32 };
-   return LLVMBuildCall2(t->b, fnty, ia, a, 1, "ballot");
+   return vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 1, "ballot"));
 }
 
 /* vx shuffle (custom-0, funct7=1): rd = value from a source lane selected by
@@ -706,7 +720,7 @@ emit_shfl(struct vp_tr *t, unsigned funct3, LLVMValueRef value, LLVMValueRef bc)
                                       /*HasSideEffects*/ true, false,
                                       LLVMInlineAsmDialectATT, false);
    LLVMValueRef a[2] = { value, bc };
-   return LLVMBuildCall2(t->b, fnty, ia, a, 2, "shfl");
+   return vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 2, "shfl"));
 }
 
 /* A shuffle of a value of any lane type: the shfl instruction moves 32 bits, so
@@ -2624,6 +2638,9 @@ static LLVMValueRef emit_vx_rt_get(struct vp_tr *t, unsigned slot, LLVMValueRef 
 static LLVMValueRef emit_vx_rt_wtrace(struct vp_tr *t, LLVMValueRef scene,
                                       LLVMValueRef flags_cull,
                                       LLVMValueRef ray[8]);
+static LLVMValueRef emit_vx_rt_wtrace_pl(struct vp_tr *t, LLVMValueRef scene,
+                                         LLVMValueRef flags_cull,
+                                         LLVMValueRef ray[8]);
 static LLVMValueRef emit_vx_rt_wait(struct vp_tr *t, LLVMValueRef handle);
 static void         emit_vx_rt_cb_ret(struct vp_tr *t, LLVMValueRef action);
 static void         emit_vx_rt_continue(struct vp_tr *t, LLVMValueRef action,
@@ -4114,7 +4131,11 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          ssa_get(t, in->src[4].ssa->index, 0),   /* tmin     */
          ssa_get(t, in->src[5].ssa->index, 0),   /* tmax     */
       };
-      ssa_set(t, in->def.index, 0, emit_vx_rt_wtrace(t, scene, fc, ray));
+      /* A config that may differ between lanes takes the per-lane form; the
+       * warp-uniform one would trace every lane with one lane's. */
+      bool per_lane = nir_src_is_divergent(&in->src[0]) || nir_src_is_divergent(&in->src[1]);
+      ssa_set(t, in->def.index, 0, per_lane ? emit_vx_rt_wtrace_pl(t, scene, fc, ray)
+                                            : emit_vx_rt_wtrace(t, scene, fc, ray));
       break;
    }
    case nir_intrinsic_vortex_rt_wait: {
@@ -5629,6 +5650,7 @@ emit_tex_gather_cmp(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x,
  * terminal (GETW, funct3=6 funct2=3, count=1). funct3=6 funct2=0 is cb_ret.
  * Mirrors sw/kernel/include/vx_raytrace.h. */
 
+
 /* vx_wgather: lane-scatter {self,v1,v2,v3} across 4 lanes of one register
  * (lane0<-self, lane1<-v1, lane2<-v2, lane3<-v3). R4-type, funct3=0, funct2=0;
  * rd is tied in/out (holds self on input, the gathered result on output). */
@@ -5653,7 +5675,7 @@ emit_vx_wgather(struct vp_tr *t, LLVMValueRef self, LLVMValueRef v1,
                                       /*HasSideEffects*/ true, false,
                                       LLVMInlineAsmDialectATT, false);
    LLVMValueRef a[4] = { self, v1, v2, v3 };
-   return LLVMBuildCall2(t->b, fnty, ia, a, 4, "wgather");
+   return vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 4, "wgather"));
 }
 
 /* vx_rt_get: rd <- hit slot (GETW, funct3=6 funct2=3, count=1; rs2=x1); rs1 =
@@ -5706,7 +5728,33 @@ emit_vx_rt_wtrace(struct vp_tr *t, LLVMValueRef scene, LLVMValueRef flags_cull,
    a[0] = cfg;
    for (int i = 0; i < 8; i++)
       a[1 + i] = LLVMBuildBitCast(t->b, ray[i], t->f32, "");
-   return LLVMBuildCall2(t->b, fnty, ia, a, 9, "rttrace");
+   return vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 9, "rttrace"));
+}
+
+/* vx_rt_wtrace_pl: as vx_rt_wtrace, for a trace whose scene, flags or cull mask
+ * may differ between lanes: each lane's flags|cull rides rs2 and its scene rs3
+ * (funct3=7, funct2=2, R4-type), at the cost of two more bus beats. rs1 would
+ * carry only the payload pointer, which is 0 here, so it is x0. */
+static LLVMValueRef
+emit_vx_rt_wtrace_pl(struct vp_tr *t, LLVMValueRef scene, LLVMValueRef flags_cull,
+                     LLVMValueRef ray[8])
+{
+   const char *s = ".insn r4 43, 7, 2, $0, x0, $1, $2";
+   const char *c = "=r,r,r,{f0},{f1},{f2},{f3},{f4},{f5},{f6},{f7}";
+   LLVMTypeRef args[10];
+   args[0] = t->iptr;                             /* flags|cull (rs2) */
+   args[1] = t->iptr;                             /* scene (rs3) */
+   for (int i = 0; i < 8; i++) args[2 + i] = t->f32;  /* f0..f7 */
+   LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 10, false);
+   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), c, strlen(c),
+                                      /*HasSideEffects*/ true, false,
+                                      LLVMInlineAsmDialectATT, false);
+   LLVMValueRef a[10];
+   a[0] = LLVMBuildIntCast2(t->b, flags_cull, t->iptr, false, "");
+   a[1] = LLVMBuildIntCast2(t->b, scene, t->iptr, false, "");
+   for (int i = 0; i < 8; i++)
+      a[2 + i] = LLVMBuildBitCast(t->b, ray[i], t->f32, "");
+   return vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 10, "rttrace_pl"));
 }
 
 /* vx_rt_wait: rd = status <- wait(rs1 = handle). Single-op block (funct3=7,
@@ -5722,7 +5770,7 @@ emit_vx_rt_wait(struct vp_tr *t, LLVMValueRef handle)
                                       /*HasSideEffects*/ true, false,
                                       LLVMInlineAsmDialectATT, false);
    LLVMValueRef a[1] = { handle };
-   return LLVMBuildCall2(t->b, fnty, ia, a, 1, "rtwait");
+   return vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 1, "rtwait"));
 }
 
 /* vx_rt_cb_ret: release the parked context with rs1 = action. No result. */
@@ -5736,7 +5784,7 @@ emit_vx_rt_cb_ret(struct vp_tr *t, LLVMValueRef action)
                                       /*HasSideEffects*/ true, false,
                                       LLVMInlineAsmDialectATT, false);
    LLVMValueRef a[1] = { action };
-   LLVMBuildCall2(t->b, fnty, ia, a, 1, "");
+   vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 1, ""));
 }
 
 /* CONTINUE: resume traversal for the candidate this lane was handed, with its
@@ -5758,7 +5806,7 @@ emit_vx_rt_continue(struct vp_tr *t, LLVMValueRef action, LLVMValueRef tval,
    if (LLVMTypeOf(tval) != t->f32)
       tval = LLVMBuildBitCast(t->b, tval, t->f32, "rtcont_t");
    LLVMValueRef a[3] = { action, tval, attr };
-   LLVMBuildCall2(t->b, fnty, ia, a, 3, "");
+   vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 3, ""));
 }
 
 /* Load the resident TEX descriptor's filter word (fs_texstate). */
@@ -11829,6 +11877,21 @@ emit_fs_wrapper_sw_raster(struct vp_tr *t, LLVMValueRef fs_main,
 }
 
 static bool
+vp_nir_has_intrinsic(nir_shader *nir, nir_intrinsic_op op)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == op)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
 vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
                     struct vp_vs_layout *out_vs,
                     const struct vp_sw_routing *routing,
@@ -12584,6 +12647,11 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
          LLVMBuildLoad2(t.b, t.i64, LLVMBuildGEP2(t.b, t.i64, t.arg, &bdi, 1, ""),
                         "bdatab64"), t.ptr, "bdatab");
    }
+
+   /* A ray trace picks its form by whether its config is uniform across the
+    * warp (see nir_intrinsic_vortex_rt_wtrace). */
+   if (vp_nir_has_intrinsic(nir, nir_intrinsic_vortex_rt_wtrace))
+      nir_divergence_analysis(nir);
 
    nir_foreach_function_impl(impl, nir) {
       t.nval = impl->ssa_alloc;

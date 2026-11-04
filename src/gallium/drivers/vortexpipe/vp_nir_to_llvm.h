@@ -682,27 +682,25 @@ unsigned vp_scan_trace_cmd_slots(struct nir_shader *nir);
  * the Vortex RTU vendor intrinsics (vortex_rt_wtrace/wait/get/cb_ret),
  * which vp_nir_to_llvm emits as CUSTOM1 .insn ops. Returns true if it
  * changed the shader. No-op (returns false) when the shader has no ray
- * queries. See vp_nir_lower_ray_tracing_to_rtu.c. */
-bool vp_nir_lower_ray_tracing_to_rtu(struct nir_shader *nir);
+ * queries. A query traces where it is initialized, or with lazy, at its first
+ * rayQueryProceedEXT. See vp_nir_lower_ray_tracing_to_rtu.c. */
+bool vp_nir_lower_ray_tracing_to_rtu(struct nir_shader *nir, bool lazy);
 
 /* Whether a ray query runs inside the loop where a ray-tracing launch services
  * its own trace's candidates (the loop holding that trace's CONTINUE), i.e. in
- * an inlined any-hit or intersection stage. The RTU stages one candidate per
- * warp and CONTINUE resumes the warp's last-yielded trace, so such a query
- * would resume the wrong trace. Call before vp_nir_lower_ray_tracing_to_rtu. */
+ * an inlined any-hit or intersection stage, where the launch's own trace is
+ * still open. Call before vp_nir_lower_ray_tracing_to_rtu. */
 bool vp_nir_ray_query_in_candidate_loop(struct nir_shader *nir);
 
-/* Whether two ray queries of an invocation can be open at once: another query
- * proceeds inside a query's proceed loop, or one proceed walks a query array
- * across the iterations of its loop. The RTU stages one returned candidate per
- * warp, so such a shader cannot run on the device. */
-bool vp_nir_ray_queries_interleave(struct nir_shader *nir);
-
-/* Whether a workgroup barrier can be reached while one of the invocation's
- * ray queries holds an open trace. A trace parked at a candidate keeps its
- * core's RTU slot, so another warp of the workgroup could not start its own
- * trace and would never reach the barrier the first one waits at. */
-bool vp_nir_ray_query_trace_at_barrier(struct nir_shader *nir);
+/* The most RTU traces one warp running the shader can hold open at once, plus
+ * the launch's own trace when a query runs inside its candidate loop;
+ * VP_RTU_TRACES_UNBOUNDED when a part of the warp may issue a trace again while
+ * the one it issued before is open. A warp may hold at most
+ * VX_CAPS_RTU_TRACE_DEPTH; a shader that could hold more would wait at its
+ * next TRACE for a trace only it can close. lazy counts the traces the
+ * lowering's lazy mode issues. Call before vp_nir_lower_ray_tracing_to_rtu. */
+#define VP_RTU_TRACES_UNBOUNDED 0xffu
+unsigned vp_nir_rtu_traces_open(struct nir_shader *nir, bool lazy);
 
 #ifdef __cplusplus
 }

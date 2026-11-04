@@ -60,10 +60,9 @@ struct vp_screen {
     * vector width, the device at a warp. One shader object cannot carry both,
     * so the device gets its own copy lowered for the warp. */
    struct hash_table *dev_nir;
-   /* Finalized shaders the device cannot run because of how they hold RTU
-    * traces, each with its enum vp_cpu_reason: two traces open at once
-    * (VP_CPU_NESTED_TRACE) or a trace open at a workgroup barrier
-    * (VP_CPU_TRACE_BARRIER). */
+   /* Finalized shaders the device cannot run because they may hold more RTU
+    * traces open at once than a warp can (vp_nir_rtu_traces_open), each with
+    * its enum vp_cpu_reason. */
    struct hash_table *rtu_refused_nir;
    simple_mtx_t       dev_nir_lock;
 
@@ -89,6 +88,7 @@ struct vp_screen {
    bool     has_tex;
    bool     has_raster;
    bool     has_om;
+   uint32_t hw_rtu_trace_depth; /* VX_CAPS_RTU_TRACE_DEPTH: open traces per warp */
    bool     has_rtu;       /* VX_ISA_EXT_RTU: HW ray-tracing unit present.
                             * Gates the HW RT path (ray-query / trace-ray
                             * lowered to vx_rt_ ops) vs lavapipe's SW BVH
@@ -813,10 +813,8 @@ enum vp_cpu_reason {
    VP_CPU_MESH,            /* task or mesh shader the device cannot run */
    VP_CPU_XFB,             /* transform feedback the device cannot capture */
    VP_CPU_SPARSE,          /* sparse storage image the device cannot address */
-   VP_CPU_NESTED_TRACE,    /* two traces open at once: a ray query in an any-hit or
-                            * intersection stage, or interleaved queries */
+   VP_CPU_NESTED_TRACE,    /* more ray traces open at once than a warp can hold */
    VP_CPU_FORCED,          /* $VORTEXPIPE_FORCE_LLVMPIPE */
-   VP_CPU_TRACE_BARRIER,   /* a ray-query trace open at a workgroup barrier */
    VP_CPU_GS,              /* geometry shader the device cannot run, or a batch too large */
    VP_CPU_TESS,            /* tessellation shaders the device cannot run, or a patch too large */
    VP_CPU_REASON_COUNT

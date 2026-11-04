@@ -344,7 +344,6 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_SPARSE]        = "sparse-image",
    [VP_CPU_NESTED_TRACE]  = "nested-trace",
    [VP_CPU_FORCED]        = "forced",
-   [VP_CPU_TRACE_BARRIER] = "trace-barrier",
    [VP_CPU_GS]            = "geometry-shader",
    [VP_CPU_TESS]          = "tessellation",
 };

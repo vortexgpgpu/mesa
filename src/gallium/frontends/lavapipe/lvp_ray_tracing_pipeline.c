@@ -800,11 +800,8 @@ lvp_trace_ray_rtu(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *comp
    /* Decide candidates until the walk ends. */
    nir_push_loop(b);
    {
-      /* A lane still traversing while others hold candidates reads PENDING: it
-       * stays in the loop, and the RTU discards the verdict it sends. */
       nir_def *status = nir_load_var(b, status_var);
-      nir_def *pending = nir_ieq_imm(b, status, VX_RT_STS_PENDING);
-      nir_break_if(b, nir_inot(b, nir_ior(b, pending, lvp_rtu_is_candidate(b, status))));
+      nir_break_if(b, nir_inot(b, lvp_rtu_is_candidate(b, status)));
 
       nir_def *cand_t = nir_vortex_rt_get(b, 32, status, .base = VX_RT_HIT_T);
       nir_def *prim   = nir_vortex_rt_get(b, 32, status, .base = VX_RT_HIT_PRIMITIVE_ID);
@@ -825,7 +822,6 @@ lvp_trace_ray_rtu(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *comp
        * handler's accept-and-terminate break is contained by a one-trip loop
        * and becomes a TERMINATE verdict instead of an early exit. */
       nir_def *is_proc = nir_ieq_imm(b, status, VX_RT_STS_YIELD_PROC);
-      nir_push_if(b, nir_inot(b, pending));
       nir_push_loop(b);
       nir_push_if(b, is_proc);
       {
@@ -860,7 +856,6 @@ lvp_trace_ray_rtu(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *comp
       nir_pop_if(b, NULL);
       nir_jump(b, nir_jump_break);
       nir_pop_loop(b, NULL);
-      nir_pop_if(b, NULL);
 
       /* An accepted candidate commits at the distance the handler kept (the
        * intersection shader's for a procedural one). */
@@ -869,7 +864,10 @@ lvp_trace_ray_rtu(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *comp
          nir_bcsel(b, nir_load_var(b, state->terminate),
                    nir_imm_int(b, VX_RT_CB_TERMINATE), nir_imm_int(b, VX_RT_CB_ACCEPT)),
          nir_imm_int(b, VX_RT_CB_IGNORE));
-      nir_vortex_rt_continue(b, action,
+      /* The CONTINUE names its trace: a query the handlers ran may still hold
+       * another one open for this warp. */
+      nir_vortex_rt_continue(b,
+         nir_ior(b, action, nir_ishl_imm(b, handle, VX_RT_CB_HANDLE_SHIFT)),
          nir_bcsel(b, accept, nir_load_var(b, state->tmax), cand_t),
          nir_imm_int(b, 0));
       nir_store_var(b, status_var, nir_vortex_rt_wait(b, 32, handle), 0x1);
@@ -1529,9 +1527,7 @@ lvp_rt_lower_calls(struct lvp_ray_tracing_pipeline_compiler *compiler, nir_shade
 
 /* The one traversal site: trace the ray the last call staged, then enter the
  * closest-hit or miss shader its shader-binding-table record names, or return
- * to the caller when there is none. Lanes whose ray configuration differs are
- * traced one configuration at a time: the RTU takes flags, cull mask and scene
- * once per trace. */
+ * to the caller when there is none. Flags, cull mask and scene are per lane. */
 static void
 lvp_rt_traverse(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *compiler)
 {
@@ -1549,33 +1545,11 @@ lvp_rt_traverse(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *compil
       skip |= SpvRayFlagsSkipAABBsKHRMask;
    nir_def *flags = nir_ior_imm(b, nir_load_var(b, state->flags), skip);
    nir_def *cull = nir_load_var(b, state->cull_mask);
-   nir_def *scene = nir_u2u32(b, accel);
-
-   /* The loop's exit is warp-uniform (no lane left to trace); each pass traces
-    * the lanes sharing the first remaining lane's configuration. */
-   nir_variable *todo = nir_local_variable_create(b->impl, glsl_bool_type(), "rt_todo");
-   nir_store_var(b, todo, nir_ine_imm(b, accel, 0), 0x1);
-   nir_push_loop(b);
-   {
-      nir_break_if(b, nir_inot(b, nir_vote_any(b, 1, nir_load_var(b, todo))));
-      nir_push_if(b, nir_load_var(b, todo));
-      {
-         nir_def *same = nir_iand(b,
-            nir_ieq(b, flags, nir_read_first_invocation(b, flags)),
-            nir_iand(b, nir_ieq(b, cull, nir_read_first_invocation(b, cull)),
-                        nir_ieq(b, scene, nir_read_first_invocation(b, scene))));
-         nir_push_if(b, same);
-         {
-            lvp_trace_ray_rtu(b, compiler, accel, flags, cull,
-                              nir_load_var(b, state->origin), nir_load_var(b, state->tmin),
-                              nir_load_var(b, state->dir), nir_load_var(b, state->tmax));
-            nir_store_var(b, todo, nir_imm_false(b), 0x1);
-         }
-         nir_pop_if(b, NULL);
-      }
-      nir_pop_if(b, NULL);
-   }
-   nir_pop_loop(b, NULL);
+   nir_push_if(b, nir_ine_imm(b, accel, 0));
+   lvp_trace_ray_rtu(b, compiler, accel, flags, cull,
+                     nir_load_var(b, state->origin), nir_load_var(b, state->tmin),
+                     nir_load_var(b, state->dir), nir_load_var(b, state->tmax));
+   nir_pop_if(b, NULL);
 
    nir_def *hit = nir_load_var(b, state->traversal.hit);
    nir_def *skip_chit = nir_test_mask(b, flags, SpvRayFlagsSkipClosestHitShaderKHRMask);
