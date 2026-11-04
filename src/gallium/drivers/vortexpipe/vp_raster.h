@@ -325,6 +325,11 @@ struct vp_tex_params {
    uint32_t    sample_stride; /* bytes between its sample planes */
    uint32_t    border_t[4]; /* border colour R,G,B,A: float bits, or integers */
    uint32_t    levels;      /* mip levels the view exposes */
+   /* The stage samples a null descriptor (robustness2 nullDescriptor): no view
+    * at all. vp_raster_draw points it at a zeroed texel and gives it no levels,
+    * as vp_null_texstate does a null bindless slot, so every read, size and
+    * sample-count query of it answers 0. */
+   bool        null_view;
    /* A sparse texture's residency, origin and tiles (gfx_sw_texstate_t::sparse);
     * bitmap 0 for any other. */
    gfx_sparse_t sparse;

@@ -2384,42 +2384,54 @@ vp_find_view(const struct vp_context *vp, const void *base)
    return NULL;
 }
 
+/* What vp_resolve_tex_from_desc found in a TEX stage's descriptor. */
+enum vp_tex_resolve {
+   VP_TEX_MISS = 0, /* nothing it could read: cur_tex is left as it was */
+   VP_TEX_VIEW,     /* a recorded view, now in the cur_tex state */
+   VP_TEX_NULL,     /* a null descriptor (robustness2 nullDescriptor): no view */
+};
+
 /* Pick the texture the FS actually samples this draw. lavapipe keeps sampled
  * images in per-set descriptor blobs the shader dereferences (not through
  * set_sampler_views), so a shader with >1 bound texture would otherwise all
  * resolve to the last handle create_texture_handle captured. Read
  * lp_jit_texture.base (offset 0 of the sampled image's lp_descriptor) from the
  * bound blob at the (cbuf_index, offset) of the FS's TEX stage `stage` and
- * match it to a recorded view, overriding cur_tex. On any miss (no bindless
- * handle, unmapped blob, unrecorded base) cur_tex is left as it was and the
- * result is false: the single-texture path falls back to the captured
- * texture, a multi-stage draw cannot. */
-static bool
+ * match it to a recorded view, overriding cur_tex. A whole descriptor with no
+ * base is a null one -- lavapipe clears a null view's lp_jit_texture -- and is
+ * VP_TEX_NULL: the stage has no texture, and must not take the captured one,
+ * which is some other image. On any other miss (no bindless handle, unmapped
+ * blob, unrecorded base) cur_tex is left as it was and the result is
+ * VP_TEX_MISS: the single-texture path falls back to the captured texture, a
+ * multi-stage draw cannot. */
+static enum vp_tex_resolve
 vp_resolve_tex_from_desc(struct pipe_context *pipe, struct vp_context *vp,
                          const struct vp_cso *fs, unsigned stage)
 {
    if (!fs || !fs->has_tex_desc)
-      return false;
+      return VP_TEX_MISS;
    unsigned ci = fs->tex_desc_cbuf[stage];
    const unsigned doff = fs->tex_desc_offset[stage];
    if (ci >= GFX_FS_DESC_SLOTS || !vp->fs_cbuf[ci])
-      return false;
+      return VP_TEX_MISS;
    if (doff + sizeof(const void *) > vp->fs_cbuf_sz[ci])
-      return false;
+      return VP_TEX_MISS;
    struct pipe_transfer *xfer = NULL;
    const uint8_t *blob = pipe_buffer_map(pipe, vp->fs_cbuf[ci], PIPE_MAP_READ, &xfer);
    if (!blob)
-      return false;
+      return VP_TEX_MISS;
    struct lp_descriptor d;
    const bool whole = doff + sizeof d <= vp->fs_cbuf_sz[ci];
    memset(&d, 0, sizeof d);
    memcpy(&d, blob + vp->fs_cbuf_off[ci] + doff,
           whole ? sizeof d : sizeof(const void *));
    pipe_buffer_unmap(pipe, xfer);
+   if (whole && !d.texture.base)
+      return VP_TEX_NULL;
    const struct vp_tex_view *v = whole ? vp_find_view_desc(vp, &d)
                                        : vp_find_view(vp, d.texture.base);
    if (!v)
-      return false;
+      return VP_TEX_MISS;
    /* The sampler state comes from the op's sampler descriptor: the texture's
     * own for a combined image sampler, another for a separate sampler. */
    struct lp_descriptor sd = d;
@@ -2465,7 +2477,7 @@ vp_resolve_tex_from_desc(struct pipe_context *pipe, struct vp_context *vp,
        * stage's resolve is not this view's, the captured one is the fallback. */
       vp->cur_sampler = &vp->cur_sampler_store;
    }
-   return true;
+   return VP_TEX_VIEW;
 }
 
 /* ---- graphics: vertex input ---------------------------------------- *
@@ -7244,12 +7256,22 @@ vp_draw(struct pipe_context *pipe,
          const unsigned num_stages = (fs_samples && fs->num_tex_stages) ? fs->num_tex_stages : 1u;
          unsigned num_tex = 0;
          for (int s = (int)num_stages - 1; s >= 0; --s) {
-            if (fs_samples && !vp_resolve_tex_from_desc(pipe, vp, fs, (unsigned)s) &&
-                num_stages > 1) {
+            const enum vp_tex_resolve res = fs_samples
+               ? vp_resolve_tex_from_desc(pipe, vp, fs, (unsigned)s) : VP_TEX_MISS;
+            if (fs_samples && res == VP_TEX_MISS && num_stages > 1) {
                vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
                if (ixfer) pipe_buffer_unmap(pipe, ixfer);
                why = VP_CPU_TEXTURE;
                goto llvmpipe;
+            }
+            /* A null descriptor's stage samples no texture: it reads zero and
+             * reports no size, levels or samples (vp_raster_draw). */
+            if (res == VP_TEX_NULL) {
+               tex[s].width = tex[s].height = 1;
+               tex[s].null_view = true;
+               if (s == 0)
+                  num_tex = num_stages;
+               continue;
             }
             /* An integer texture with no device decode must leave the device
              * path: the TEX unit's A8R8G8B8 pack has no form for it, and the host
@@ -7300,8 +7322,10 @@ vp_draw(struct pipe_context *pipe,
          if (fb_layers > 1u)
             om.earlyz_safe = false;
          for (int s = (int)num_tex - 1; drew && s >= 0; --s) {
+            if (tex[s].null_view)
+               continue;
             if (num_tex > 1)
-               drew = vp_resolve_tex_from_desc(pipe, vp, fs, (unsigned)s);
+               drew = vp_resolve_tex_from_desc(pipe, vp, fs, (unsigned)s) == VP_TEX_VIEW;
             if (!drew)
                break;
             if (vp->cur_tex_target == PIPE_BUFFER) {

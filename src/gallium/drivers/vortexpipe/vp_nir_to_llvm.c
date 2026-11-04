@@ -6663,6 +6663,13 @@ emit_tex_query_lod(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa)
    x = emit_fsel(t, mip_lin, x, rounded, "");
    x = emit_fsel(t, mip_en, x, LLVMConstReal(t->f32, 0.0), "lodq_x");
 
+   /* A null view (no levels, vp_null_texstate) has no LOD to report: both read 0. */
+   LLVMValueRef o_lv = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, levels), false);
+   LLVMValueRef tnull = LLVMBuildICmp(t->b, LLVMIntEQ, LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &o_lv, 1, ""), "tlevels"), zero32, "tnull");
+   x = emit_fsel(t, tnull, LLVMConstReal(t->f32, 0.0), x, "lodq_x");
+   lam = emit_fsel(t, tnull, LLVMConstReal(t->f32, 0.0), lam, "lodq_y");
+
    ssa_set(t, tex->def.index, 0, LLVMBuildBitCast(t->b, x, t->i32, ""));
    ssa_set(t, tex->def.index, 1, LLVMBuildBitCast(t->b, lam, t->i32, ""));
 }
@@ -6820,6 +6827,14 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
                                 LLVMConstInt(t->i32, 0, false), ""),
                              LLVMConstInt(t->i32, 1, false), n, "");
       }
+      /* A null view (no levels, vp_null_texstate) has no samples: robustness2
+       * nullDescriptor queries read 0, not the single-sample 1 above. */
+      LLVMValueRef ol = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, levels), false);
+      LLVMValueRef levels = LLVMBuildLoad2(t->b, t->i32,
+         LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &ol, 1, ""), "tlevels");
+      n = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, levels,
+                             LLVMConstInt(t->i32, 0, false), "tnull"),
+                          LLVMConstInt(t->i32, 0, false), n, "samples");
       ssa_set(t, tex->def.index, 0, n);
       return;
    }

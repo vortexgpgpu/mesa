@@ -156,7 +156,8 @@ vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev, const struct vp_tex_pa
    ts->lod_bias = tex->lod_bias;
    ts->depth    = tex->depth;
    ts->wrap_w   = tex->wrap_w;
-   ts->levels   = tex->levels ? tex->levels : 1u;
+   /* No levels marks a null view (vp_null_texstate): its size queries read 0. */
+   ts->levels   = tex->null_view ? 0u : tex->levels ? tex->levels : 1u;
    ts->sparse = tex->sparse;
    ts->filter = tex->filter
       | (tex->min_filter == VX_TEX_FILTER_BILINEAR ? GFX_SW_TEX_FILTER_MIN_BILINEAR : 0u)
@@ -1610,6 +1611,12 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                const struct vp_mesh_params *ms,
                const struct vp_dev_args *pred)
 {
+   /* The stages' texel bases as sampled: a null view's is the pool's zero texel,
+    * set once the texstate buffer that holds it exists (below). */
+   uint64_t tex_base[VX_TEX_STAGE_COUNT] = { 0 };
+   for (uint32_t s = 0; s < num_tex && s < VX_TEX_STAGE_COUNT; ++s)
+      tex_base[s] = tex_dev[s];
+   tex_dev = tex_base;
    /* A draw targeting >1 colour attachment exports once per attachment, and the
     * merger carries per-attachment state selected by the attachment index the
     * export address carries. Whether that is legal depends on depth/stencil
@@ -2432,13 +2439,22 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * TEX DCRs are host-write-only), and its software arm samples from them. */
       gfx_sw_texstate_t texstate[VX_TEX_STAGE_COUNT]{};
       if (num_tex) {
-         for (uint32_t s = 0; s < num_tex; ++s)
-            vp_texstate_fill(&texstate[s], tex_dev[s], &tex[s]);
+         /* A zeroed texel past the entries, 64-byte aligned for the TEX unit's
+          * base, is what a null view's stage reads, on either sampler. */
+         const uint64_t zero_off = (sizeof(texstate) + 63u) & ~(uint64_t)63u;
          if (!pool->texstate_buf) {
-            VP_CHECK(vx_buffer_create(dev, sizeof(texstate), 0,
+            static const uint8_t zero_texel[64] = {};
+            VP_CHECK(vx_buffer_create(dev, zero_off + sizeof(zero_texel), 0,
                                       &pool->texstate_buf), "vx_buffer_create(texstate)");
             VP_CHECK(vx_buffer_address(pool->texstate_buf, &pool->texstate_dev),
                      "vx_buffer_address(texstate)");
+            VP_CHECK(stage_write(pool->texstate_buf, zero_off, zero_texel, sizeof(zero_texel)),
+                     "vx_enqueue_write(zero texel)");
+         }
+         for (uint32_t s = 0; s < num_tex; ++s) {
+            if (tex[s].null_view)
+               tex_base[s] = pool->texstate_dev + zero_off;
+            vp_texstate_fill(&texstate[s], tex_dev[s], &tex[s]);
          }
          VP_CHECK(stage_write(pool->texstate_buf, 0, texstate, num_tex * sizeof(gfx_sw_texstate_t)),
                   "vx_enqueue_write(texstate)");
