@@ -863,7 +863,7 @@ struct lvp_cmd_fill_buffer_addr {
 void
 lvp_encode_as(struct vk_acceleration_structure *dst, VkDeviceAddress intermediate_as_addr,
               VkDeviceAddress intermediate_header_addr, uint32_t leaf_count,
-              VkGeometryTypeKHR geometry_type);
+              VkGeometryTypeKHR geometry_type, uint32_t driver_offset);
 
 struct lvp_cmd_encode_as {
    struct vk_acceleration_structure *dst;

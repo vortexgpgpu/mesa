@@ -954,6 +954,23 @@ struct pipe_blit_info
 };
 
 /**
+ * An acceleration structure for pipe_context::encode_acceleration_structure.
+ * Addresses are the frontend's (host) addresses.
+ */
+struct pipe_accel_encode_info
+{
+   uint64_t dst;             /**< the structure: the frontend's header */
+   uint64_t ir;              /**< the build's leaf slots, then its box nodes; 0: relink */
+   uint64_t ir_header;
+   uint32_t size;            /**< bytes of the structure */
+   uint32_t geometry;        /**< VkGeometryTypeKHR */
+   uint32_t leaf_count;      /**< leaf slots */
+   uint32_t leaf_offset;     /**< the frontend's leaf nodes in the structure */
+   uint32_t driver_offset;   /**< the driver's region in the structure */
+   uint32_t instance_count;
+};
+
+/**
  * Information to describe a launch_grid call.
  */
 struct pipe_grid_info

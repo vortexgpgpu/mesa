@@ -4540,6 +4540,23 @@ handle_copy_memory_to_acceleration_structure(struct vk_cmd_queue_entry *cmd, str
       struct lvp_bvh_instance_node *node = (struct lvp_bvh_instance_node *)leaf_nodes;
       node[i].bvh_ptr = src->instances[i];
    }
+
+   if (state->pctx->host_memory_written)
+      state->pctx->host_memory_written(state->pctx, dst, src->compacted_size);
+   /* The driver's encoding names its BLASes by its own addresses: re-point it
+    * at the ones the instance nodes now name. */
+   if (dst->driver_offset && dst->instance_count && state->pctx->encode_acceleration_structure) {
+      const struct pipe_accel_encode_info info = {
+         .dst = (uintptr_t)dst,
+         .size = src->compacted_size,
+         .geometry = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+         .leaf_count = dst->instance_count,
+         .leaf_offset = dst->leaf_nodes_offset,
+         .driver_offset = dst->driver_offset,
+         .instance_count = dst->instance_count,
+      };
+      state->pctx->encode_acceleration_structure(state->pctx, &info);
+   }
 }
 
 static void
@@ -4808,9 +4825,30 @@ handle_encode_as(struct vk_cmd_queue_entry *cmd, struct rendering_state *state)
 
    finish_fence(state);
 
+   const uint32_t driver_offset =
+      lvp_as_driver_offset(state->pctx->screen, encode->geometry_type, encode->leaf_count);
    lvp_encode_as(encode->dst, encode->intermediate_as_addr,
                  encode->intermediate_header_addr, encode->leaf_count,
-                 encode->geometry_type);
+                 encode->geometry_type, driver_offset);
+
+   const struct lvp_bvh_header *hdr =
+      (const void *)(uintptr_t)vk_acceleration_structure_get_va(encode->dst);
+   if (state->pctx->host_memory_written)
+      state->pctx->host_memory_written(state->pctx, hdr, encode->dst->size);
+   if (driver_offset && state->pctx->encode_acceleration_structure) {
+      const struct pipe_accel_encode_info info = {
+         .dst = vk_acceleration_structure_get_va(encode->dst),
+         .ir = encode->intermediate_as_addr,
+         .ir_header = encode->intermediate_header_addr,
+         .size = encode->dst->size,
+         .geometry = encode->geometry_type,
+         .leaf_count = encode->leaf_count,
+         .leaf_offset = hdr->leaf_nodes_offset,
+         .driver_offset = driver_offset,
+         .instance_count = hdr->instance_count,
+      };
+      state->pctx->encode_acceleration_structure(state->pctx, &info);
+   }
 }
 
 static void

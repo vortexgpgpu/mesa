@@ -658,6 +658,14 @@ struct pipe_screen {
                           struct pipe_memory_allocation *pmem);
 
    /**
+    * Optional. Bytes the driver adds to an acceleration structure of
+    * `leaf_count` leaf slots of VkGeometryTypeKHR `geometry` for an encoding
+    * of its own (pipe_context::encode_acceleration_structure); 0 for none.
+    */
+   uint32_t (*acceleration_structure_driver_size)(struct pipe_screen *screen,
+                                                 unsigned geometry, uint32_t leaf_count);
+
+   /**
     * Bind memory to a resource.
     */
    bool (*resource_bind_backing)(struct pipe_screen *screen,

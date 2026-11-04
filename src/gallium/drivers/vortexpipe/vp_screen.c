@@ -156,6 +156,14 @@ vp_screen_resident_dirty(struct pipe_screen *screen, const void *host,
    }
 }
 
+/* The RTU walks a scene of its own, which the device encodes into each
+ * acceleration structure next to lavapipe's (vp_raster_as_encode). */
+static uint32_t
+vp_accel_struct_driver_size(struct pipe_screen *screen, unsigned geometry, uint32_t leaf_count)
+{
+   return pipe_as_region_bytes(geometry, leaf_count);
+}
+
 bool
 vp_screen_has_rtu(struct pipe_screen *screen)
 {
@@ -2025,6 +2033,8 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vx_buffer_release(probe);
       }
    }
+   if (vps->has_rtu)
+      screen->acceleration_structure_driver_size = vp_accel_struct_driver_size;
 
    /* Tell the lavapipe frontend to leave Vulkan ray queries intact for
     * vortexpipe to lower (vp_nir_lower_ray_tracing_to_rtu) in the stages the

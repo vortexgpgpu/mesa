@@ -417,10 +417,25 @@ bool vp_screen_has_rtu(struct pipe_screen *screen);
  * that takes, all of which the asynchronous uploads still read, so vp_as_end
  * belongs after vx_queue_finish and nowhere earlier. */
 struct vp_as_ctx;
-struct vp_as_ctx *vp_as_begin(vx_device_h dev, vx_queue_h q, bool has_rtu);
+struct vp_as_ctx *vp_as_begin(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
+                             bool has_rtu);
 uint64_t vp_as_relocate(struct vp_as_ctx *c, uint64_t tlas_host);
 bool vp_as_ok(const struct vp_as_ctx *c);
 void vp_as_end(struct vp_as_ctx *c);
+
+/* The leading bytes of the build's IR header the encode reads: its active leaf
+ * and box-node counts. */
+#define VP_IR_HEADER_BYTES 32u
+
+/* Bytes of the build IR the encode of `info` reads. */
+struct pipe_accel_encode_info;
+uint32_t vp_as_ir_bytes(const struct pipe_accel_encode_info *info);
+
+/* For each of a TLAS's `slots` instance slots, the device address of the RTU
+ * scene of the BLAS lavapipe's instance node names, 0 for a null instance or
+ * an empty BLAS; every BLAS named is made resident and current on `q`. */
+bool vp_as_blas_scenes(struct pipe_screen *screen, vx_queue_h q, const void *tlas_host,
+                       uint32_t slots, uint64_t *out);
 
 /* One counting query: its type, and the device counters at its begin and the
  * difference at its end, which is folded into llvmpipe's own result once its

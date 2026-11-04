@@ -65,11 +65,16 @@
  * callback enables, never the application's. */
 #define RQ_RAY_FLAGS_MASK 0x3ffu
 
-/* lavapipe's lvp_bvh_instance_node, which vp_transcode_as places for each
+/* lavapipe's lvp_bvh_instance_node, which the device encode places for each
  * instance ID just below the scene base (VP_RTU_INST_TABLE_STRIDE apart). */
+#define LVP_INST_BVH_PTR_OFF  0
 #define LVP_INST_SBTFLAGS_OFF 12
 #define LVP_INST_WTO_OFF      16
 #define LVP_INST_OTW_OFF      72
+
+/* lavapipe's BLAS, which keeps its triangles by primitive index. */
+#define LVP_BVH_LEAF_NODES_OFF 32   /* lvp_bvh_header.leaf_nodes_offset */
+#define LVP_TRI_NODE_BYTES     48   /* lvp_bvh_triangle_node */
 
 struct rq_var {
    nir_variable *var;
@@ -643,9 +648,19 @@ lower_load(nir_builder *b, nir_intrinsic_instr *in, nir_def *index, struct rq_st
       return rq_load(b, index, &s->origin);
    case nir_ray_query_value_world_ray_direction:
       return rq_load(b, index, &s->dir);
+   case nir_ray_query_value_intersection_triangle_vertex_positions: {
+      /* From the BLAS the instance names, where lavapipe keeps its triangles
+       * in object space by primitive index, as its own walk reads them. */
+      nir_def *prim = rq_load(b, index, committed ? &s->c_prim : &s->k_prim);
+      nir_def *blas = nir_pack_64_2x32_split(b, inst_word(b, scene, inst, LVP_INST_BVH_PTR_OFF),
+                                             inst_word(b, scene, inst, LVP_INST_BVH_PTR_OFF + 4));
+      nir_def *leaves = nir_build_load_global(b, 1, 32,
+                                              nir_iadd_imm(b, blas, LVP_BVH_LEAF_NODES_OFF));
+      nir_def *off = nir_iadd(b, leaves, nir_imul_imm(b, prim, LVP_TRI_NODE_BYTES));
+      off = nir_iadd_imm(b, off, nir_intrinsic_column(in) * 3 * 4);
+      return nir_build_load_global(b, 3, 32, nir_iadd(b, blas, nir_u2u64(b, off)));
+   }
    default:
-      /* Triangle vertex positions need the BLAS leaf, which the transcoded
-       * scene does not keep addressable from a hit. */
       return nir_imm_zero(b, in->def.num_components, in->def.bit_size);
    }
 }
@@ -675,11 +690,15 @@ record_values_used(nir_function_impl *impl, bool committed)
          case nir_ray_query_value_intersection_instance_sbt_index:
          case nir_ray_query_value_intersection_object_to_world:
          case nir_ray_query_value_intersection_world_to_object:
+                                                                used |= CV_INST; break;
+         /* a candidate's instance-space ray is staged with it */
          case nir_ray_query_value_intersection_object_ray_origin:
          case nir_ray_query_value_intersection_object_ray_direction:
                                        used |= committed ? CV_INST : CV_ORAY; break;
          case nir_ray_query_value_intersection_candidate_aabb_opaque:
                                                                 used |= CV_GEOM; break;
+         case nir_ray_query_value_intersection_triangle_vertex_positions:
+                                                                used |= CV_INST | CV_PRIM; break;
          default: break;
          }
       }

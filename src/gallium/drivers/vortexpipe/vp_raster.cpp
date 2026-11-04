@@ -34,6 +34,7 @@
 
 #include "graphics.h"            /* vortex::graphics::rast_prim_t / rast_tile_header_t */
 #include "gfx_frontend_abi.h"    /* pipe_arg_t, setup_vertex_t, PIPE_STAGE_*, SETUP_* */
+#include "rtu_cfg.h"              /* RTU_SCENE_KIND_TRI_LIST */
 #include "gfx_sw_abi.h"          /* gfx_sw_texstate_t — SW sampler descriptor */
 #include "gfx_tess.h"            /* gfx_tess_patch_t, gfx_tess_draw_t, gfx_tess::process */
 #include "gfx_mesh_abi.h"        /* gfx_mesh_arg_t, gfx_task_arg_t */
@@ -206,7 +207,7 @@ struct vp_raster_pool {
    vx_module_h fe_module;
    vx_kernel_h k_setup, k_binning, k_resolve, k_blit, k_blit_raw, k_clear, k_texel_copy,
                k_tex_pack, k_scan, k_ia, k_setup_ia, k_stitch, k_mesh_post, k_mesh_launch,
-               k_bytecount;
+               k_bytecount, k_as;
    /* SW sampler / output-merger: small resident descriptors the FS reads
     * (tex via arg[1], om via arg[2]) when the unit is routed to software;
     * created once, rewritten per draw. */
@@ -268,12 +269,12 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
 enum vp_frontend_kernel {
    VP_FE_SETUP, VP_FE_BINNING, VP_FE_RESOLVE, VP_FE_BLIT, VP_FE_BLIT_RAW, VP_FE_CLEAR,
    VP_FE_TEXEL_COPY, VP_FE_TEX_PACK, VP_FE_SCAN, VP_FE_IA, VP_FE_SETUP_IA, VP_FE_STITCH,
-   VP_FE_MESH_POST, VP_FE_MESH_LAUNCH, VP_FE_BYTECOUNT, VP_FE_COUNT,
+   VP_FE_MESH_POST, VP_FE_MESH_LAUNCH, VP_FE_BYTECOUNT, VP_FE_AS, VP_FE_COUNT,
 };
 static const char *const vp_frontend_kernels[VP_FE_COUNT] = {
    "setup_k", "binning_k", "msaa_resolve_k", "blit_k", "blit_raw_k", "clear_k",
    "texel_copy_k", "tex_pack_k", "scan_k", "ia_k", "setup_ia_k", "tess_stitch_k",
-   "mesh_post_k", "mesh_launch_k", "bytecount_k",
+   "mesh_post_k", "mesh_launch_k", "bytecount_k", "as_k",
 };
 struct vp_frontend {
    vx_device_h dev;
@@ -366,6 +367,7 @@ vp_pool_module(vx_device_h dev, struct vp_raster_pool *pool)
    pool->k_mesh_post  = f.k[VP_FE_MESH_POST];
    pool->k_mesh_launch = f.k[VP_FE_MESH_LAUNCH];
    pool->k_bytecount  = f.k[VP_FE_BYTECOUNT];
+   pool->k_as         = f.k[VP_FE_AS];
    pool->fe_module    = f.module;
    return true;
 }
@@ -788,6 +790,126 @@ done:
    return ok;
 }
 
+/* The acceleration-structure encode: one CTA over the structure where it
+ * lives, through the submission's address table, which also carries the
+ * structure's bytes home when they are mirrored. */
+/* The empty scene a structure keeps when its encode fails: no root, no leaves. */
+static void
+vp_as_scene_empty(struct pipe_screen *screen, const struct pipe_accel_encode_info *info)
+{
+   uint8_t *scene = (uint8_t *)(uintptr_t)info->dst + info->driver_offset +
+                    pipe_as_table_bytes(info->geometry, info->leaf_count);
+   const uint32_t hdr[4] = { 0u, RTU_SCENE_KIND_TRI_LIST, 0u, 0u };
+   memcpy(scene, hdr, sizeof(hdr));
+   vp_screen_resident_dirty(screen, scene, sizeof(hdr));
+}
+
+/* Encode a structure's RTU scene on the device (as_k). The driver resolves
+ * every address it reads -- the structure, the build's IR and a TLAS's BLASes
+ * -- and brings just those spans up to date; the kernel's writes come home as
+ * the driver's region alone, and only when the structure is a mirror. */
+extern "C" bool
+vp_raster_as_encode(struct pipe_screen *screen, vx_device_h dev, struct vp_raster_pool *pool,
+                    const struct pipe_accel_encode_info *info)
+{
+   if (!pool || !info || !vp_pool_module(dev, pool))
+      return false;
+
+   vx_queue_h q = NULL;
+   vx_buffer_h scratch = NULL, blas_buf = NULL, dst_buf = NULL, tmp_buf = NULL;
+   uint64_t *blas = NULL;
+   bool ok = false;
+   uint32_t one = 1, gdim[1] = { 1 }, bdim[1] = { 1 }, dst_off = 0, tmp_off = 0;
+   pipe_as_arg_t arg{};
+   const uint8_t *dst = (const uint8_t *)(uintptr_t)info->dst;
+   const bool tlas = info->geometry == PIPE_AS_GEOM_INSTANCES;
+
+   VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(as)");
+   VP_CHECK(vx_device_max_occupancy_grid(dev, 1, &one, gdim, bdim),
+            "vx_device_max_occupancy_grid(as)");
+   if (bdim[0] > VP_FE_MAX_CTA)
+      bdim[0] = VP_FE_MAX_CTA;
+   {
+      /* No level of the tree, and no relink, has more work than there are
+       * leaves: a wider CTA only adds steps to every level's scan. */
+      uint64_t nt = 0;
+      VP_CHECK(vx_device_query(dev, VX_CAPS_NUM_THREADS, &nt), "vx_device_query(NUM_THREADS)");
+      const uint64_t w = nt ? nt : 1u;
+      const uint64_t need = DIV_ROUND_UP(MAX2(info->leaf_count, 1u), w) * w;
+      if (bdim[0] > need)
+         bdim[0] = (uint32_t)need;
+   }
+
+   arg.dst_addr = vp_screen_resident_addr(screen, dst, info->size, &dst_buf, &dst_off);
+   if (!arg.dst_addr || !vp_screen_resident_upload(screen, q, dst, info->size))
+      goto done;
+   if (info->ir) {
+      const void *irh = (const void *)(uintptr_t)info->ir_header;
+      const uint32_t ir_bytes = vp_as_ir_bytes(info);
+      const uint8_t *ir = (const uint8_t *)(uintptr_t)info->ir;
+      arg.ir_header_addr = vp_screen_resident_addr(screen, irh, VP_IR_HEADER_BYTES, &tmp_buf, &tmp_off);
+      if (!arg.ir_header_addr || !vp_screen_resident_upload(screen, q, irh, VP_IR_HEADER_BYTES))
+         goto done;
+      arg.ir_addr = vp_screen_resident_addr(screen, ir, MAX2(ir_bytes, 1u), &tmp_buf, &tmp_off);
+      if (!arg.ir_addr || !vp_screen_resident_upload(screen, q, ir, MAX2(ir_bytes, 1u)))
+         goto done;
+   }
+   if (tlas && info->leaf_count) {
+      const uint32_t bytes = info->leaf_count * (uint32_t)sizeof(uint64_t);
+      blas = (uint64_t *)calloc(info->leaf_count, sizeof(uint64_t));
+      if (!blas || !vp_as_blas_scenes(screen, q, dst, info->leaf_count, blas))
+         goto done;
+      VP_CHECK(vx_buffer_create(dev, bytes, VX_MEM_READ, &blas_buf), "vx_buffer_create(as blas)");
+      VP_CHECK(vx_buffer_address(blas_buf, &arg.blas_addr), "vx_buffer_address(as blas)");
+      VP_CHECK(vx_enqueue_write(q, blas_buf, 0, blas, bytes, 0, NULL, NULL),
+               "vx_enqueue_write(as blas)");
+   }
+   arg.op         = info->ir ? PIPE_AS_ENCODE : PIPE_AS_RELINK;
+   arg.geometry   = info->geometry;
+   arg.leaf_count = info->leaf_count;
+   arg.lvp_leaves = info->leaf_offset;
+   arg.scene_off  = info->driver_offset + pipe_as_table_bytes(info->geometry, info->leaf_count);
+   {
+      const uint64_t words = 2ull * (info->leaf_count + 2u) + 2ull * bdim[0];
+      VP_CHECK(vx_buffer_create(dev, words * 4u, 0, &scratch), "vx_buffer_create(as)");
+      VP_CHECK(vx_buffer_address(scratch, &arg.scratch_addr), "vx_buffer_address(as)");
+   }
+   {
+      vx_launch_info_t li{};
+      li.struct_size  = sizeof(li);
+      li.kernel       = pool->k_as;
+      li.args_host    = &arg;
+      li.args_size    = sizeof(arg);
+      li.ndim         = 1;
+      li.grid_dim[0]  = 1;
+      li.block_dim[0] = bdim[0];
+      vx_command_t cmd{};
+      cmd.type = VX_COMMAND_LAUNCH;
+      cmd.data.launch = &li;
+      VP_CHECK(vx_enqueue_draw(q, &cmd, 1, 0, NULL, NULL), "vx_enqueue_draw(as)");
+   }
+   {
+      /* The kernel writes the driver's region only. */
+      const uint32_t region = info->size - info->driver_offset;
+      if (!vp_screen_resident_shared(screen, dst, info->size))
+         VP_CHECK(vx_enqueue_read(q, (void *)(dst + info->driver_offset), dst_buf,
+                                  dst_off + info->driver_offset, region, 0, NULL, NULL),
+                  "vx_enqueue_read(as)");
+      ok = vp_queue_finish(q) == VX_SUCCESS;
+      if (ok)
+         vp_screen_tex_mirror_stale(screen, dst + info->driver_offset, region);
+   }
+
+done:
+   if (!ok)
+      vp_as_scene_empty(screen, info);
+   free(blas);
+   if (blas_buf) vx_buffer_release(blas_buf);
+   if (scratch) vx_buffer_release(scratch);
+   if (q) vx_queue_release(q);
+   return ok;
+}
+
 extern "C" bool
 vp_raster_texel_copy(vx_device_h dev, struct vp_raster_pool *pool, texel_copy_arg_t *arg,
                      const struct vp_span *src, const struct vp_span *dst)
@@ -1151,7 +1273,7 @@ vp_stage_table_build(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
                   continue;
                }
                if (!*asc) {
-                  *asc = vp_as_begin(dev, q, vp_screen_has_rtu(screen));
+                  *asc = vp_as_begin(screen, dev, q, vp_screen_has_rtu(screen));
                   if (!*asc) {
                      mesa_loge("vortexpipe: raster: no acceleration-structure context");
                      return false;
@@ -2355,7 +2477,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                      continue;
                   }
                   if (!asc) {
-                     asc = vp_as_begin(dev, q, vp_screen_has_rtu(screen));
+                     asc = vp_as_begin(screen, dev, q, vp_screen_has_rtu(screen));
                      if (!asc) {
                         mesa_loge("vortexpipe: raster: no acceleration-structure context");
                         goto done;

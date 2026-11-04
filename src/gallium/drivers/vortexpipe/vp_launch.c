@@ -18,6 +18,8 @@
 #include "vp_launch.h"
 #include "vp_private.h"        /* vp_screen_resident_addr */
 #include "gfx_fs_desc_abi.h"     /* GFX_FS_DESC_SLOTS (VS constant-buffer table) */
+#include "gfx_frontend_abi.h"    /* pipe_as_arg_t, PIPE_AS_INST_ENTRY_BYTES */
+#include "vulkan/runtime/bvh/vk_bvh.h"   /* the IR the encode kernel reads */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +29,7 @@
 #include <inttypes.h>
 
 #include "util/log.h"
+#include "util/hash_table.h"
 
 /* The i64 arg-block layout (VP_ARG_SLOTS, VP_ARG_SSBO_BASE) is the kernel ABI
  * defined in vp_nir_to_llvm.h — shared with the NIR->LLVM arg[i] reads. */
@@ -91,7 +94,8 @@ struct vp_as_ctx {
    unsigned    n_bufs;
    void       *stages[VP_MAX_BVH];
    unsigned    n_stages;
-   bool        has_rtu;   /* transcode AS to RTU scene instead of verbatim copy */
+   struct pipe_screen *screen;
+   bool        has_rtu;   /* the RTU walks its own scene; otherwise a verbatim copy */
    bool        ok;
 };
 
@@ -158,877 +162,156 @@ vp_copy_as(struct vp_as_ctx *c, const void *bvh_host)
    return dev_addr;
 }
 
-/* ── BVH transcode: lavapipe lvp_bvh → Vortex RTU scene ──────────────
- * The RTU walks its own scene format (sim/simx/rtu/rtu_types.h), not the
- * lvp_bvh layout. We collect the acceleration structure's opaque triangles
- * in world space (instance transforms applied), then build a CW-BVH4 scene
- * (scene_kind=2): a 16-byte header { root_offset, scene_kind, scene_bytes,
- * node_count } followed by 64-byte 4-wide internal nodes (common origin +
- * per-axis exponent, 8-bit quantized child AABBs) and 56-byte leaves
- * { 16-byte header (kind|count, geometry_index, _, prim_base) + 40-byte
- * triangle }. One triangle per leaf; the leaf's prim_base carries the
- * source triangle's gl_PrimitiveID. An empty AS degenerates to an empty
- * TriList (all-miss). Instancing-aware two-level TLAS transcode is a
- * follow-up. */
+/* ── The RTU scene of an acceleration structure ──────────────────────
+ * The device encodes it into the structure's own memory when the structure is
+ * built (vp_raster_as_encode), at the driver offset lavapipe records in its
+ * header: a TLAS's instance table (VP_RTU_INST_TABLE_STRIDE per instance), then
+ * the scene. Its instances name their BLASes by device address, so the scene is
+ * used where it lives: a launch resolves its address and brings the structure
+ * and every BLAS it names up to date on the device, which moves nothing for
+ * imported memory. */
+#define VP_BVH_DRIVER_OFFSET 36   /* lvp_bvh_header.driver_offset */
+static_assert(VP_RTU_INST_TABLE_STRIDE == PIPE_AS_INST_ENTRY_BYTES,
+              "the shaders read the instance table the encode writes");
+/* The IR layout gfx_as_k.h reads. */
+static_assert(offsetof(struct vk_ir_header, active_leaf_count) == 24, "vk_ir_header");
+static_assert(offsetof(struct vk_ir_header, ir_internal_node_count) == 28, "vk_ir_header");
+static_assert(offsetof(struct vk_ir_header, ir_internal_node_count) + 4 <= VP_IR_HEADER_BYTES,
+              "the encode reads the IR header's counts");
+static_assert(sizeof(struct vk_ir_box_node) == 36 &&
+              offsetof(struct vk_ir_box_node, children) == 24, "vk_ir_box_node");
+static_assert(sizeof(struct vk_ir_triangle_node) == 72 &&
+              offsetof(struct vk_ir_triangle_node, coords) == 24 &&
+              offsetof(struct vk_ir_triangle_node, triangle_id) == 60 &&
+              offsetof(struct vk_ir_triangle_node, geometry_id_and_flags) == 68,
+              "vk_ir_triangle_node");
+static_assert(sizeof(struct vk_ir_aabb_node) == 32 &&
+              offsetof(struct vk_ir_aabb_node, primitive_id) == 24 &&
+              offsetof(struct vk_ir_aabb_node, geometry_id_and_flags) == 28, "vk_ir_aabb_node");
+static_assert(sizeof(struct vk_ir_instance_node) == 96, "vk_ir_instance_node");
+#define RTU_SCENE_HDR_ACTIVE 12   /* the scene's active leaf count */
 
-/* lvp_bvh node layout (lvp_acceleration_structure.h). */
-#define LVP_BVH_HEADER_SIZE   40   /* sizeof(struct lvp_bvh_header) */
-#define LVP_NODE_TRIANGLE     0
-#define LVP_NODE_INTERNAL     1
-#define LVP_NODE_INSTANCE     2
-#define LVP_NODE_AABB         3
-#define LVP_NODE_INVALID      0xFFFFFFFFu
-#define LVP_BOX_CHILDREN_OFF  48   /* vk_aabb bounds[2] precede children[2] */
-#define LVP_TRI_GEOMFLAGS_OFF 44   /* coords[3][3]+padding+primitive_id      */
-#define LVP_INST_SBTFLAGS_OFF 12   /* bvh_ptr + custom_instance_and_mask      */
-#define LVP_INST_OTW_OFF      72   /* otw_matrix (object→world, mat3x4)       */
-#define LVP_INST_CUSTOM_OFF   8    /* custom_instance_and_mask                */
-#define LVP_INST_ID_OFF       68   /* instance_id                             */
-#define LVP_INST_NODE_BYTES   120  /* sizeof(struct lvp_bvh_instance_node)    */
-#define LVP_INST_WTO_OFF      16   /* wto_matrix (world→object, mat3x4)       */
-#define LVP_AABB_PRIM_OFF     24   /* lvp_bvh_aabb_node.primitive_id          */
-#define LVP_AABB_GEOMFLAGS_OFF 28  /* lvp_bvh_aabb_node.geometry_id_and_flags */
-#define LVP_INSTANCE_TRIANGLE_FACING_CULL_DISABLE (1u << 29)
-#define LVP_INSTANCE_TRIANGLE_FLIP_FACING         (1u << 28)
-
-/* Opacity lives in the top bits of two words: the geometry's own flag in a
- * triangle node's geometry_id_and_flags, and the instance's overrides in
- * sbt_offset_and_flags. A hit is opaque when the geometry (or the instance's
- * force) says so AND the instance does not force it non-opaque. Geometry-opaque
- * and instance-force-opaque deliberately occupy the same bit, so ORing the two
- * words and testing both bits is the whole rule -- the form
- * lvp_build_hit_is_opaque uses, kept identical here so the device and the CPU
- * traversal never disagree about which triangles need an any-hit decision. */
-#define LVP_GEOMETRY_OPAQUE              (1u << 31)
-#define LVP_INSTANCE_FORCE_OPAQUE        (1u << 31)
-#define LVP_INSTANCE_NO_FORCE_NOT_OPAQUE (1u << 30)
-#define LVP_OPAQUE_BITS \
-   (LVP_GEOMETRY_OPAQUE | LVP_INSTANCE_FORCE_OPAQUE | LVP_INSTANCE_NO_FORCE_NOT_OPAQUE)
-
-/* A BLAS walked without an enclosing instance takes the flags a default
- * instance would carry, so geometry opacity alone decides. */
-#define LVP_INSTANCE_FLAGS_DEFAULT       LVP_INSTANCE_NO_FORCE_NOT_OPAQUE
-
-/* RTU scene constants (rtu_types.h / rtu_bvh.h). */
-#define RTU_SCENE_HDR_BYTES   16
-#define RTU_TRI_STRIDE        40
-#define RTU_TRI_FLAGS_OFFSET  36
-#define RTU_TRI_FLAG_OPAQUE   0x1u
-#define RTU_SCENE_KIND_TRILIST 0u
-#define RTU_SCENE_KIND_BVH4    2u
-
-/* CW-BVH4 on-disk layout (rtu_bvh.h: VxBvhInternalNode / VxBvhLeafHeader). */
-#define RTU_BVH4_NODE_BYTES   64u
-#define RTU_BVH4_WIDTH        4u
-#define RTU_BVH4_OFF_ORIGIN   4u
-#define RTU_BVH4_OFF_EXP      16u
-#define RTU_BVH4_OFF_CHILD    20u
-#define RTU_BVH4_OFF_QMIN     36u
-#define RTU_BVH4_OFF_QMAX     48u
-#define RTU_BVH_LEAF_HDR_BYTES 16u
-#define RTU_BVH_KIND_INTERNAL  0u
-#define RTU_BVH_KIND_LEAF_TRI  1u
-#define RTU_BVH_COUNT_SHIFT    8u
-#define RTU_BVH_CHILD_LEAF_FLAG 0x80000000u
-#define RTU_BVH_KIND_LEAF_INST 2u
-#define RTU_BVH_KIND_LEAF_PROC 3u
-#define RTU_PROC_AABB_BYTES    24u
-#define RTU_BVH_FLAG_OPAQUE    0x1u
-#define RTU_BVH_FLAG_PROCEDURAL 0x2u
-#define RTU_BVH_INSTANCE_STRIDE     64u
-#define RTU_BVH_INSTANCE_BLAS_OFF   48u
-#define RTU_BVH_INSTANCE_CUSTOM_OFF 52u
-#define RTU_BVH_INSTANCE_ID_OFF     56u
-#define RTU_BVH_INSTANCE_CULL_OFF   60u
-#define RTU_INST_FLAGS_SHIFT        8u
-#define RTU_INST_FLAG_TRI_CULL_DIS  0x1u
-#define RTU_INST_FLAG_TRI_FLIP      0x2u
-#define RTU_INST_FLAG_FORCE_OPAQUE  0x4u
-#define RTU_INST_FLAG_FORCE_NO_OPQ  0x8u
-/* Scene offsets are 31-bit (bit 31 of a child word flags a leaf). */
-#define VP_RTU_SCENE_MAX_BYTES      0x7fffffffu
-
-/* One primitive a BLAS contributes, in object space: a triangle (v[0..8] =
- * v0, v1, v2), or -- RTU_BVH_FLAG_PROCEDURAL set in `flags` -- a procedural
- * AABB (v[0..2] = min, v[3..5] = max) that yields to the intersection shader. */
-struct vp_prim {
-   float    v[9];
-   uint32_t flags;      /* RTU_BVH_FLAG_OPAQUE | RTU_BVH_FLAG_PROCEDURAL */
-   uint32_t prim_id;    /* gl_PrimitiveID */
-   uint32_t geom_id;    /* lavapipe's geometry_id_and_flags: gl_GeometryIndexEXT
-                         * in bits 0..27, the geometry-opaque flag in bit 31.
-                         * The RTU reports it verbatim; readers mask. */
-};
-
-struct vp_prim_list {
-   struct vp_prim *p;
-   uint32_t count, cap;
-   bool ok;
-};
-
-/* One TLAS instance, as lavapipe laid it out. */
-struct vp_inst {
-   const uint8_t *blas;
-   float          otw[12];    /* object -> world, 3x4 row-major */
-   uint32_t       custom;     /* gl_InstanceCustomIndexEXT */
-   uint32_t       mask;       /* visibility mask */
-   uint32_t       flags;      /* RTU_INST_FLAG_* */
-   uint32_t       id;         /* gl_InstanceID */
-   uint8_t        node[LVP_INST_NODE_BYTES];   /* lavapipe's own record */
-};
-
-struct vp_inst_list {
-   struct vp_inst *p;
-   uint32_t count, cap;
-   bool ok;
-   bool has_geometry;         /* the walked AS is a BLAS, not a TLAS */
-};
-
-#define VP_LIST_PUSH(l, item)                                            \
-   do {                                                                  \
-      if ((l)->count == (l)->cap) {                                      \
-         uint32_t ncap = (l)->cap ? (l)->cap * 2 : 64;                   \
-         void *np = realloc((l)->p, (size_t)ncap * sizeof(*(l)->p));     \
-         if (!np) { (l)->ok = false; break; }                            \
-         (l)->p = np;                                                    \
-         (l)->cap = ncap;                                                \
-      }                                                                  \
-      (l)->p[(l)->count++] = (item);                                     \
-   } while (0)
-
-/* world = M(3x4 row-major) * [obj; 1]. */
-static void
-vp_xform_point(const float M[12], const float p[3], float out[3])
-{
-   for (int i = 0; i < 3; i++)
-      out[i] = M[i*4+0]*p[0] + M[i*4+1]*p[1] + M[i*4+2]*p[2] + M[i*4+3];
-}
-
-/* C = A ∘ B (both object→world 3x4; apply B then A). */
-static void
-vp_xform_compose(const float A[12], const float B[12], float C[12])
-{
-   for (int i = 0; i < 3; i++) {
-      for (int j = 0; j < 3; j++)
-         C[i*4+j] = A[i*4+0]*B[0*4+j] + A[i*4+1]*B[1*4+j] + A[i*4+2]*B[2*4+j];
-      C[i*4+3] = A[i*4+0]*B[0*4+3] + A[i*4+1]*B[1*4+3] + A[i*4+2]*B[2*4+3] + A[i*4+3];
-   }
-}
-
-/* Node-pointer stack for the lavapipe BVH walks. lavapipe's binary trees can
- * run deeper than any fixed recursion bound on large meshes, so the walks are
- * iterative and every subtree is visited. */
-struct vp_ptr_stack {
-   uint32_t *p;
-   uint32_t  count, cap;
-   bool      ok;
-};
-
-/* Collect a BLAS's primitives in object space. Opacity here is the geometry's
- * own: instance overrides travel in the instance record, where the RTU
- * composes them per instance, so one BLAS serves every instance of it. */
-static void
-vp_walk_blas(const uint8_t *bvh, uint32_t root, struct vp_prim_list *l)
-{
-   struct vp_ptr_stack st = { .ok = true };
-   VP_LIST_PUSH(&st, root);
-   while (st.ok && l->ok && st.count) {
-      const uint32_t node_ptr = st.p[--st.count];
-      if (node_ptr == LVP_NODE_INVALID)
-         continue;
-      const uint8_t *node = bvh + (node_ptr & ~7u);
-      switch (node_ptr & 7u) {
-      case LVP_NODE_INTERNAL: {
-         uint32_t c0, c1;
-         memcpy(&c0, node + LVP_BOX_CHILDREN_OFF + 0, 4);
-         memcpy(&c1, node + LVP_BOX_CHILDREN_OFF + 4, 4);
-         VP_LIST_PUSH(&st, c1);
-         VP_LIST_PUSH(&st, c0);
-         break;
-      }
-      case LVP_NODE_TRIANGLE: {
-         struct vp_prim pr;
-         uint32_t geom_flags = 0;
-         memcpy(pr.v, node, 36);                    /* coords[3][3] */
-         memcpy(&pr.prim_id, node + 40, 4);
-         memcpy(&geom_flags, node + LVP_TRI_GEOMFLAGS_OFF, 4);
-         pr.geom_id = geom_flags;
-         pr.flags = (geom_flags & LVP_GEOMETRY_OPAQUE) ? RTU_BVH_FLAG_OPAQUE : 0u;
-         VP_LIST_PUSH(l, pr);
-         break;
-      }
-      case LVP_NODE_AABB: {
-         struct vp_prim pr;
-         uint32_t geom_flags = 0;
-         memset(&pr, 0, sizeof pr);
-         memcpy(pr.v, node, 24);                    /* vk_aabb {min, max} */
-         memcpy(&pr.prim_id, node + LVP_AABB_PRIM_OFF, 4);
-         memcpy(&geom_flags, node + LVP_AABB_GEOMFLAGS_OFF, 4);
-         pr.geom_id = geom_flags;
-         pr.flags = RTU_BVH_FLAG_PROCEDURAL |
-                    ((geom_flags & LVP_GEOMETRY_OPAQUE) ? RTU_BVH_FLAG_OPAQUE : 0u);
-         VP_LIST_PUSH(l, pr);
-         break;
-      }
-      default:
-         break;
-      }
-   }
-   if (!st.ok)
-      l->ok = false;
-   free(st.p);
-}
-
-/* lavapipe's packed instance flags -> the RTU's (VkGeometryInstanceFlagBits). */
 static uint32_t
-vp_rtu_inst_flags(uint32_t sbt_offset_and_flags)
+vp_as_bytes(const uint8_t *h)
 {
-   uint32_t f = 0;
-   if (sbt_offset_and_flags & LVP_INSTANCE_TRIANGLE_FACING_CULL_DISABLE)
-      f |= RTU_INST_FLAG_TRI_CULL_DIS;
-   if (sbt_offset_and_flags & LVP_INSTANCE_TRIANGLE_FLIP_FACING)
-      f |= RTU_INST_FLAG_TRI_FLIP;
-   if (sbt_offset_and_flags & LVP_INSTANCE_FORCE_OPAQUE)
-      f |= RTU_INST_FLAG_FORCE_OPAQUE;
-   if (!(sbt_offset_and_flags & LVP_INSTANCE_NO_FORCE_NOT_OPAQUE))
-      f |= RTU_INST_FLAG_FORCE_NO_OPQ;
-   return f;
+   uint32_t ser = 0, inst = 0;
+   memcpy(&ser,  h + VP_BVH_SERIALIZATION_SIZE, sizeof ser);
+   memcpy(&inst, h + VP_BVH_INSTANCE_COUNT,     sizeof inst);
+   if (ser <= VP_ACCEL_SERIALIZATION_HDR + 8u * inst)
+      return 0;
+   return ser - VP_ACCEL_SERIALIZATION_HDR - 8u * inst;
 }
 
-static void
-vp_walk_tlas(const uint8_t *bvh, uint32_t root, struct vp_inst_list *il)
+/* The structure at `h` resident and current on the device, enqueued on `q`:
+ * its device address, or 0. */
+static uint64_t
+vp_as_resident(struct pipe_screen *screen, vx_queue_h q, const uint8_t *h, uint32_t size)
 {
-   struct vp_ptr_stack st = { .ok = true };
-   VP_LIST_PUSH(&st, root);
-   while (st.ok && il->ok && st.count) {
-      const uint32_t node_ptr = st.p[--st.count];
-      if (node_ptr == LVP_NODE_INVALID)
-         continue;
-      const uint8_t *node = bvh + (node_ptr & ~7u);
-      switch (node_ptr & 7u) {
-      case LVP_NODE_INTERNAL: {
-         uint32_t c0, c1;
-         memcpy(&c0, node + LVP_BOX_CHILDREN_OFF + 0, 4);
-         memcpy(&c1, node + LVP_BOX_CHILDREN_OFF + 4, 4);
-         VP_LIST_PUSH(&st, c1);
-         VP_LIST_PUSH(&st, c0);
-         break;
-      }
-      case LVP_NODE_INSTANCE: {
-         struct vp_inst in;
-         uint64_t blas = 0;
-         uint32_t cm = 0, sf = 0;
-         memcpy(&blas, node, 8);
-         memcpy(&cm, node + LVP_INST_CUSTOM_OFF, 4);
-         memcpy(&sf, node + LVP_INST_SBTFLAGS_OFF, 4);
-         memcpy(&in.id, node + LVP_INST_ID_OFF, 4);
-         memcpy(in.otw, node + LVP_INST_OTW_OFF, 48);
-         if (!blas)
-            break;
-         in.blas = (const uint8_t *)(uintptr_t)blas;
-         in.custom = cm & 0xffffffu;
-         in.mask = cm >> 24;
-         in.flags = vp_rtu_inst_flags(sf);
-         memcpy(in.node, node, LVP_INST_NODE_BYTES);
-         VP_LIST_PUSH(il, in);
-         break;
-      }
-      default:
-         il->has_geometry = true;
-         break;
-      }
-   }
-   if (!st.ok)
-      il->ok = false;
-   free(st.p);
+   vx_buffer_h buf = NULL;
+   uint32_t off = 0;
+   const uint64_t dev = vp_screen_resident_addr(screen, h, size, &buf, &off);
+   if (!dev || !vp_screen_resident_upload(screen, q, h, size))
+      return 0;
+   return dev;
 }
 
-/* ── CW-BVH4 builder (binned SAH, ≤4 children, 1 tri/leaf) ──
- * `order` is a permutation of triangle indices; a build node is a leaf
- * (one triangle) or an internal node fanning out to up to 4 children, formed by
- * splitting its largest range until it has four. */
-struct vp_bnode {
-   float    mn[3], mx[3];
-   uint32_t tri;                    /* leaf: source triangle index (prim id) */
-   int      child[RTU_BVH4_WIDTH];  /* internal: build-node indices */
-   int      nchild;
-   bool     leaf;
-};
-
-struct vp_bvh {
-   float    (*cmin)[3];             /* per-tri AABB min */
-   float    (*cmax)[3];             /* per-tri AABB max */
-   float    (*cen)[3];              /* per-tri centroid */
-   uint32_t *order;                 /* tri index permutation */
-   struct vp_bnode *nodes;          /* pre-sized: no realloc during build */
-   uint32_t  n_nodes;
-};
-
-#define VP_SAH_BINS 16
-
-static float
-vp_half_area(const float mn[3], const float mx[3])
-{
-   float dx = mx[0] - mn[0], dy = mx[1] - mn[1], dz = mx[2] - mn[2];
-   return dx * dy + dy * dz + dz * dx;
-}
-
-/* Binned-SAH binary split of order[start, start+count): bins the triangle
- * centroids along each axis, takes the plane of least
- * area(L)*n(L) + area(R)*n(R), and partitions order[] in place about it.
- * Returns the left count, 0 < m < count. Linear in `count`, so a whole build is
- * O(n log n) -- and the tree it yields is the one the RTU walks, so its quality
- * is paid for in every ray's traversal. */
-static uint32_t
-vp_bvh_split(struct vp_bvh *b, uint32_t start, uint32_t count)
-{
-   float cmn[3] = { 1e30f, 1e30f, 1e30f }, cmx[3] = { -1e30f, -1e30f, -1e30f };
-   for (uint32_t i = 0; i < count; i++) {
-      const float *c = b->cen[b->order[start + i]];
-      for (int a = 0; a < 3; a++) {
-         if (c[a] < cmn[a]) cmn[a] = c[a];
-         if (c[a] > cmx[a]) cmx[a] = c[a];
-      }
-   }
-
-   float best_cost = 1e38f;
-   int best_axis = -1, best_bin = 0;
-   for (int a = 0; a < 3; a++) {
-      const float ext = cmx[a] - cmn[a];
-      if (!(ext > 0.f))
-         continue;
-      const float scale = (float)VP_SAH_BINS / ext;
-      uint32_t cnt[VP_SAH_BINS] = { 0 };
-      float bmn[VP_SAH_BINS][3], bmx[VP_SAH_BINS][3];
-      for (int k = 0; k < VP_SAH_BINS; k++)
-         for (int d = 0; d < 3; d++) { bmn[k][d] = 1e30f; bmx[k][d] = -1e30f; }
-      for (uint32_t i = 0; i < count; i++) {
-         uint32_t t = b->order[start + i];
-         int k = (int)((b->cen[t][a] - cmn[a]) * scale);
-         if (k >= VP_SAH_BINS) k = VP_SAH_BINS - 1;
-         cnt[k]++;
-         for (int d = 0; d < 3; d++) {
-            if (b->cmin[t][d] < bmn[k][d]) bmn[k][d] = b->cmin[t][d];
-            if (b->cmax[t][d] > bmx[k][d]) bmx[k][d] = b->cmax[t][d];
-         }
-      }
-      /* Right-to-left suffix sweep, then a left-to-right sweep that prices each
-       * plane k (bins < k on the left). */
-      float rarea[VP_SAH_BINS];
-      uint32_t rcnt[VP_SAH_BINS];
-      float mn[3] = { 1e30f, 1e30f, 1e30f }, mx[3] = { -1e30f, -1e30f, -1e30f };
-      uint32_t n = 0;
-      for (int k = VP_SAH_BINS - 1; k > 0; k--) {
-         n += cnt[k];
-         for (int d = 0; d < 3; d++) {
-            if (bmn[k][d] < mn[d]) mn[d] = bmn[k][d];
-            if (bmx[k][d] > mx[d]) mx[d] = bmx[k][d];
-         }
-         rarea[k] = n ? vp_half_area(mn, mx) : 0.f;
-         rcnt[k] = n;
-      }
-      for (int d = 0; d < 3; d++) { mn[d] = 1e30f; mx[d] = -1e30f; }
-      n = 0;
-      for (int k = 1; k < VP_SAH_BINS; k++) {
-         n += cnt[k - 1];
-         for (int d = 0; d < 3; d++) {
-            if (bmn[k - 1][d] < mn[d]) mn[d] = bmn[k - 1][d];
-            if (bmx[k - 1][d] > mx[d]) mx[d] = bmx[k - 1][d];
-         }
-         if (!n || !rcnt[k])
-            continue;
-         float cost = vp_half_area(mn, mx) * (float)n + rarea[k] * (float)rcnt[k];
-         if (cost < best_cost) {
-            best_cost = cost;
-            best_axis = a;
-            best_bin  = k;
-         }
-      }
-   }
-   /* Coincident centroids leave no plane to price; any balanced cut is as good. */
-   if (best_axis < 0)
-      return count / 2;
-
-   const float scale = (float)VP_SAH_BINS / (cmx[best_axis] - cmn[best_axis]);
-   uint32_t i = start, j = start + count;
-   while (i < j) {
-      uint32_t t = b->order[i];
-      int k = (int)((b->cen[t][best_axis] - cmn[best_axis]) * scale);
-      if (k >= VP_SAH_BINS) k = VP_SAH_BINS - 1;
-      if (k < best_bin) {
-         i++;
-      } else {
-         b->order[i] = b->order[--j];
-         b->order[j] = t;
-      }
-   }
-   uint32_t m = i - start;
-   return (m == 0 || m == count) ? count / 2 : m;
-}
-
-/* Build the subtree over order[start, start+count); returns its node id. */
-static int
-vp_bvh_build(struct vp_bvh *b, uint32_t start, uint32_t count)
-{
-   int id = (int)b->n_nodes++;
-   struct vp_bnode *n = &b->nodes[id];
-   memset(n, 0, sizeof(*n));
-   if (count == 1) {
-      n->leaf = true;
-      n->tri  = b->order[start];
-      memcpy(n->mn, b->cmin[n->tri], sizeof n->mn);
-      memcpy(n->mx, b->cmax[n->tri], sizeof n->mx);
-      return id;
-   }
-   /* Partition into up to RTU_BVH4_WIDTH child ranges: repeatedly SAH-split
-    * the largest range that still holds more than one triangle. */
-   uint32_t rs[RTU_BVH4_WIDTH], rc[RTU_BVH4_WIDTH];
-   int nr = 1;
-   rs[0] = start; rc[0] = count;
-   while (nr < (int)RTU_BVH4_WIDTH) {
-      int best = -1;
-      uint32_t bestc = 1;
-      for (int i = 0; i < nr; i++)
-         if (rc[i] > bestc) { bestc = rc[i]; best = i; }
-      if (best < 0) break;
-      uint32_t s = rs[best], c = rc[best];
-      uint32_t m = vp_bvh_split(b, s, c);
-      rs[best] = s;     rc[best] = m;
-      rs[nr]   = s + m; rc[nr]   = c - m; nr++;
-   }
-   int kids[RTU_BVH4_WIDTH], nk = 0;
-   for (int i = 0; i < nr; i++)
-      if (rc[i] > 0) kids[nk++] = vp_bvh_build(b, rs[i], rc[i]);
-   n = &b->nodes[id];   /* nodes[] is pre-sized; the pointer is still valid */
-   n->leaf = false;
-   n->nchild = nk;
-   for (int a = 0; a < 3; a++) { n->mn[a] = 1e30f; n->mx[a] = -1e30f; }
-   for (int i = 0; i < nk; i++) {
-      n->child[i] = kids[i];
-      const struct vp_bnode *c = &b->nodes[kids[i]];
-      for (int a = 0; a < 3; a++) {
-         if (c->mn[a] < n->mn[a]) n->mn[a] = c->mn[a];
-         if (c->mx[a] > n->mx[a]) n->mx[a] = c->mx[a];
-      }
-   }
-   return id;
-}
-
-
+/* The device address of the RTU scene of the BLAS lavapipe's instance node
+ * `blas` names, after making it resident: 0 for a null instance or a BLAS with
+ * nothing to walk. `seen` maps BLASes already resolved for this structure. */
 static bool
-vp_bvh_init(struct vp_bvh *b, uint32_t n)
+vp_blas_scene(struct pipe_screen *screen, vx_queue_h q, struct hash_table_u64 *seen,
+              uint64_t blas, uint64_t *out)
 {
-   memset(b, 0, sizeof *b);
-   b->cmin  = malloc((size_t)n * sizeof(*b->cmin));
-   b->cmax  = malloc((size_t)n * sizeof(*b->cmax));
-   b->cen   = malloc((size_t)n * sizeof(*b->cen));
-   b->order = malloc((size_t)n * sizeof(*b->order));
-   b->nodes = malloc((size_t)(2 * n) * sizeof(*b->nodes));   /* <= 2N-1 nodes */
-   if (!b->cmin || !b->cmax || !b->cen || !b->order || !b->nodes)
+   *out = 0;
+   if (!blas)
+      return true;
+   void *hit = _mesa_hash_table_u64_search(seen, blas);
+   if (hit) {
+      *out = (uint64_t)(uintptr_t)hit - 1u;
+      return true;
+   }
+   const uint8_t *bh = (const uint8_t *)(uintptr_t)blas;
+   uint32_t inst = 0, drv = 0, active = 0;
+   memcpy(&inst, bh + VP_BVH_INSTANCE_COUNT, sizeof inst);
+   memcpy(&drv,  bh + VP_BVH_DRIVER_OFFSET,  sizeof drv);
+   const uint32_t bsize = vp_as_bytes(bh);
+   if (!bsize || !drv)
       return false;
-   for (uint32_t i = 0; i < n; i++)
-      b->order[i] = i;
+   const uint32_t scene = drv + inst * VP_RTU_INST_TABLE_STRIDE;
+   memcpy(&active, bh + scene + RTU_SCENE_HDR_ACTIVE, sizeof active);
+   const uint64_t dev = vp_as_resident(screen, q, bh, bsize);
+   if (!dev)
+      return false;
+   if (active)
+      *out = dev + scene;
+   _mesa_hash_table_u64_insert(seen, blas, (void *)(uintptr_t)(*out + 1u));
    return true;
 }
 
-static void
-vp_bvh_fini(struct vp_bvh *b)
+/* Bytes of the build IR the encode of `info` reads: its leaf slots, then its
+ * box nodes. */
+uint32_t
+vp_as_ir_bytes(const struct pipe_accel_encode_info *info)
 {
-   free(b->cmin); free(b->cmax); free(b->cen); free(b->order); free(b->nodes);
+   const struct vk_ir_header *irh = (const struct vk_ir_header *)(uintptr_t)info->ir_header;
+   const uint32_t leaf = info->geometry == PIPE_AS_GEOM_TRIANGLES ? sizeof(struct vk_ir_triangle_node)
+                       : info->geometry == PIPE_AS_GEOM_AABBS     ? sizeof(struct vk_ir_aabb_node)
+                                                                  : sizeof(struct vk_ir_instance_node);
+   return info->leaf_count * leaf + irh->ir_internal_node_count * sizeof(struct vk_ir_box_node);
 }
 
-static void
-vp_bvh_set_box(struct vp_bvh *b, uint32_t i, const float mn[3], const float mx[3])
+/* For each of the TLAS's `slots` instance slots, the scene of the BLAS it
+ * names (vp_blas_scene); every BLAS is made resident once. */
+bool
+vp_as_blas_scenes(struct pipe_screen *screen, vx_queue_h q, const void *tlas_host,
+                  uint32_t slots, uint64_t *out)
 {
-   for (int a = 0; a < 3; a++) {
-      b->cmin[i][a] = mn[a];
-      b->cmax[i][a] = mx[a];
-      b->cen[i][a]  = 0.5f * (mn[a] + mx[a]);
+   const uint8_t *h = tlas_host;
+   uint32_t leaves = 0;
+   memcpy(&leaves, h + VP_BVH_LEAF_NODES_OFFSET, sizeof leaves);
+   struct hash_table_u64 *seen = _mesa_hash_table_u64_create(NULL);
+   if (!seen)
+      return false;
+   bool ok = true;
+   for (uint32_t i = 0; ok && i < slots; i++) {
+      uint64_t blas = 0;
+      memcpy(&blas, h + leaves + (size_t)i * VP_BVH_INSTANCE_NODE_SIZE, sizeof blas);
+      ok = vp_blas_scene(screen, q, seen, blas, &out[i]);
    }
+   _mesa_hash_table_u64_destroy(seen);
+   return ok;
 }
 
-/* Per-axis exponent so the node extent maps into the [0,255] uint8 grid:
- * step = 2^exp ≥ ext/255. */
-static void
-vp_bvh_choose_exp(const float mn[3], const float mx[3], int exp[3])
-{
-   for (int a = 0; a < 3; a++) {
-      float ext = mx[a] - mn[a];
-      if (ext <= 0.f) { exp[a] = -16; continue; }
-      int e = (int)ceilf(log2f(ext / 255.0f));
-      if (e < -16) e = -16;
-      /* ext and log2f round in fp32: grow e until the RTU's decode of q=255
-       * (origin + 255*2^e, in fp32) reaches the node's max */
-      while (e < 16 && mn[a] + 255.0f * ldexpf(1.0f, e) < mx[a])
-         e++;
-      if (e >  16) e =  16;
-      exp[a] = e;
-   }
-}
-
-/* Conservative quantization w.r.t. the RTU's fp32 decode origin + q*2^exp:
- * the decoded box must contain [v_lo, v_hi]. The offset is taken exactly in
- * double (fp32 v - origin can round inward), then nudged against the decode. */
-static uint8_t
-vp_quant(float v, float origin, int exp, bool hi)
-{
-   const float step = ldexpf(1.0f, exp);
-   double t = ((double)v - (double)origin) / (double)step;
-   double q = hi ? ceil(t) : floor(t);
-   if (q < 0.0)   q = 0.0;
-   if (q > 255.0) q = 255.0;
-   while (hi && q < 255.0 && origin + (float)q * step < v)
-      q += 1.0;
-   while (!hi && q > 0.0 && origin + (float)q * step > v)
-      q -= 1.0;
-   return (uint8_t)q;
-}
-
-/* The scene under construction: one buffer every BLAS and the TLAS append to,
- * addressed by byte offset from its base (the RTU's scene-relative offsets). */
-struct vp_sbuf {
-   uint8_t *buf;
-   uint32_t size, cap;
-   bool ok;
-};
-
-static uint32_t
-vp_sbuf_alloc(struct vp_sbuf *sb, uint32_t bytes)
-{
-   uint32_t off = sb->size;
-   if (!sb->ok)
-      return 0;
-   if ((uint64_t)off + bytes > VP_RTU_SCENE_MAX_BYTES) {
-      sb->ok = false;
-      return 0;
-   }
-   if (off + bytes > sb->cap) {
-      uint32_t ncap = sb->cap ? sb->cap : 4096;
-      while (ncap < off + bytes)
-         ncap *= 2;
-      uint8_t *nb = realloc(sb->buf, ncap);
-      if (!nb) { sb->ok = false; return 0; }
-      memset(nb + sb->cap, 0, ncap - sb->cap);
-      sb->buf = nb;
-      sb->cap = ncap;
-   }
-   sb->size = off + bytes;
-   return off;
-}
-
-/* Leaf encoders for vp_bvh_emit: a BLAS leaf holds one primitive, a TLAS leaf
- * one instance. */
-struct vp_leaf_ops {
-   uint32_t (*size)(const void *ctx, uint32_t item);
-   void     (*write)(const void *ctx, uint32_t item, uint8_t *dst);
-   const void *ctx;
-};
-
-/* Append a built tree to the scene; returns its root's offset. Offsets are
- * reserved for every node before any is written, since reserving may move the
- * buffer. */
-static uint32_t
-vp_bvh_emit(const struct vp_bvh *b, int root, const struct vp_leaf_ops *lo,
-            struct vp_sbuf *sb)
-{
-   uint32_t *off = malloc((size_t)b->n_nodes * sizeof(uint32_t));
-   if (!off) { sb->ok = false; return 0; }
-   for (uint32_t i = 0; i < b->n_nodes; i++) {
-      const struct vp_bnode *n = &b->nodes[i];
-      off[i] = vp_sbuf_alloc(sb, n->leaf ? lo->size(lo->ctx, n->tri)
-                                         : RTU_BVH4_NODE_BYTES);
-   }
-   if (!sb->ok) { free(off); return 0; }
-   for (uint32_t i = 0; i < b->n_nodes; i++) {
-      const struct vp_bnode *n = &b->nodes[i];
-      uint8_t *p = sb->buf + off[i];
-      if (n->leaf) {
-         lo->write(lo->ctx, n->tri, p);
-         continue;
-      }
-      uint32_t kind = RTU_BVH_KIND_INTERNAL | ((uint32_t)n->nchild << RTU_BVH_COUNT_SHIFT);
-      memcpy(p, &kind, 4);
-      memcpy(p + RTU_BVH4_OFF_ORIGIN, n->mn, 12);
-      int exp[3];
-      vp_bvh_choose_exp(n->mn, n->mx, exp);
-      int8_t *pe = (int8_t *)(p + RTU_BVH4_OFF_EXP);
-      pe[0] = (int8_t)exp[0]; pe[1] = (int8_t)exp[1]; pe[2] = (int8_t)exp[2];
-      uint8_t *qmin = p + RTU_BVH4_OFF_QMIN;
-      uint8_t *qmax = p + RTU_BVH4_OFF_QMAX;
-      for (int k = 0; k < n->nchild; k++) {
-         const struct vp_bnode *c = &b->nodes[n->child[k]];
-         uint32_t cw = off[n->child[k]] | (c->leaf ? RTU_BVH_CHILD_LEAF_FLAG : 0u);
-         memcpy(p + RTU_BVH4_OFF_CHILD + 4 * k, &cw, 4);
-         for (int a = 0; a < 3; a++) {
-            qmin[k * 3 + a] = vp_quant(c->mn[a], n->mn[a], exp[a], false);
-            qmax[k * 3 + a] = vp_quant(c->mx[a], n->mn[a], exp[a], true);
-         }
-      }
-   }
-   uint32_t r = off[root];
-   free(off);
-   return r;
-}
-
-static uint32_t
-vp_prim_leaf_size(const void *ctx, uint32_t i)
-{
-   const struct vp_prim *pr = &((const struct vp_prim *)ctx)[i];
-   return RTU_BVH_LEAF_HDR_BYTES + ((pr->flags & RTU_BVH_FLAG_PROCEDURAL)
-                                    ? RTU_PROC_AABB_BYTES : RTU_TRI_STRIDE);
-}
-
-static void
-vp_prim_leaf_write(const void *ctx, uint32_t i, uint8_t *p)
-{
-   const struct vp_prim *pr = &((const struct vp_prim *)ctx)[i];
-   const bool proc = (pr->flags & RTU_BVH_FLAG_PROCEDURAL) != 0;
-   uint32_t hdr[4] = {
-      (proc ? RTU_BVH_KIND_LEAF_PROC : RTU_BVH_KIND_LEAF_TRI) | (1u << RTU_BVH_COUNT_SHIFT),
-      pr->geom_id,          /* gl_GeometryIndexEXT */
-      proc ? pr->flags : 0u,/* a procedural leaf carries its flags word here */
-      pr->prim_id,          /* prim_base = gl_PrimitiveID */
-   };
-   memcpy(p, hdr, sizeof hdr);
-   if (proc) {
-      memcpy(p + RTU_BVH_LEAF_HDR_BYTES, pr->v, 24);
-   } else {
-      memcpy(p + RTU_BVH_LEAF_HDR_BYTES, pr->v, 36);
-      memcpy(p + RTU_BVH_LEAF_HDR_BYTES + RTU_TRI_FLAGS_OFFSET, &pr->flags, 4);
-   }
-}
-
-/* One distinct BLAS in the scene. */
-struct vp_blas_entry {
-   const uint8_t *host;
-   uint32_t       root;      /* scene offset of its root node */
-   float          mn[3], mx[3];
-   bool           empty;
-};
-
-/* Build one BLAS into the scene. Its primitives are gathered from lavapipe's
- * BVH and rebuilt with binned SAH into the RTU's CW-BVH4 format. */
-static void
-vp_emit_blas(const uint8_t *host, struct vp_blas_entry *e, struct vp_sbuf *sb)
-{
-   struct vp_prim_list l = { .ok = true };
-   vp_walk_blas(host, LVP_BVH_HEADER_SIZE | LVP_NODE_INTERNAL, &l);
-   e->host = host;
-   e->empty = true;
-   if (!l.ok) { sb->ok = false; free(l.p); return; }
-   if (l.count == 0) { free(l.p); return; }
-
-   struct vp_bvh b;
-   if (!vp_bvh_init(&b, l.count)) { sb->ok = false; vp_bvh_fini(&b); free(l.p); return; }
-   for (uint32_t i = 0; i < l.count; i++) {
-      const float *v = l.p[i].v;
-      float mn[3], mx[3];
-      if (l.p[i].flags & RTU_BVH_FLAG_PROCEDURAL) {
-         memcpy(mn, v, 12);
-         memcpy(mx, v + 3, 12);
-      } else {
-         for (int a = 0; a < 3; a++) {
-            mn[a] = fminf(v[a], fminf(v[3 + a], v[6 + a]));
-            mx[a] = fmaxf(v[a], fmaxf(v[3 + a], v[6 + a]));
-         }
-      }
-      vp_bvh_set_box(&b, i, mn, mx);
-   }
-   int root = vp_bvh_build(&b, 0, l.count);
-   struct vp_leaf_ops lo = { vp_prim_leaf_size, vp_prim_leaf_write, l.p };
-   e->root = vp_bvh_emit(&b, root, &lo, sb);
-   memcpy(e->mn, b.nodes[root].mn, 12);
-   memcpy(e->mx, b.nodes[root].mx, 12);
-   e->empty = false;
-   vp_bvh_fini(&b);
-   free(l.p);
-}
-
-/* A TLAS leaf: one LEAF_INST record naming its BLAS's root. */
-struct vp_tlas_leaf_ctx {
-   const struct vp_inst *inst;
-   const uint32_t       *blas_root;   /* per instance */
-};
-
-static uint32_t
-vp_inst_leaf_size(const void *ctx, uint32_t i)
-{
-   (void)ctx; (void)i;
-   return RTU_BVH_LEAF_HDR_BYTES + RTU_BVH_INSTANCE_STRIDE;
-}
-
-static void
-vp_inst_leaf_write(const void *ctx, uint32_t i, uint8_t *p)
-{
-   const struct vp_tlas_leaf_ctx *c = ctx;
-   const struct vp_inst *in = &c->inst[i];
-   uint32_t kind = RTU_BVH_KIND_LEAF_INST | (1u << RTU_BVH_COUNT_SHIFT);
-   memcpy(p, &kind, 4);
-   uint8_t *rec = p + RTU_BVH_LEAF_HDR_BYTES;
-   /* The world->object matrix: the RTU transforms the ray into object space
-    * with it. lavapipe keeps it in its instance node already (its inverse of
-    * the application's object->world transform), so the hardware needs no
-    * inversion of its own. */
-   memcpy(rec, in->node + LVP_INST_WTO_OFF, 48);
-   uint32_t cull = (in->mask & 0xffu) | (in->flags << RTU_INST_FLAGS_SHIFT);
-   memcpy(rec + RTU_BVH_INSTANCE_BLAS_OFF, &c->blas_root[i], 4);
-   memcpy(rec + RTU_BVH_INSTANCE_CUSTOM_OFF, &in->custom, 4);
-   memcpy(rec + RTU_BVH_INSTANCE_ID_OFF, &in->id, 4);
-   memcpy(rec + RTU_BVH_INSTANCE_CULL_OFF, &cull, 4);
-}
-
-/* World-space bounds of an instance: its BLAS root box through its transform. */
-static void
-vp_inst_bounds(const float otw[12], const float mn[3], const float mx[3],
-               float wmn[3], float wmx[3])
-{
-   for (int a = 0; a < 3; a++) { wmn[a] = 1e30f; wmx[a] = -1e30f; }
-   for (int k = 0; k < 8; k++) {
-      float p[3] = { (k & 1) ? mx[0] : mn[0], (k & 2) ? mx[1] : mn[1],
-                     (k & 4) ? mx[2] : mn[2] };
-      float w[3];
-      vp_xform_point(otw, p, w);
-      for (int a = 0; a < 3; a++) {
-         wmn[a] = fminf(wmn[a], w[a]);
-         wmx[a] = fmaxf(wmx[a], w[a]);
-      }
-   }
-}
-
-/* Transcode the lavapipe AS at `tlas_host` into a two-level RTU CW-BVH4 scene
- * in device memory: one SAH BVH per distinct BLAS, shared by all its instances,
- * under a TLAS of LEAF_INST records the RTU descends with each instance's
- * transform, custom index, ID, mask and flags -- the instancing model of a
- * hardware ray tracer.
- *
- * The RTU hit record names an instance only by ID, so an instance table sits
- * just below the scene base: entry k, at base - VP_RTU_INST_TABLE_STRIDE*(k+1),
- * is a verbatim copy of lavapipe's lvp_bvh_instance_node for gl_InstanceID k.
- * A shader turns the reported ID into that address and reads the SBT offset,
- * transforms and IDs exactly as it would from lavapipe's own node.
- * Returns the scene's device address (0 on failure). */
 static uint64_t
-vp_transcode_as(struct vp_as_ctx *c, const void *tlas_host)
+vp_rtu_scene(struct vp_as_ctx *c, const void *as_host)
 {
-   struct vp_inst_list il = { .ok = true };
-   vp_walk_tlas((const uint8_t *)tlas_host, LVP_BVH_HEADER_SIZE | LVP_NODE_INTERNAL, &il);
-   if (il.has_geometry && il.count == 0) {
-      /* The handle names a BLAS: trace it as one identity instance. */
-      static const float kIdentity[12] = { 1,0,0,0, 0,1,0,0, 0,0,1,0 };
-      struct vp_inst in = { .blas = tlas_host, .mask = 0xffu };
-      const uint32_t cm = 0xffu << 24, sf = LVP_INSTANCE_FLAGS_DEFAULT;
-      memcpy(in.otw, kIdentity, sizeof kIdentity);
-      memcpy(in.node + LVP_INST_CUSTOM_OFF, &cm, 4);
-      memcpy(in.node + LVP_INST_SBTFLAGS_OFF, &sf, 4);
-      memcpy(in.node + LVP_INST_WTO_OFF, kIdentity, sizeof kIdentity);
-      memcpy(in.node + LVP_INST_OTW_OFF, kIdentity, sizeof kIdentity);
-      VP_LIST_PUSH(&il, in);
+   const uint8_t *h = as_host;
+   uint32_t inst = 0, drv = 0;
+   memcpy(&inst, h + VP_BVH_INSTANCE_COUNT, sizeof inst);
+   memcpy(&drv,  h + VP_BVH_DRIVER_OFFSET,  sizeof drv);
+   const uint32_t size = vp_as_bytes(h);
+   if (!drv || !size) {
+      mesa_loge("vortexpipe: launch: acceleration structure has no RTU scene");
+      c->ok = false;
+      return 0;
    }
-   if (!il.ok) { free(il.p); c->ok = false; return 0; }
-
-   struct vp_sbuf sb = { .ok = true };
-   vp_sbuf_alloc(&sb, RTU_SCENE_HDR_BYTES);
-
-   /* Every distinct BLAS once. */
-   struct vp_blas_entry *blas = calloc(il.count ? il.count : 1, sizeof *blas);
-   uint32_t *inst_blas = calloc(il.count ? il.count : 1, sizeof *inst_blas);
-   uint32_t n_blas = 0, max_id = 0;
-   if (!blas || !inst_blas) sb.ok = false;
-   for (uint32_t i = 0; sb.ok && i < il.count; i++) {
-      uint32_t k = 0;
-      while (k < n_blas && blas[k].host != il.p[i].blas)
-         k++;
-      if (k == n_blas)
-         vp_emit_blas(il.p[i].blas, &blas[n_blas++], &sb);
-      inst_blas[i] = k;
-      if (il.p[i].id > max_id) max_id = il.p[i].id;
+   const uint64_t dev = vp_as_resident(c->screen, c->q, h, size);
+   if (!dev) {
+      c->ok = false;
+      return 0;
    }
-
-   /* The TLAS over the non-empty instances. */
-   uint32_t n_live = 0;
-   for (uint32_t i = 0; sb.ok && i < il.count; i++) {
-      if (blas[inst_blas[i]].empty)
-         continue;
-      il.p[n_live] = il.p[i];
-      inst_blas[n_live] = inst_blas[i];
-      n_live++;
-   }
-   uint32_t hdr[4] = { 0, RTU_SCENE_KIND_TRILIST, 0, 0 };   /* empty: all-miss */
-   if (sb.ok && n_live) {
-      struct vp_bvh b;
-      uint32_t *roots = malloc(n_live * sizeof *roots);
-      if (!roots || !vp_bvh_init(&b, n_live)) {
-         sb.ok = false;
-      } else {
-         for (uint32_t i = 0; i < n_live; i++) {
-            const struct vp_blas_entry *e = &blas[inst_blas[i]];
-            float wmn[3], wmx[3];
-            vp_inst_bounds(il.p[i].otw, e->mn, e->mx, wmn, wmx);
-            vp_bvh_set_box(&b, i, wmn, wmx);
-            roots[i] = e->root;
-         }
-         int root = vp_bvh_build(&b, 0, n_live);
-         struct vp_tlas_leaf_ctx lc = { il.p, roots };
-         struct vp_leaf_ops lo = { vp_inst_leaf_size, vp_inst_leaf_write, &lc };
-         hdr[0] = vp_bvh_emit(&b, root, &lo, &sb);
-         hdr[1] = RTU_SCENE_KIND_BVH4;
-         hdr[3] = b.n_nodes;
+   /* A TLAS's instance slots, an inactive one included; lavapipe zeroes a
+    * slot the tree does not reference. */
+   if (inst) {
+      uint64_t *scenes = malloc((size_t)inst * sizeof(uint64_t));
+      if (!scenes || !vp_as_blas_scenes(c->screen, c->q, h, inst, scenes)) {
+         free(scenes);
+         c->ok = false;
+         return 0;
       }
-      vp_bvh_fini(&b);
-      free(roots);
+      free(scenes);
    }
-   hdr[2] = sb.size;
-   if (sb.ok)
-      memcpy(sb.buf, hdr, sizeof hdr);
-
-   /* Prefix the instance table; its stride keeps the scene 64-B aligned. */
-   const uint32_t n_ids = il.count ? max_id + 1 : 0;
-   const uint32_t tbl = n_ids * VP_RTU_INST_TABLE_STRIDE;
-   uint8_t *img = sb.ok ? calloc(1, (size_t)tbl + sb.size) : NULL;
-   if (img) {
-      for (uint32_t i = 0; i < n_live; i++)
-         memcpy(img + tbl - VP_RTU_INST_TABLE_STRIDE * (il.p[i].id + 1u),
-                il.p[i].node, LVP_INST_NODE_BYTES);
-      memcpy(img + tbl, sb.buf, sb.size);
-   }
-   const uint32_t img_size = tbl + sb.size;
-   vp_dbg("vortexpipe: RTU scene: %u instance(s), %u BLAS, %u bytes",
-          n_live, n_blas, sb.size);
-   /* VORTEXPIPE_DUMP_SCENE=<prefix>: write each transcoded scene image to
-    * <prefix>.<n>.bin (the scene base is at byte offset `tbl`, logged). */
-   const char *dump = getenv("VORTEXPIPE_DUMP_SCENE");
-   if (img && dump) {
-      static unsigned dump_seq;
-      char path[512];
-      snprintf(path, sizeof path, "%s.%u.bin", dump, dump_seq++);
-      FILE *f = fopen(path, "wb");
-      if (f) {
-         fwrite(img, 1, img_size, f);
-         fclose(f);
-         mesa_logi("vortexpipe: dumped RTU scene to %s (base offset %u, %u instance(s))",
-                   path, tbl, n_live);
-      }
-   }
-   free(sb.buf); free(blas); free(inst_blas); free(il.p);
-   if (!img) { c->ok = false; return 0; }
-
-   if (c->n_bufs >= VP_MAX_BVH || c->n_stages >= VP_MAX_BVH) {
-      free(img); c->ok = false; return 0;
-   }
-   /* The upload is asynchronous; keep the image alive until the queue
-    * finishes (freed by the launch cleanup, like vp_copy_as's stages). */
-   c->stages[c->n_stages++] = img;
-   vx_buffer_h buf = NULL;
-   uint64_t dev_addr = 0;
-   if (vx_buffer_create(c->dev, img_size, VX_MEM_READ, &buf) != VX_SUCCESS) {
-      c->ok = false; return 0;
-   }
-   c->bufs[c->n_bufs++] = buf;
-   if (vx_buffer_address(buf, &dev_addr) != VX_SUCCESS ||
-       vx_enqueue_write(c->q, buf, 0, img, img_size, 0, NULL, NULL) != VX_SUCCESS) {
-      c->ok = false; return 0;
-   }
-   return dev_addr + tbl;
+   return dev + drv + inst * VP_RTU_INST_TABLE_STRIDE;
 }
 
 /* A draw reaches its descriptors through its own loops and tears them down at
@@ -1037,12 +320,13 @@ vp_transcode_as(struct vp_as_ctx *c, const void *tlas_host)
  * the copy allocates has to outlive vx_queue_finish, and handing out the struct
  * would make that lifetime the caller's to reconstruct rather than to observe. */
 struct vp_as_ctx *
-vp_as_begin(vx_device_h dev, vx_queue_h q, bool has_rtu)
+vp_as_begin(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q, bool has_rtu)
 {
    struct vp_as_ctx *c = calloc(1, sizeof *c);
    if (!c) {
       return NULL;
    }
+   c->screen  = screen;
    c->dev     = dev;
    c->q       = q;
    c->has_rtu = has_rtu;
@@ -1060,7 +344,7 @@ vp_as_relocate(struct vp_as_ctx *c, uint64_t tlas_host)
    if (!c || !c->ok || !tlas_host) {
       return 0;
    }
-   return c->has_rtu ? vp_transcode_as(c, (const void *)(uintptr_t)tlas_host)
+   return c->has_rtu ? vp_rtu_scene(c, (const void *)(uintptr_t)tlas_host)
                      : vp_copy_as(c, (const void *)(uintptr_t)tlas_host);
 }
 
@@ -1488,6 +772,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       .priority = VX_QUEUE_PRIORITY_NORMAL, .flags = 0,
    };
    VP_CHECK(vx_queue_create(dev, &qi, &q), "vx_queue_create");
+   asc.screen = screen;
    asc.dev = dev;
    asc.q   = q;
    asc.has_rtu = has_rtu;
@@ -1529,11 +814,9 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
          memcpy(&tlas_host, slot, sizeof tlas_host);   /* lp_descriptor.accel_struct */
          if (!tlas_host)
             continue;
-         /* With the RTU, transcode the AS into the RTU scene format; the
-          * kernel's vx_rt_trace consumes that. Otherwise copy verbatim. */
-         uint64_t tlas_dev = asc.has_rtu
-            ? vp_transcode_as(&asc, (const void *)(uintptr_t)tlas_host)
-            : vp_copy_as(&asc, (const void *)(uintptr_t)tlas_host);
+         /* With the RTU, the scene encoded in the structure; the kernel's
+          * vx_rt_trace consumes that. Otherwise a verbatim copy. */
+         uint64_t tlas_dev = vp_as_relocate(&asc, tlas_host);
          if (!asc.ok) {
             mesa_loge("vortexpipe: launch: acceleration-structure copy failed");
             goto done;

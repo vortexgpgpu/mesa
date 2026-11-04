@@ -76,7 +76,9 @@ struct lvp_bvh_header {
    uint32_t instance_count;
    uint32_t leaf_nodes_offset;
 
-   uint32_t padding;
+   /* Where the driver's own encoding starts (pipe_screen::
+    * acceleration_structure_driver_size); 0 when it keeps none. */
+   uint32_t driver_offset;
 };
 
 struct lvp_accel_struct_serialization_header {
@@ -95,6 +97,10 @@ struct lvp_accel_struct_serialization_header {
 
 VkResult
 lvp_device_init_accel_struct_state(struct lvp_device *device);
+
+uint32_t
+lvp_as_driver_offset(struct pipe_screen *screen, VkGeometryTypeKHR geometry_type,
+                     uint32_t leaf_count);
 
 void
 lvp_device_finish_accel_struct_state(struct lvp_device *device);

@@ -752,7 +752,7 @@ lvp_handle_triangle_intersection(nir_builder *b,
  * any-hit and intersection shaders run and commit into the same closest-hit
  * state -- and the verdict goes back to the RTU, which resumes the walk.
  *
- * The RTU reports an instance only by ID. vp_transcode_as places lavapipe's
+ * The RTU reports an instance only by ID. The device encode places lavapipe's
  * lvp_bvh_instance_node for each instance ID just below the scene base, so the
  * instance address every instance builtin reads is derived from that ID. */
 #define LVP_RTU_INST_TABLE_STRIDE 128   /* vp_launch.h VP_RTU_INST_TABLE_STRIDE */

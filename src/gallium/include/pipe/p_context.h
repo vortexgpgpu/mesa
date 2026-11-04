@@ -41,6 +41,7 @@ extern "C" {
 #endif
 
 
+struct pipe_accel_encode_info;
 struct pipe_blend_color;
 struct pipe_blend_state;
 struct pipe_blit_info;
@@ -722,6 +723,16 @@ struct pipe_context {
     */
    void (*host_memory_written)(struct pipe_context *pipe, const void *ptr,
                                size_t size);
+
+   /**
+    * Optional, with pipe_screen::acceleration_structure_driver_size. Write the
+    * driver's encoding of an acceleration structure into its region of the
+    * structure's memory, once the frontend's own encoding is in place: from the
+    * build's intermediate tree, or -- `ir` 0 -- re-pointed at the structures
+    * its frontend instance nodes now name, after a deserialize.
+    */
+   bool (*encode_acceleration_structure)(struct pipe_context *pipe,
+                                         const struct pipe_accel_encode_info *info);
 
    /* Optimal hardware path for blitting pixels.
     * Scaling, format conversion, up- and downsampling (resolve) are allowed.

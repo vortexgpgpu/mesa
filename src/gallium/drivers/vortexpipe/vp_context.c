@@ -8986,6 +8986,18 @@ vp_host_memory_written(struct pipe_context *pipe, const void *ptr, size_t size)
    vp_screen_resident_dirty(pipe->screen, ptr, (uint32_t)size);
 }
 
+static bool
+vp_encode_acceleration_structure(struct pipe_context *pipe,
+                                 const struct pipe_accel_encode_info *info)
+{
+   struct vp_context *vp = vp_reg_get(pipe);
+   if (!vp || !vp_raster_as_encode(pipe->screen, vp->dev, vp->raster_pool, info)) {
+      mesa_loge("vortexpipe: acceleration structure encode failed");
+      return false;
+   }
+   return true;
+}
+
 static bool vp_blit_resolve_layer(struct pipe_context *pipe, struct vp_context *vp,
                                   const struct pipe_blit_info *info, uint32_t vxfmt,
                                   uint32_t bpp, unsigned i);
@@ -9650,6 +9662,8 @@ vp_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    pipe->copy_buffer_to_texture = vp_copy_buffer_to_texture;
    pipe->copy_texture_to_buffer = vp_copy_texture_to_buffer;
    pipe->host_memory_written    = vp_host_memory_written;
+   if (vp_screen_has_rtu(pipe->screen))
+      pipe->encode_acceleration_structure = vp_encode_acceleration_structure;
    if (vp->lp_clear)
       pipe->clear              = vp_clear;
    if (vp->lp_draw_mesh_tasks && vp->lp_create_ms_state) {

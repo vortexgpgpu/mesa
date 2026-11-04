@@ -622,6 +622,12 @@ bool vp_raster_blit_raw(vx_device_h dev, struct vp_raster_pool *pool,
                         blit_raw_arg_t *arg, const struct vp_span *src,
                         const struct vp_span *dst);
 
+/* Encode an acceleration structure's RTU scene on the device
+ * (pipe_context::encode_acceleration_structure). */
+struct pipe_accel_encode_info;
+bool vp_raster_as_encode(struct pipe_screen *screen, vx_device_h dev, struct vp_raster_pool *pool,
+                         const struct pipe_accel_encode_info *info);
+
 /* Fill a box on the device (clear_k): every texel of it takes arg->value under
  * arg->mask. arg->dst_addr is filled here. */
 bool vp_raster_clear(vx_device_h dev, struct vp_raster_pool *pool, clear_arg_t *arg,

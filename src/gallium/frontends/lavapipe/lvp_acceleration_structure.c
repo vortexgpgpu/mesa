@@ -428,10 +428,85 @@ lvp_get_leaf_node_size(VkGeometryTypeKHR geometry_type, uint32_t *ir_leaf_node_s
    }
 }
 
+/* Bytes of lavapipe's own encoding of `leaf_count` leaves. */
+static uint32_t
+lvp_as_base_size(VkGeometryTypeKHR geometry_type, uint32_t leaf_count)
+{
+   uint32_t internal_node_count = MAX2(leaf_count, 2) - 1;
+   uint32_t nodes_size = internal_node_count * sizeof(struct lvp_bvh_box_node);
+
+   uint32_t ir_leaf_node_size = 0;
+   uint32_t output_leaf_node_size = 0;
+   lvp_get_leaf_node_size(geometry_type, &ir_leaf_node_size, &output_leaf_node_size);
+
+   nodes_size += leaf_count * output_leaf_node_size;
+
+   nodes_size = util_align_npot(nodes_size, LVP_BVH_NODE_PREFETCH_SIZE);
+
+   return sizeof(struct lvp_bvh_header) + nodes_size;
+}
+
+/* The driver's region follows lavapipe's encoding, aligned as a structure is. */
+uint32_t
+lvp_as_driver_offset(struct pipe_screen *screen, VkGeometryTypeKHR geometry_type,
+                     uint32_t leaf_count)
+{
+   if (!screen->acceleration_structure_driver_size ||
+       !screen->acceleration_structure_driver_size(screen, geometry_type, leaf_count))
+      return 0;
+   return align(lvp_as_base_size(geometry_type, leaf_count), 256);
+}
+
+static void
+lvp_encode_leaf(VkGeometryTypeKHR geometry_type, const void *ir_leaf, void *output_leaf)
+{
+   switch (geometry_type) {
+   case VK_GEOMETRY_TYPE_TRIANGLES_KHR: {
+      const struct vk_ir_triangle_node *ir_triangle = ir_leaf;
+      struct lvp_bvh_triangle_node *output_triangle = output_leaf;
+      memcpy(output_triangle->coords, ir_triangle->coords, sizeof(output_triangle->coords));
+      output_triangle->primitive_id = ir_triangle->triangle_id;
+      output_triangle->geometry_id_and_flags = ir_triangle->geometry_id_and_flags;
+      break;
+   }
+   case VK_GEOMETRY_TYPE_AABBS_KHR: {
+      const struct vk_ir_aabb_node *ir_aabb = ir_leaf;
+      struct lvp_bvh_aabb_node *output_aabb = output_leaf;
+      output_aabb->bounds = ir_aabb->base.aabb;
+      output_aabb->primitive_id = ir_aabb->primitive_id;
+      output_aabb->geometry_id_and_flags = ir_aabb->geometry_id_and_flags;
+      break;
+   }
+   case VK_GEOMETRY_TYPE_INSTANCES_KHR: {
+      const struct vk_ir_instance_node *ir_instance = ir_leaf;
+      struct lvp_bvh_instance_node *output_instance = output_leaf;
+      output_instance->bvh_ptr = ir_instance->base_ptr;
+      output_instance->custom_instance_and_mask = ir_instance->custom_instance_and_mask;
+      output_instance->sbt_offset_and_flags =
+         lvp_pack_sbt_offset_and_flags(ir_instance->sbt_offset_and_flags & 0xFFFFFF,
+                                       ir_instance->sbt_offset_and_flags >> 24);
+      output_instance->instance_id = ir_instance->instance_id;
+      output_instance->otw_matrix = ir_instance->otw_matrix;
+
+      float transform[16], inv_transform[16];
+      memcpy(transform, &ir_instance->otw_matrix.values, sizeof(ir_instance->otw_matrix.values));
+      transform[12] = transform[13] = transform[14] = 0.0f;
+      transform[15] = 1.0f;
+
+      util_invert_mat4x4(inv_transform, transform);
+      memcpy(output_instance->wto_matrix.values, inv_transform, sizeof(output_instance->wto_matrix.values));
+
+      break;
+   }
+   default:
+      break;
+   }
+}
+
 void
 lvp_encode_as(struct vk_acceleration_structure *dst, VkDeviceAddress intermediate_as_addr,
               VkDeviceAddress intermediate_header_addr, uint32_t leaf_count,
-              VkGeometryTypeKHR geometry_type)
+              VkGeometryTypeKHR geometry_type, uint32_t driver_offset)
 {
    const struct vk_ir_header *header = (const void *)(uintptr_t)intermediate_header_addr;
    const uint8_t *ir_bvh = (const void *)(uintptr_t)intermediate_as_addr;
@@ -454,55 +529,15 @@ lvp_encode_as(struct vk_acceleration_structure *dst, VkDeviceAddress intermediat
       output_header->instance_count = 0;
 
    output_header->leaf_nodes_offset = sizeof(struct lvp_bvh_header) + header->ir_internal_node_count * sizeof(struct lvp_bvh_box_node);
+   output_header->driver_offset = driver_offset;
 
    output_header->serialization_size = sizeof(struct lvp_accel_struct_serialization_header) +
                                        sizeof(uint64_t) * output_header->instance_count + dst->size;
 
-   for (uint32_t i = 0; i < header->active_leaf_count; i++) {
-      const void *ir_leaf = ir_bvh + i * ir_leaf_node_size;
-      void *output_leaf = output + output_header->leaf_nodes_offset + i * output_leaf_node_size;
-      switch (geometry_type) {
-      case VK_GEOMETRY_TYPE_TRIANGLES_KHR: {
-         const struct vk_ir_triangle_node *ir_triangle = ir_leaf;
-         struct lvp_bvh_triangle_node *output_triangle = output_leaf;
-         memcpy(output_triangle->coords, ir_triangle->coords, sizeof(output_triangle->coords));
-         output_triangle->primitive_id = ir_triangle->triangle_id;
-         output_triangle->geometry_id_and_flags = ir_triangle->geometry_id_and_flags;
-         break;
-      }
-      case VK_GEOMETRY_TYPE_AABBS_KHR: {
-         const struct vk_ir_aabb_node *ir_aabb = ir_leaf;
-         struct lvp_bvh_aabb_node *output_aabb = output_leaf;
-         output_aabb->bounds = ir_aabb->base.aabb;
-         output_aabb->primitive_id = ir_aabb->primitive_id;
-         output_aabb->geometry_id_and_flags = ir_aabb->geometry_id_and_flags;
-         break;
-      }
-      case VK_GEOMETRY_TYPE_INSTANCES_KHR: {
-         const struct vk_ir_instance_node *ir_instance = ir_leaf;
-         struct lvp_bvh_instance_node *output_instance = output_leaf;
-         output_instance->bvh_ptr = ir_instance->base_ptr;
-         output_instance->custom_instance_and_mask = ir_instance->custom_instance_and_mask;
-         output_instance->sbt_offset_and_flags =
-            lvp_pack_sbt_offset_and_flags(ir_instance->sbt_offset_and_flags & 0xFFFFFF,
-                                          ir_instance->sbt_offset_and_flags >> 24);
-         output_instance->instance_id = ir_instance->instance_id;
-         output_instance->otw_matrix = ir_instance->otw_matrix;
-
-         float transform[16], inv_transform[16];
-         memcpy(transform, &ir_instance->otw_matrix.values, sizeof(ir_instance->otw_matrix.values));
-         transform[12] = transform[13] = transform[14] = 0.0f;
-         transform[15] = 1.0f;
-
-         util_invert_mat4x4(inv_transform, transform);
-         memcpy(output_instance->wto_matrix.values, inv_transform, sizeof(output_instance->wto_matrix.values));
-
-         break;
-      }
-      default:
-         break;
-      }
-   }
+   /* The tree references its leaves by IR slot, and an inactive primitive or
+    * instance leaves its slot unreferenced: write the referenced leaves at
+    * their slots (below) and zero the others. */
+   memset(output + output_header->leaf_nodes_offset, 0, (size_t)leaf_count * output_leaf_node_size);
 
    uint32_t *node_depth = calloc(header->ir_internal_node_count, sizeof(uint32_t));
    if (!node_depth)
@@ -535,8 +570,10 @@ lvp_encode_as(struct vk_acceleration_structure *dst, VkDeviceAddress intermediat
          output_box->bounds[child_index] = ir_child->aabb;
 
          if (ir_child_offset < root_offset) {
-            output_box->children[child_index] =
+            const uint32_t leaf_offset =
                output_header->leaf_nodes_offset + (ir_child_offset / ir_leaf_node_size) * output_leaf_node_size;
+            lvp_encode_leaf(geometry_type, ir_bvh + ir_child_offset, output + leaf_offset);
+            output_box->children[child_index] = leaf_offset;
             switch (geometry_type) {
             case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
                output_box->children[child_index] |= lvp_bvh_node_triangle;
@@ -576,6 +613,16 @@ static_assert(sizeof(struct lvp_bvh_triangle_node) % 8 == 0, "lvp_bvh_triangle_n
 static_assert(sizeof(struct lvp_bvh_aabb_node) % 8 == 0, "lvp_bvh_aabb_node is not padded");
 static_assert(sizeof(struct lvp_bvh_instance_node) % 8 == 0, "lvp_bvh_instance_node is not padded");
 static_assert(sizeof(struct lvp_bvh_box_node) % 8 == 0, "lvp_bvh_box_node is not padded");
+/* A driver encoding its own copy (vortexpipe's device encode) reads these. */
+static_assert(offsetof(struct lvp_bvh_header, instance_count) == 28 &&
+              offsetof(struct lvp_bvh_header, leaf_nodes_offset) == 32 &&
+              offsetof(struct lvp_bvh_header, driver_offset) == 36, "lvp_bvh_header");
+static_assert(sizeof(struct lvp_bvh_instance_node) == 120 &&
+              offsetof(struct lvp_bvh_instance_node, custom_instance_and_mask) == 8 &&
+              offsetof(struct lvp_bvh_instance_node, sbt_offset_and_flags) == 12 &&
+              offsetof(struct lvp_bvh_instance_node, wto_matrix) == 16 &&
+              offsetof(struct lvp_bvh_instance_node, instance_id) == 68,
+              "lvp_bvh_instance_node");
 
 VKAPI_ATTR void VKAPI_CALL
 lvp_GetAccelerationStructureBuildSizesKHR(
@@ -648,22 +695,19 @@ lvp_CopyAccelerationStructureToMemoryKHR(VkDevice _device, VkDeferredOperationKH
 }
 
 static VkDeviceSize
-lvp_get_as_size(VkDevice device,
+lvp_get_as_size(VkDevice _device,
                 const VkAccelerationStructureBuildGeometryInfoKHR *build_info,
                 uint32_t leaf_count)
 {
-   uint32_t internal_node_count = MAX2(leaf_count, 2) - 1;
-   uint32_t nodes_size = internal_node_count * sizeof(struct lvp_bvh_box_node);
+   VK_FROM_HANDLE(lvp_device, device, _device);
+   struct pipe_screen *screen = device->pscreen;
+   const VkGeometryTypeKHR geometry_type = vk_get_as_geometry_type(build_info);
 
-   uint32_t ir_leaf_node_size = 0;
-   uint32_t output_leaf_node_size = 0;
-   lvp_get_leaf_node_size(vk_get_as_geometry_type(build_info), &ir_leaf_node_size, &output_leaf_node_size);
-
-   nodes_size += leaf_count * output_leaf_node_size;
-
-   nodes_size = util_align_npot(nodes_size, LVP_BVH_NODE_PREFETCH_SIZE);
-
-   return sizeof(struct lvp_bvh_header) + nodes_size;
+   const uint32_t driver_offset = lvp_as_driver_offset(screen, geometry_type, leaf_count);
+   if (driver_offset)
+      return driver_offset +
+             screen->acceleration_structure_driver_size(screen, geometry_type, leaf_count);
+   return lvp_as_base_size(geometry_type, leaf_count);
 }
 
 static uint32_t

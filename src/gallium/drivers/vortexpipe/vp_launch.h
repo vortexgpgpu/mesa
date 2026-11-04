@@ -29,11 +29,11 @@ extern "C" {
  * binding N's descriptor starts at N * VP_DESC_STRIDE. */
 #define VP_DESC_STRIDE 256
 
-/* Stride of the RTU scene's instance table (see vp_transcode_as), which sits
- * immediately below the scene base: entry k for gl_InstanceID k starts at
- * base - VP_RTU_INST_TABLE_STRIDE * (k + 1) and holds lavapipe's
- * lvp_bvh_instance_node for it. */
-#define VP_RTU_INST_TABLE_STRIDE 128
+/* Stride of the RTU scene's instance table (the device encode's, see
+ * pipe_as_arg_t), which sits immediately below the scene base: entry k for
+ * gl_InstanceID k starts at base - VP_RTU_INST_TABLE_STRIDE * (k + 1) and holds
+ * lavapipe's lvp_bvh_instance_node for it. */
+#define VP_RTU_INST_TABLE_STRIDE 128   /* PIPE_AS_INST_ENTRY_BYTES */
 
 /* lavapipe's ray-tracing launch command (LVP_TRACE_RAYS_*): a
  * VkTraceRaysIndirectCommand2KHR followed by the bytes of scratch each
