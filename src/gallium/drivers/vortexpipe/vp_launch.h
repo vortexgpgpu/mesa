@@ -192,6 +192,8 @@ bool vp_desc_sideband_upload(vx_device_h dev, vx_queue_h q, const struct vp_tex_
  * the launch on the device. */
 struct vp_dev_args {
    uint64_t grid_addr;
+   /* Each grid dimension is the record's count rounded up to 2^grid_shift. */
+   uint8_t  grid_shift[3];
    uint64_t pred_addr;
    bool     pred_inv;
    /* A byte-count draw (vp_raster_draw): its vertex count is the uint32 byte
@@ -204,6 +206,12 @@ struct vp_dev_args {
    uint32_t    count_stride;
    uint32_t    count_per;
    uint32_t   *count_out;
+   /* Bytes the device copies from copy_buf (at copy_off) into shader buffer 0
+    * at copy_dst before the launch reads it; 0 = none. */
+   uint32_t    copy_size;
+   vx_buffer_h copy_buf;
+   uint32_t    copy_off;
+   uint32_t    copy_dst;
 };
 
 /* Bring the device copy of [host, host+bytes) up to date and return its device
@@ -211,6 +219,11 @@ struct vp_dev_args {
  * can read (it needs 4-byte alignment). */
 bool vp_dev_args_stage(struct pipe_screen *screen, vx_device_h dev,
                        const void *host, uint32_t bytes, uint64_t *out_addr);
+
+/* vp_dev_args_stage, also naming the resident buffer and the offset in it. */
+bool vp_dev_args_stage_buf(struct pipe_screen *screen, vx_device_h dev,
+                           const void *host, uint32_t bytes, uint64_t *out_addr,
+                           vx_buffer_h *out_buf, uint32_t *out_off);
 
 /* Fill `x` from `a` for chaining on a launch. False when `a` asks for nothing. */
 bool vp_dev_args_chain(const struct vp_dev_args *a, vx_launch_indirect_t *x);

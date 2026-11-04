@@ -658,6 +658,16 @@ bool
 vp_dev_args_stage(struct pipe_screen *screen, vx_device_h dev,
                   const void *host, uint32_t bytes, uint64_t *out_addr)
 {
+   vx_buffer_h buf = NULL;
+   uint32_t off = 0;
+   return vp_dev_args_stage_buf(screen, dev, host, bytes, out_addr, &buf, &off);
+}
+
+bool
+vp_dev_args_stage_buf(struct pipe_screen *screen, vx_device_h dev,
+                      const void *host, uint32_t bytes, uint64_t *out_addr,
+                      vx_buffer_h *out_buf, uint32_t *out_off)
+{
    bool ok = false;
    vx_queue_h q = NULL;
    vx_buffer_h buf = NULL;
@@ -671,6 +681,8 @@ vp_dev_args_stage(struct pipe_screen *screen, vx_device_h dev,
       goto done;
    VP_CHECK(vx_queue_finish(q, VX_TIMEOUT_INFINITE), "vx_queue_finish(dev args)");
    *out_addr = addr;
+   *out_buf = buf;
+   *out_off = off;
    ok = true;
 done:
    if (q)
@@ -690,6 +702,8 @@ vp_dev_args_chain(const struct vp_dev_args *a, vx_launch_indirect_t *x)
    x->grid_word[0]  = 0;
    x->grid_word[1]  = 1;
    x->grid_word[2]  = 2;
+   for (unsigned d = 0; d < 3; d++)
+      x->grid_shift[d] = a->grid_shift[d];
    x->pred_addr     = a->pred_addr;
    x->pred_ref      = 0;
    x->flags         = (a->pred_addr && a->pred_inv) ? VX_INDIRECT_PRED_INVERT : 0u;
@@ -943,6 +957,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
 
    /* Relocate each raw shader-buffer slot into the device and record its data
     * address in arg[VP_ARG_SSBO_BASE + slot]. Upload-only (input buffers). */
+   bool args_copied = false;
    for (uint32_t s = 0; s < num_ssbos; s++) {
       unsigned slot = ssbos[s].slot;
       if (slot >= VP_MAX_SSBO || !ssbos[s].host || !ssbos[s].size)
@@ -1022,7 +1037,23 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       VP_CHECK(vx_enqueue_write(q, sres[slot], 0, (void *)(uintptr_t)upload,
                                 ssbos[s].size, 0, NULL, NULL),
                "vx_enqueue_write(ssbo)");
+      /* A launch command whose arguments are in device memory takes them on
+       * the device, after its host bytes and before the launch. */
+      if (slot == 0 && dargs && dargs->copy_size) {
+         if (dargs->copy_dst + dargs->copy_size > ssbos[s].size) {
+            mesa_loge("vortexpipe: launch: indirect arguments overrun their command");
+            goto done;
+         }
+         VP_CHECK(vx_enqueue_copy(q, sres[slot], dargs->copy_dst, dargs->copy_buf,
+                                  dargs->copy_off, dargs->copy_size, 0, NULL, NULL),
+                  "vx_enqueue_copy(indirect arguments)");
+         args_copied = true;
+      }
       argblk[VP_ARG_SSBO_BASE + slot] = sdev;
+   }
+   if (dargs && dargs->copy_size && !args_copied) {
+      mesa_loge("vortexpipe: launch: indirect arguments with no command buffer (slot 0)");
+      goto done;
    }
 
    /* A ray-tracing launch addresses its stack from the scratch slice; without

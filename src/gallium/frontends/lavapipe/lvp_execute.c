@@ -4694,6 +4694,27 @@ handle_trace_rays(struct vk_cmd_queue_entry *cmd, struct rendering_state *state)
    state->pctx->launch_grid(state->pctx, &state->trace_rays_info);
 }
 
+/* A trace whose launch size -- and, for indirect2, whole command -- is in
+ * device memory: the driver sizes the grid from it and copies it into the
+ * launch command itself, so the record is never read here. */
+static void
+launch_trace_rays_indirect(struct rendering_state *state, struct pipe_resource *indirect,
+                           unsigned size_offset, unsigned copy_src, unsigned copy_size,
+                           unsigned copy_dst)
+{
+   state->trace_rays_info.indirect = indirect;
+   state->trace_rays_info.indirect_offset = size_offset;
+   state->trace_rays_info.indirect_invocations = true;
+   state->trace_rays_info.indirect_copy_src = copy_src;
+   state->trace_rays_info.indirect_copy_size = copy_size;
+   state->trace_rays_info.indirect_copy_dst = copy_dst;
+   state->pctx->launch_grid(state->pctx, &state->trace_rays_info);
+   state->trace_rays_info.indirect = NULL;
+   state->trace_rays_info.indirect_offset = 0;
+   state->trace_rays_info.indirect_invocations = false;
+   state->trace_rays_info.indirect_copy_size = 0;
+}
+
 static void
 handle_trace_rays_indirect(struct vk_cmd_queue_entry *cmd, struct rendering_state *state)
 {
@@ -4704,6 +4725,27 @@ handle_trace_rays_indirect(struct vk_cmd_queue_entry *cmd, struct rendering_stat
    size_t indirect_offset;
    VkBuffer _indirect = get_buffer(state, (void *)(uintptr_t)trace->indirect_device_address, &indirect_offset);
    VK_FROM_HANDLE(lvp_buffer, indirect, _indirect);
+
+   if (state->pctx->screen->caps.launch_grid_indirect_invocations) {
+      VkTraceRaysIndirectCommand2KHR *command = push_trace_rays_command(state);
+      *command = (VkTraceRaysIndirectCommand2KHR) {
+         .raygenShaderRecordAddress = trace->raygen_shader_binding_table->deviceAddress,
+         .raygenShaderRecordSize = trace->raygen_shader_binding_table->size,
+         .missShaderBindingTableAddress = trace->miss_shader_binding_table->deviceAddress,
+         .missShaderBindingTableSize = trace->miss_shader_binding_table->size,
+         .missShaderBindingTableStride = trace->miss_shader_binding_table->stride,
+         .hitShaderBindingTableAddress = trace->hit_shader_binding_table->deviceAddress,
+         .hitShaderBindingTableSize = trace->hit_shader_binding_table->size,
+         .hitShaderBindingTableStride = trace->hit_shader_binding_table->stride,
+         .callableShaderBindingTableAddress = trace->callable_shader_binding_table->deviceAddress,
+         .callableShaderBindingTableSize = trace->callable_shader_binding_table->size,
+         .callableShaderBindingTableStride = trace->callable_shader_binding_table->stride,
+      };
+      launch_trace_rays_indirect(state, indirect->bo, indirect_offset, indirect_offset,
+                                 sizeof(VkTraceRaysIndirectCommandKHR),
+                                 offsetof(VkTraceRaysIndirectCommand2KHR, width));
+      return;
+   }
 
    struct pipe_transfer *transfer;
    const uint8_t *map = pipe_buffer_map(state->pctx, indirect->bo, PIPE_MAP_READ, &transfer);
@@ -4748,6 +4790,14 @@ handle_trace_rays_indirect2(struct vk_cmd_queue_entry *cmd, struct rendering_sta
    size_t indirect_offset;
    VkBuffer _indirect = get_buffer(state, (void *)(uintptr_t)trace->indirect_device_address, &indirect_offset);
    VK_FROM_HANDLE(lvp_buffer, indirect, _indirect);
+
+   if (state->pctx->screen->caps.launch_grid_indirect_invocations) {
+      push_trace_rays_command(state);
+      launch_trace_rays_indirect(state, indirect->bo,
+                                 indirect_offset + offsetof(VkTraceRaysIndirectCommand2KHR, width),
+                                 indirect_offset, sizeof(VkTraceRaysIndirectCommand2KHR), 0);
+      return;
+   }
 
    struct pipe_transfer *transfer;
    const uint8_t *map = pipe_buffer_map(state->pctx, indirect->bo, PIPE_MAP_READ, &transfer);

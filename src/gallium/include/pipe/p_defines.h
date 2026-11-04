@@ -827,6 +827,11 @@ struct pipe_caps {
     * draw whose counter the driver reads where the draw runs, not the
     * frontend. */
    bool draw_indirect_byte_count;
+   /* launch_grid takes pipe_grid_info::indirect_invocations: an indirect
+    * launch whose record counts invocations and also feeds shader buffer 0,
+    * resolved without the frontend reading the record (vortexpipe's command
+    * processor). */
+   bool launch_grid_indirect_invocations;
    /* Graphics-stage invocations reach memory through caches that only memory
     * barriers keep coherent (e.g. vortexpipe's per-core L1s). When set, the
     * lavapipe frontend keeps the memory barriers of vertex and fragment

@@ -1050,6 +1050,18 @@ struct pipe_grid_info
    struct pipe_resource *indirect;
    unsigned indirect_offset; /**< must be 4 byte aligned */
    unsigned indirect_stride;
+   /**
+    * With `indirect` (pipe_caps::launch_grid_indirect_invocations): the three
+    * words at indirect_offset count invocations, not blocks -- each dimension
+    * launches DIV_ROUND_UP(count, block) blocks -- and, when
+    * indirect_copy_size is set, those many bytes at indirect_copy_src in
+    * `indirect` are copied into shader buffer 0 at indirect_copy_dst before the
+    * launch reads it: a launch command whose arguments live in the buffer.
+    */
+   bool indirect_invocations;
+   unsigned indirect_copy_src;
+   unsigned indirect_copy_size;
+   unsigned indirect_copy_dst;
    /* draw related members are for task/mesh shaders */
    unsigned draw_count;
    unsigned indirect_draw_count_offset;

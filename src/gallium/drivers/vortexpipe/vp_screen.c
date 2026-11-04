@@ -2033,6 +2033,10 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vx_buffer_release(probe);
       }
    }
+   /* An indirect trace sizes its grid from the record where the launch runs
+    * (vp_launch_grid), on the command processor when the device has one. */
+   ((struct pipe_caps *)&screen->caps)->launch_grid_indirect_invocations = true;
+
    if (vps->has_rtu)
       screen->acceleration_structure_driver_size = vp_accel_struct_driver_size;
 

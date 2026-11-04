@@ -426,6 +426,57 @@ static enum vp_cond vp_render_cond_resolve(struct pipe_context *pipe, struct vp_
                                            struct vp_dev_args *pred);
 static bool vp_dev_args_usable(struct pipe_context *pipe, struct vp_context *vp);
 
+/* An indirect launch counting invocations, resolved on the host: the record is
+ * read, the grid sized from it, and its arguments copied into the launch
+ * command (shader buffer 0). */
+enum vp_resolve {
+   VP_RESOLVE_OK,
+   VP_RESOLVE_EMPTY,   /* a zero count: the launch runs nothing */
+   VP_RESOLVE_ERROR,
+};
+static enum vp_resolve
+vp_resolve_invocations(struct pipe_context *pipe, struct vp_context *vp,
+                       const struct pipe_grid_info *info, struct pipe_grid_info *out)
+{
+   *out = *info;
+   out->indirect = NULL;
+   out->indirect_offset = 0;
+   out->indirect_invocations = false;
+   out->indirect_copy_size = 0;
+   vp->host_dispatch_reads++;
+
+   struct pipe_transfer *ixfer = NULL;
+   const uint32_t *counts = (const uint32_t *)pipe_buffer_map_range(
+      pipe, info->indirect, info->indirect_offset, 3 * sizeof(uint32_t), PIPE_MAP_READ, &ixfer);
+   if (!counts)
+      return VP_RESOLVE_ERROR;
+   for (unsigned d = 0; d < 3; d++)
+      out->grid[d] = DIV_ROUND_UP(counts[d], info->block[d]);
+   pipe_buffer_unmap(pipe, ixfer);
+   if (!out->grid[0] || !out->grid[1] || !out->grid[2])
+      return VP_RESOLVE_EMPTY;
+
+   if (info->indirect_copy_size) {
+      if (!vp->sbuf[0] || info->indirect_copy_dst + info->indirect_copy_size > vp->sbuf_sz[0])
+         return VP_RESOLVE_ERROR;
+      struct pipe_transfer *sxfer = NULL, *cxfer = NULL;
+      const uint8_t *src = pipe_buffer_map_range(pipe, info->indirect, info->indirect_copy_src,
+                                                 info->indirect_copy_size, PIPE_MAP_READ, &cxfer);
+      uint8_t *dst = pipe_buffer_map_range(pipe, vp->sbuf[0],
+                                           vp->sbuf_off[0] + info->indirect_copy_dst,
+                                           info->indirect_copy_size, PIPE_MAP_WRITE, &sxfer);
+      if (src && dst)
+         memcpy(dst, src, info->indirect_copy_size);
+      if (cxfer)
+         pipe_buffer_unmap(pipe, cxfer);
+      if (sxfer)
+         pipe_buffer_unmap(pipe, sxfer);
+      if (!src || !dst)
+         return VP_RESOLVE_ERROR;
+   }
+   return VP_RESOLVE_OK;
+}
+
 static void
 vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 {
@@ -510,14 +561,55 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
     * the invocations for an open query, are they read here instead. */
    uint32_t ind_grid[3];
    static const uint32_t dev_grid[3] = { 1, 1, 1 };
+   struct pipe_grid_info resolved;
    if (info->indirect && vp_dev_args_usable(pipe, vp)) {
       const uint8_t *base = NULL;
       uint32_t size = 0;
-      if (vp_resource_host_range(info->indirect, &base, &size) &&
-          (uint64_t)info->indirect_offset + 3 * sizeof(uint32_t) <= size &&
-          vp_dev_args_stage(pipe->screen, vp->dev, base + info->indirect_offset,
-                            3 * sizeof(uint32_t), &dargs.grid_addr))
+      /* An invocation count rounds up to the block on the device, which takes
+       * a power-of-two block; the arguments it also carries are copied there. */
+      bool usable = vp_resource_host_range(info->indirect, &base, &size) &&
+                    (uint64_t)info->indirect_offset + 3 * sizeof(uint32_t) <= size;
+      if (usable && info->indirect_invocations) {
+         for (unsigned d = 0; d < 3; d++) {
+            usable = usable && util_is_power_of_two_nonzero(info->block[d]);
+            dargs.grid_shift[d] = (uint8_t)util_logbase2(MAX2(info->block[d], 1u));
+         }
+      }
+      /* One staged span holds the record and, after it, the arguments the
+       * launch copies into its command. */
+      uint32_t lo = info->indirect_offset, hi = info->indirect_offset + 3 * sizeof(uint32_t);
+      const bool copy = usable && info->indirect_invocations && info->indirect_copy_size;
+      if (copy) {
+         usable = (uint64_t)info->indirect_copy_src + info->indirect_copy_size <= size;
+         lo = MIN2(lo, info->indirect_copy_src);
+         hi = MAX2(hi, info->indirect_copy_src + info->indirect_copy_size);
+      }
+      lo &= ~3u;
+      uint64_t span_addr = 0;
+      if (usable &&
+          vp_dev_args_stage_buf(pipe->screen, vp->dev, base + lo, hi - lo, &span_addr,
+                                &dargs.copy_buf, &dargs.copy_off)) {
+         dargs.grid_addr = span_addr + (info->indirect_offset - lo);
+         if (copy) {
+            dargs.copy_off += info->indirect_copy_src - lo;
+            dargs.copy_size = info->indirect_copy_size;
+            dargs.copy_dst  = info->indirect_copy_dst;
+         }
          eff_grid = dev_grid;
+      }
+   }
+   if (info->indirect && info->indirect_invocations && !dargs.grid_addr) {
+      const enum vp_resolve r = vp_resolve_invocations(pipe, vp, info, &resolved);
+      if (r == VP_RESOLVE_ERROR) {
+         mesa_loge("vortexpipe: launch_grid: cannot read the indirect record or its arguments");
+         return;
+      }
+      if (r == VP_RESOLVE_EMPTY) {
+         vp_dbg("vortexpipe: launch_grid: empty indirect launch — no-op");
+         return;
+      }
+      info = &resolved;
+      eff_grid = info->grid;
    }
    if (info->indirect && !dargs.grid_addr) {
       vp->host_dispatch_reads++;
@@ -694,6 +786,15 @@ fallback:
    mesa_logw("vortexpipe: launch_grid: falling back to llvmpipe (%s) "
              "(set MESA_VORTEX_STRICT=1 to fail instead)",
              vp_cpu_reason_name[why]);
+   /* llvmpipe reads an indirect record as block counts. */
+   if (info->indirect && info->indirect_invocations) {
+      const enum vp_resolve r = vp_resolve_invocations(pipe, vp, info, &resolved);
+      if (r == VP_RESOLVE_ERROR)
+         mesa_loge("vortexpipe: launch_grid: cannot read the indirect record or its arguments");
+      if (r != VP_RESOLVE_OK)
+         return;
+      info = &resolved;
+   }
    vp->lp_launch_grid(pipe, info);
 }
 
