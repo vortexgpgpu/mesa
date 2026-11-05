@@ -734,6 +734,25 @@ done:
    return ok;
 }
 
+/* Texels per work item of a fill or copy of `texels` texels, for the kernel's
+ * direct path (a whole-word texel between linear spans): one while the device
+ * has a lane for each, up to `max` as the box outgrows it, so the launch fills
+ * the device without spreading a small box over a few long-running lanes. The
+ * general path's per-item setup outweighs a texel, so it keeps `max`. */
+static uint32_t
+vp_texel_run(vx_device_h dev, uint64_t texels, uint32_t max, bool direct)
+{
+   if (!direct)
+      return max;
+   uint64_t nc = 1, nw = 1, nt = 1;
+   if (vx_device_query(dev, VX_CAPS_NUM_CORES, &nc) != VX_SUCCESS ||
+       vx_device_query(dev, VX_CAPS_NUM_WARPS, &nw) != VX_SUCCESS ||
+       vx_device_query(dev, VX_CAPS_NUM_THREADS, &nt) != VX_SUCCESS)
+      return max;
+   const uint64_t lanes = MAX2(nc * nw * nt, (uint64_t)1);
+   return (uint32_t)CLAMP(DIV_ROUND_UP(texels, lanes), (uint64_t)1, (uint64_t)max);
+}
+
 extern "C" bool
 vp_raster_clear(vx_device_h dev, struct vp_raster_pool *pool, clear_arg_t *arg,
                 const struct vp_span *dst, const struct vp_dev_args *pred)
@@ -751,10 +770,13 @@ vp_raster_clear(vx_device_h dev, struct vp_raster_pool *pool, clear_arg_t *arg,
    if (!vp_span_bind(dev, q, dst, true, &ds))
       goto done;
    arg->dst_addr = ds.dev;
+   arg->run = vp_texel_run(dev, (uint64_t)arg->w * arg->h * arg->d, CLEAR_RUN,
+                           arg->texel_bytes == 4 && arg->mask[0] == 0xffffffffu &&
+                           !arg->dst_tiles.shape);
    /* Predicated off, the span stores back as it was bound: the clear did not
     * happen. */
    ok = vp_raster_run(dev, q, pool->k_clear, arg, sizeof(*arg),
-                      DIV_ROUND_UP(arg->w, CLEAR_RUN) * arg->h * arg->d, "clear", pred) &&
+                      DIV_ROUND_UP(arg->w, arg->run) * arg->h * arg->d, "clear", pred) &&
         vp_span_store(q, dst, &ds) &&
         vp_queue_finish(q) == VX_SUCCESS;
 
@@ -782,8 +804,14 @@ vp_raster_texel_copy(vx_device_h dev, struct vp_raster_pool *pool, texel_copy_ar
       goto done;
    arg->src_addr = ss.dev;
    arg->dst_addr = ds.dev;
+   arg->run = vp_texel_run(dev, (uint64_t)arg->w * arg->h * arg->d, TEXEL_COPY_RUN,
+                           arg->bytes == 4 && arg->mask[0] == 0xffffffffu && arg->samples <= 1 &&
+                           !arg->src_tiles.shape && !arg->dst_tiles.shape &&
+                           !((arg->src_addr | arg->dst_addr) & 3u) &&
+                           !((arg->src_byte | arg->dst_byte | arg->src_texel | arg->dst_texel |
+                              arg->src_row | arg->dst_row | arg->src_slice | arg->dst_slice) & 3u));
    ok = vp_raster_run(dev, q, pool->k_texel_copy, arg, sizeof(*arg),
-                      DIV_ROUND_UP(arg->w, TEXEL_COPY_RUN) * arg->h * arg->d, "texel copy") &&
+                      DIV_ROUND_UP(arg->w, arg->run) * arg->h * arg->d, "texel copy") &&
         vp_span_store(q, dst, &ds) &&
         vp_queue_finish(q) == VX_SUCCESS;
 
