@@ -3440,6 +3440,22 @@ static void handle_draw_indirect_byte_count(struct vk_cmd_queue_entry *cmd,
    struct vk_cmd_draw_indirect_byte_count_ext *dibc = &cmd->u.draw_indirect_byte_count_ext;
    struct pipe_draw_start_count_bias draw = {0};
 
+   if (state->pctx->screen->caps.draw_indirect_byte_count) {
+      /* The driver reads the counter where the draw runs. */
+      struct pipe_draw_indirect_info indirect = {
+         .offset = dibc->counter_buffer_offset,
+         .draw_count = 1,
+         .buffer = lvp_buffer_from_handle(dibc->counter_buffer)->bo,
+         .byte_count_stride = dibc->vertex_stride,
+         .byte_count_bias = dibc->counter_offset,
+      };
+      state->info.start_instance = dibc->first_instance;
+      state->info.instance_count = dibc->instance_count;
+      state->info.index_size = 0;
+      state->pctx->draw_vbo(state->pctx, &state->info, 0, &indirect, &draw, 1);
+      return;
+   }
+
    uint32_t bytes = 0;
    pipe_buffer_read(state->pctx,
                     lvp_buffer_from_handle(dibc->counter_buffer)->bo,

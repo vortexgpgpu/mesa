@@ -194,6 +194,16 @@ struct vp_dev_args {
    uint64_t grid_addr;
    uint64_t pred_addr;
    bool     pred_inv;
+   /* A byte-count draw (vp_raster_draw): its vertex count is the uint32 byte
+    * counter at count_addr, max(counter - count_bias, 0) / count_stride, in
+    * count_per-vertex primitives, at most the draw's vertex count; 0 = none.
+    * count_out[0] receives the vertices drawn and count_out[1] the vertices of
+    * complete primitives past them. */
+   uint64_t    count_addr;
+   uint32_t    count_bias;
+   uint32_t    count_stride;
+   uint32_t    count_per;
+   uint32_t   *count_out;
 };
 
 /* Bring the device copy of [host, host+bytes) up to date and return its device

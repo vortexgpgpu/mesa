@@ -2049,6 +2049,9 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
     * other cores do not keep coherent: their memory barriers must reach the
     * device fence. */
    ((struct pipe_caps *)&screen->caps)->graphics_memory_barriers = vps->dev != NULL;
+   /* A byte-count draw reads its counter where the draw runs
+    * (vp_draw_byte_count), on the host when the device cannot. */
+   ((struct pipe_caps *)&screen->caps)->draw_indirect_byte_count = true;
 
    /* A float atomic add, and a float min/max that meets a NaN in memory, are
     * compare-and-swap retry loops. Without Zacas the toolchain expands each

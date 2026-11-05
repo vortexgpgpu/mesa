@@ -205,7 +205,8 @@ struct vp_raster_pool {
    /* The device's shared front end (vp_frontend_get); borrowed, not owned. */
    vx_module_h fe_module;
    vx_kernel_h k_setup, k_binning, k_resolve, k_blit, k_blit_raw, k_clear, k_texel_copy,
-               k_tex_pack, k_scan, k_ia, k_setup_ia, k_stitch, k_mesh_post, k_mesh_launch;
+               k_tex_pack, k_scan, k_ia, k_setup_ia, k_stitch, k_mesh_post, k_mesh_launch,
+               k_bytecount;
    /* SW sampler / output-merger: small resident descriptors the FS reads
     * (tex via arg[1], om via arg[2]) when the unit is routed to software;
     * created once, rewritten per draw. */
@@ -267,12 +268,12 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
 enum vp_frontend_kernel {
    VP_FE_SETUP, VP_FE_BINNING, VP_FE_RESOLVE, VP_FE_BLIT, VP_FE_BLIT_RAW, VP_FE_CLEAR,
    VP_FE_TEXEL_COPY, VP_FE_TEX_PACK, VP_FE_SCAN, VP_FE_IA, VP_FE_SETUP_IA, VP_FE_STITCH,
-   VP_FE_MESH_POST, VP_FE_MESH_LAUNCH, VP_FE_COUNT,
+   VP_FE_MESH_POST, VP_FE_MESH_LAUNCH, VP_FE_BYTECOUNT, VP_FE_COUNT,
 };
 static const char *const vp_frontend_kernels[VP_FE_COUNT] = {
    "setup_k", "binning_k", "msaa_resolve_k", "blit_k", "blit_raw_k", "clear_k",
    "texel_copy_k", "tex_pack_k", "scan_k", "ia_k", "setup_ia_k", "tess_stitch_k",
-   "mesh_post_k", "mesh_launch_k",
+   "mesh_post_k", "mesh_launch_k", "bytecount_k",
 };
 struct vp_frontend {
    vx_device_h dev;
@@ -364,6 +365,7 @@ vp_pool_module(vx_device_h dev, struct vp_raster_pool *pool)
    pool->k_stitch     = f.k[VP_FE_STITCH];
    pool->k_mesh_post  = f.k[VP_FE_MESH_POST];
    pool->k_mesh_launch = f.k[VP_FE_MESH_LAUNCH];
+   pool->k_bytecount  = f.k[VP_FE_BYTECOUNT];
    pool->fe_module    = f.module;
    return true;
 }
@@ -1677,6 +1679,14 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
     * instance keeps the pre-instancing counts exactly (fast path). */
    const uint32_t inst_count = instance_count ? instance_count : 1;
    const uint32_t verts_per_instance = vertex_count;
+   /* A byte-count draw (pred->count_addr): vertex_count is the bound the draw is
+    * sized for; how many of them it has is worked out on the device. A plain
+    * list, one instance, through the vertex stage alone. */
+   const bool byte_count = pred && pred->count_addr;
+   if (byte_count && (gs || ts || ms || ia || inst_count != 1 || !pred->count_out)) {
+      mesa_loge("vortexpipe: raster: a byte-count draw takes a plain list of one instance");
+      return false;
+   }
    const uint32_t total_verts = verts_per_instance * inst_count;
    /* A polygon drawn as lines or points takes one primitive per edge or vertex
     * of each triangle, so its count is the vertex count. Primitives do not
@@ -1794,6 +1804,11 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
     * its primitive ranges, in draw order; a polygon drawn as lines or points
     * keeps a triangle's three primitives in one pass. */
    const uint32_t pass_cap  = PIPE_PASS_MAX_PRIMS / poly * poly;
+   /* A byte-count draw's primitives are counted on the device: one pass. */
+   if (byte_count && num_tris > pass_cap) {
+      mesa_loge("vortexpipe: raster: a byte-count draw's bound takes more than one pass");
+      return false;
+   }
    const uint32_t pass_tris = MIN2(gs ? (uint32_t)MIN2((uint64_t)gs_batch * gs_per * poly,
                                                        (uint64_t)pass_cap)
                                       : num_tris, pass_cap);
@@ -1983,13 +1998,32 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                         * (uint32_t)nt;
       if (vs_block > cta_max) vs_block = cta_max;
       if (vs_block == 0)      vs_block = (uint32_t)nt;
+      /* A byte-count draw's vertex launch is sized on the device, in warp-wide
+       * CTAs (a power of two, which the command processor rounds up to). */
+      if (byte_count) {
+         if (!util_is_power_of_two_nonzero((uint32_t)nt)) {
+            mesa_loge("vortexpipe: raster: a byte-count draw needs a power-of-two warp");
+            goto done;
+         }
+         vs_block = (uint32_t)nt;
+      }
       const uint32_t vs_grid    = (total_verts + vs_block - 1u) / vs_block;
       const uint32_t vs_threads = vs_grid * vs_block;
       const uint32_t vsout_bytes = vs_threads * vstride;
-      VP_CHECK(vx_buffer_create(dev, vsout_bytes ? vsout_bytes : 1, 0, &vsbuf),
+      /* A byte-count draw's counts (pipe_bytecount_rec_t) follow the records. */
+      const uint32_t bc_off = (vsout_bytes + 15u) & ~15u;
+      const uint32_t vsbuf_bytes = byte_count ? bc_off + (uint32_t)sizeof(pipe_bytecount_rec_t)
+                                              : vsout_bytes;
+      VP_CHECK(vx_buffer_create(dev, vsbuf_bytes ? vsbuf_bytes : 1, 0, &vsbuf),
                "vx_buffer_create(vsout)");
       uint64_t vs_out_dev = 0;
       VP_CHECK(vx_buffer_address(vsbuf, &vs_out_dev), "vx_buffer_address(vsout)");
+      const uint64_t bc_dev = byte_count ? vs_out_dev + bc_off : 0u;
+      /* Zero counts stand for a draw a device predicate skipped. */
+      if (byte_count) {
+         const pipe_bytecount_rec_t zero = {};
+         VP_CHECK(stage_write(vsbuf, bc_off, &zero, sizeof zero), "vx_enqueue_write(byte count)");
+      }
 
       /* device-filling launch geometry: T = per-CTA threads, G = grid. */
       uint32_t one = 1, gdim[1] = { 1 }, bdim[1] = { 1 };
@@ -2650,7 +2684,10 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                                        ARRAY_SIZE(wb), wr, &n_wr, ARRAY_SIZE(wr), &vs_bufs,
                                        &vs_desc_dev))
          goto done;
-      vs_argblk[VP_ARG_VS_COUNT] = total_verts;
+      /* A byte-count draw's vertex kernel reads its count where bytecount_k
+       * leaves it (vp_vs_fetch_key::count_addr). */
+      vs_argblk[VP_ARG_VS_COUNT] = byte_count ? bc_dev + offsetof(pipe_bytecount_rec_t, verts)
+                                              : total_verts;
       vs_argblk[VP_ARG_DESC] = vs_desc_dev;
 
       /* The task and mesh kernels, their constant buffers in tables of their
@@ -3600,6 +3637,27 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       }
       if (ia_nli == 1 && ia_guard && !xfb_draw.mask)
          ia_guard_at = cmds.size();
+      /* A byte-count draw's counts come first: the vertex launch, which the
+       * command processor sizes from them, and setup read them. */
+      pipe_bytecount_arg_t bc_arg = {};
+      vx_launch_indirect_t bc_x = {};
+      if (byte_count) {
+         bc_arg.counter_addr = pred->count_addr;
+         bc_arg.rec_addr = bc_dev;
+         bc_arg.bias = pred->count_bias;
+         bc_arg.stride = pred->count_stride;
+         bc_arg.per = pred->count_per;
+         bc_arg.bound = verts_per_instance;
+         ADD(pool->k_bytecount, &bc_arg, sizeof bc_arg, 1u, 1u);
+         bc_x.struct_size   = sizeof(bc_x);
+         bc_x.type          = VX_STRUCT_TYPE_LAUNCH_INDIRECT;
+         bc_x.record_addr   = bc_dev;
+         bc_x.grid_word[0]  = offsetof(pipe_bytecount_rec_t, verts) / 4u;
+         bc_x.grid_word[1]  = VX_INDIRECT_ONE;
+         bc_x.grid_word[2]  = VX_INDIRECT_ONE;
+         bc_x.grid_shift[0] = (uint8_t)util_logbase2(vs_block);
+         vsli.next = &bc_x;
+      }
       if (!ms)
          LAUNCH(&vsli);   /* stage 0: vertex shader (folded into the draw) */
       if (ia_guard && xfb_draw.mask)
@@ -3935,7 +3993,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
             }
          }
       } else if (!gs) {
-         if (!vs_only)
+         if (byte_count && !vs_only)
+            PASS(0, num_tris, bc_dev + offsetof(pipe_bytecount_rec_t, prims));
+         else if (!vs_only)
             PASSES(num_tris);
       } else if (!GS_RUN(gs->in_prims)) {
          goto done;
@@ -3967,6 +4027,14 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * syncs it back to the framebuffer resource at present / pass end. No
        * per-draw colour readback. */
       VP_CHECK(vp_queue_finish(q), "vx_queue_finish");
+      if (byte_count) {
+         pipe_bytecount_rec_t rec = {};
+         VP_CHECK(vx_enqueue_read(q, &rec, vsbuf, bc_off, sizeof rec, 0, NULL, NULL),
+                  "vx_enqueue_read(byte count)");
+         VP_CHECK(vp_queue_finish(q), "vx_queue_finish");
+         pred->count_out[0] = rec.verts;
+         pred->count_out[1] = rec.left;
+      }
       if (ms_ind && ms->overflow_first) {
          uint32_t over = 0;
          VP_CHECK(vx_enqueue_read(q, &over, msbuf, msl.overflow, 4, 0, NULL, NULL),

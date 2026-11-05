@@ -824,6 +824,16 @@ struct pipe_draw_indirect_info
     * be set via set_vertex_buffers manually.
     */
    struct pipe_stream_output_target *count_from_stream_output;
+
+   /**
+    * A byte-count draw the driver resolves (pipe_caps::draw_indirect_byte_count),
+    * when non-zero: `buffer` holds a uint32 byte counter at `offset`, and the
+    * draw has max(counter - byte_count_bias, 0) / byte_count_stride vertices,
+    * from vertex 0, non-indexed, draw_count 1. The counter is read where the
+    * draw runs.
+    */
+   unsigned byte_count_stride;
+   unsigned byte_count_bias;
 };
 
 struct pipe_draw_start_count_bias {

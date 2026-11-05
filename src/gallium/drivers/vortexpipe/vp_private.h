@@ -501,6 +501,17 @@ struct vp_vs_variant {
  * one format set; dynamic vertex-input state can bring more, which recycle. */
 #define VP_MAX_VS_VARIANTS 8
 
+/* A byte-count draw in flight: its counter where the device reads it, its
+ * vertices max(counter - bias, 0) / stride in `per`-vertex primitives. The
+ * device draw that takes it sets `taken` and leaves in out[] the vertices it
+ * drew and those of complete primitives past them. */
+struct vp_byte_count {
+   uint64_t counter_addr;
+   uint32_t bias, stride, per;
+   uint32_t out[2];
+   bool     taken;
+};
+
 struct vp_cso {
    void  *lp_cso;          /* llvmpipe's shader-state object */
    void  *vxbin;           /* compiled Vortex kernel image, or NULL */
@@ -1187,6 +1198,12 @@ struct vp_context {
     * command processor: indirect dispatch records and render-condition words,
     * and the counts of a mesh draw the host sized its windows or passes by. */
    unsigned host_dispatch_reads, host_cond_reads, host_mesh_reads;
+   /* Byte-count draws whose counter the host read: one the device could not
+    * take, or the vertices past the bound one it took was sized for. */
+   unsigned host_bytecount_reads;
+   /* The byte-count draw in flight (vp_draw_byte_count), which the device draw
+    * takes or leaves to the host. */
+   struct vp_byte_count *byte_count;
    unsigned draws_device, draws_cpu;
    /* Work was handed to llvmpipe that may not have run yet (vp_cpu_sync). */
    bool lp_pending;

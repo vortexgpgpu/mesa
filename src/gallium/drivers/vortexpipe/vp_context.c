@@ -957,6 +957,7 @@ vp_vs_fetch_key_make(const struct vp_context *vp, const struct vp_cso *vs,
       key->format[i] = (uint16_t)vp_vs_fetch_format((enum pipe_format)ve->src_format[i],
                                                     vs->vs_input_comps[i]);
    }
+   key->count_addr = vp->byte_count != NULL;
 }
 
 /* Whether the shader writes memory a later command can read: a buffer, image
@@ -6943,6 +6944,14 @@ vp_draw(struct pipe_context *pipe,
       const bool polygons = u_reduced_prim(rast_mode) == MESA_PRIM_TRIANGLES;
       if (vp->cur_rast && ((polygons && vp->cur_rast->cull_face == PIPE_FACE_FRONT_AND_BACK) ||
                            vp->cur_rast->rasterizer_discard)) {
+         /* A byte-count draw that rasterizes nothing is left to the host,
+          * which reads its counter: counting the bound here would count
+          * vertices the draw does not have. */
+         if (vp->byte_count) {
+            vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
+            if (ixfer) pipe_buffer_unmap(pipe, ixfer);
+            return;
+         }
          /* A geometry shader whose counts are not static has to run for an
           * open query to count what it emits. */
          const bool gs_counts = ((gs && gsi->dynamic) || (tess && !tsp.static_levels)) &&
@@ -7545,7 +7554,21 @@ vp_draw(struct pipe_context *pipe,
             uint32_t xfb_flips = 0;
             xfbp.commits = &xfb_flips;
             bool xfb_pending = xfb_ok && xfbp.mask != 0;
-            for (unsigned v = 0; xfb_ok && v < replays; v++) {
+            /* A byte-count draw takes the device as a plain list of one
+             * instance in one view, capturing nothing; otherwise the host
+             * reads its counter (vp_draw_byte_count). */
+            struct vp_byte_count *bc = vp->byte_count;
+            if (bc && (gs || tess || ms || iap || info->instance_count != 1 || vmask ||
+                       xfb_pending)) {
+               drew = false;
+            } else if (bc) {
+               cond.count_addr   = bc->counter_addr;
+               cond.count_bias   = bc->bias;
+               cond.count_stride = bc->stride;
+               cond.count_per    = bc->per;
+               cond.count_out    = bc->out;
+            }
+            for (unsigned v = 0; xfb_ok && v < replays && (drew || !bc); v++) {
                if (vmask && !(vmask & (1u << v))) {
                   continue;
                }
@@ -7599,7 +7622,9 @@ vp_draw(struct pipe_context *pipe,
                   xfb_pending = false;
                   xfb_captured = true;
                }
-               if (drew && !ms)
+               if (drew && bc)
+                  bc->taken = true;
+               else if (drew && !ms)
                   vp_count_draw(vp, info, vertices, 1u, xfb_counts, iap && ia.restart, gsi,
                                 tess ? &tsp : NULL);
                if (drew)
@@ -7661,6 +7686,12 @@ vp_draw(struct pipe_context *pipe,
             if (ixfer) pipe_buffer_unmap(pipe, ixfer);
             goto llvmpipe;
          }
+         /* The host draws a byte-count draw the device did not take. */
+         if (vp->byte_count) {
+            vp_unmap_vertex_input(pipe, vxfers, vin.num_bufs);
+            if (ixfer) pipe_buffer_unmap(pipe, ixfer);
+            return;
+         }
          /* hw path failed → fall through to VS-on-Vortex + llvmpipe raster */
       }
 
@@ -7720,6 +7751,9 @@ vp_draw(struct pipe_context *pipe,
    }
 
 llvmpipe:
+   /* The host draws a byte-count draw the device did not take, from its counter. */
+   if (vp->byte_count)
+      return;
    /* The device already drew the workgroups ahead of first_mesh; llvmpipe can
     * only draw a whole grid, which would draw and count them again. */
    if (mdev && mdev->first_mesh) {
@@ -7801,8 +7835,9 @@ vp_context_destroy(struct pipe_context *pipe)
               p_atomic_read(&vp_xfer.plane_syncs) - b->plane_syncs);
    }
    if (attrib)
-      fprintf(stderr, "vortexpipe-hostread: dispatch=%u cond=%u mesh=%u\n",
-              vp->host_dispatch_reads, vp->host_cond_reads, vp->host_mesh_reads);
+      fprintf(stderr, "vortexpipe-hostread: dispatch=%u cond=%u mesh=%u bytecount=%u\n",
+              vp->host_dispatch_reads, vp->host_cond_reads, vp->host_mesh_reads,
+              vp->host_bytecount_reads);
    if (attrib && (vp->ts_draws_static || vp->ts_draws_dynamic))
       fprintf(stderr, "vortexpipe-tess: static=%u dynamic=%u\n", vp->ts_draws_static,
               vp->ts_draws_dynamic);
@@ -9383,6 +9418,72 @@ vp_draw_mesh_tasks(struct pipe_context *pipe, unsigned drawid_offset,
    vp_draw_mesh_one(pipe, vp, drawid_offset, info, NULL);
 }
 
+/* Most vertices a byte-count draw is sized for on the device; more are drawn
+ * by the host after it, from the counter. VORTEXPIPE_BYTECOUNT_BOUND lowers it
+ * (tests/vulkan/drawindirect drives the split with it). */
+static uint32_t
+vp_byte_count_bound(void)
+{
+   static int bound = -1;
+   if (bound < 0) {
+      const char *e = getenv("VORTEXPIPE_BYTECOUNT_BOUND");
+      const long v = e ? strtol(e, NULL, 0) : 0;
+      bound = v > 0 && v < 3072 ? (int)v : 3072;
+   }
+   return (uint32_t)bound;
+}
+
+/* A byte-count draw (pipe_caps::draw_indirect_byte_count): its vertex count is
+ * a byte counter in device memory. On the device it stays there: the draw is
+ * sized for a bound, and bytecount_k turns the counter into the vertex launch's
+ * size and setup's primitive count where the draw runs. A draw the device does
+ * not take as a plain list -- or the vertices past the bound -- the host reads
+ * the counter for and draws directly. */
+static void
+vp_draw_byte_count(struct pipe_context *pipe, struct vp_context *vp,
+                   const struct pipe_draw_info *info, unsigned drawid_offset,
+                   const struct pipe_draw_indirect_info *indirect)
+{
+   const bool list = info->mode == MESA_PRIM_POINTS || info->mode == MESA_PRIM_LINES ||
+                     info->mode == MESA_PRIM_TRIANGLES;
+   const uint32_t per = vp_prim_verts(info->mode);
+   struct vp_byte_count bc = {
+      .bias = indirect->byte_count_bias,
+      .stride = indirect->byte_count_stride,
+      .per = per,
+   };
+   const uint8_t *base = NULL;
+   uint32_t size = 0;
+   if (list && info->instance_count == 1 && vp_byte_count_bound() >= per &&
+       vp_dev_args_usable(pipe, vp) &&
+       vp_resource_host_range(indirect->buffer, &base, &size) &&
+       (uint64_t)indirect->offset + sizeof(uint32_t) <= size &&
+       vp_dev_args_stage(pipe->screen, vp->dev, base + indirect->offset, sizeof(uint32_t),
+                         &bc.counter_addr)) {
+      const struct pipe_draw_start_count_bias d = {
+         .count = vp_byte_count_bound() - vp_byte_count_bound() % per,
+      };
+      vp->byte_count = &bc;
+      vp_draw(pipe, info, drawid_offset, NULL, &d, 1, NULL, NULL);
+      vp->byte_count = NULL;
+   }
+   struct pipe_draw_start_count_bias rest = { 0 };
+   if (bc.taken) {
+      vp_count_draw(vp, info, bc.out[0], 1u, false, false, NULL, NULL);
+      if (!bc.out[1])
+         return;
+      rest.start = bc.out[0];
+      rest.count = bc.out[1];
+   } else {
+      uint32_t bytes = 0;
+      pipe_buffer_read(pipe, indirect->buffer, indirect->offset, sizeof bytes, &bytes);
+      rest.count = (bytes > bc.bias ? bytes - bc.bias : 0u) / bc.stride;
+   }
+   vp->host_bytecount_reads++;
+   if (rest.count)
+      vp_draw(pipe, info, drawid_offset, NULL, &rest, 1, NULL, NULL);
+}
+
 static void
 vp_draw_vbo(struct pipe_context *pipe,
             const struct pipe_draw_info *info,
@@ -9391,6 +9492,10 @@ vp_draw_vbo(struct pipe_context *pipe,
             const struct pipe_draw_start_count_bias *draws,
             unsigned num_draws)
 {
+   if (indirect && indirect->byte_count_stride) {
+      vp_draw_byte_count(pipe, vp_reg_get(pipe), info, drawid_offset, indirect);
+      return;
+   }
    vp_draw(pipe, info, drawid_offset, indirect, draws, num_draws, NULL, NULL);
 }
 

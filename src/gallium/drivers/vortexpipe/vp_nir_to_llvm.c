@@ -12119,6 +12119,14 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       LLVMValueRef vcnt_p   = LLVMBuildGEP2(t.b, t.i64, t.arg, &vcnt_idx, 1, "");
       LLVMValueRef vcnt64   = LLVMBuildLoad2(t.b, t.i64, vcnt_p, "vcount64");
       LLVMValueRef vcnt     = LLVMBuildTrunc(t.b, vcnt64, t.i32, "vcount");
+      if (t.vs_fetch && t.vs_fetch->count_addr) {
+         /* The count the device worked out before this launch. */
+         LLVMValueRef ca = (t.iptr == t.i64) ? vcnt64 : LLVMBuildTrunc(t.b, vcnt64, t.iptr, "");
+         LLVMValueRef cp = LLVMBuildIntToPtr(t.b, ca, t.ptr, "vcount_addr");
+         LLVMValueRef ld = LLVMBuildLoad2(t.b, t.i32, cp, "vcount_dev");
+         LLVMSetVolatile(ld, true);
+         vcnt = ld;
+      }
       LLVMValueRef in_draw  = LLVMBuildICmp(t.b, LLVMIntULT, t.vid, vcnt,
                                             "vs_in_draw");
       LLVMBasicBlockRef vs_go_bb  =

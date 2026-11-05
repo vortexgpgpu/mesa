@@ -291,6 +291,10 @@ struct vp_vs_fetch_key {
    uint8_t  ia_provoke_last;
    uint8_t  ia_gs_input;
    uint8_t  ia_patch_vertices;
+   /* A draw whose vertex count only the device knows (a byte-count draw): arg
+    * slot VP_ARG_VS_COUNT holds the address of that uint32 count rather than
+    * the count. */
+   uint8_t  count_addr;
 };
 
 /* The GFX_IA_* topology that assembles primitive mode `mode` (enum

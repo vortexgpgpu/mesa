@@ -823,6 +823,10 @@ struct pipe_caps {
     * traces ray-tracing pipelines. Defaults to 0: the frontend lowers
     * everything itself. */
    uint32_t driver_ray_query_stages;
+   /* draw_vbo takes pipe_draw_indirect_info::byte_count_stride: a byte-count
+    * draw whose counter the driver reads where the draw runs, not the
+    * frontend. */
+   bool draw_indirect_byte_count;
    /* Graphics-stage invocations reach memory through caches that only memory
     * barriers keep coherent (e.g. vortexpipe's per-core L1s). When set, the
     * lavapipe frontend keeps the memory barriers of vertex and fragment
