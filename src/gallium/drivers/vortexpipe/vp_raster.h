@@ -104,10 +104,11 @@ void                   vp_raster_pool_destroy(struct vp_raster_pool *pool);
 void vp_raster_frontend_release(vx_device_h dev);
 
 /* The format the fixed-function merger is programmed with for an attachment it
- * stores. An sRGB attachment arrives already encoded by the shader, and an
- * integer one packed into the byte format of its texel width, so both store as
- * plain bytes: a passthrough blend carries them exactly and the logic op is
- * bitwise. */
+ * stores. An sRGB attachment it does not blend arrives already encoded by the
+ * shader, and an integer one packed into the byte format of its texel width, so
+ * both store as plain bytes: a passthrough blend carries them exactly and the
+ * logic op is bitwise. (A blended sRGB attachment on a merger that converts sRGB
+ * keeps its format; see vp_om_params::srgb_merge_mask.) */
 static inline uint32_t
 vp_om_ff_store_format(uint32_t f)
 {
@@ -217,6 +218,11 @@ struct vp_om_params {
     * software before it gets here. */
    uint32_t color_format;   /* VX_OM_COLOR_FORMAT_* */
    uint32_t color_bpp;      /* bytes per colour texel */
+   /* The SRGB8A8 attachments, one bit per render target, the fixed-function
+    * merger converts itself (decode on the read, encode on the write) because
+    * it blends them; the others reach it encoded by the shader and store as
+    * plain bytes. Set only on a merger with VX_ISA_EXT_OM_SRGB. */
+   uint8_t  srgb_merge_mask;
    bool     earlyz_safe;    /* the rasterizer may cull provably-occluded quads */
    /* The depth/stencil attachment's VX_OM_DEPTH_FORMAT_*, stored as the API
     * defines it: D24S8 (Z24_UNORM_S8_UINT and X8_D24), D16, D32F, D32FS8 or

@@ -1865,6 +1865,11 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vps->has_raster = (isa & VX_ISA_EXT_RASTER) != 0;
          vps->has_om     = (isa & VX_ISA_EXT_OM)     != 0;
          vps->has_rtu    = (isa & VX_ISA_EXT_RTU)    != 0;
+#ifdef VX_ISA_EXT_OM_SRGB
+         vps->has_om_srgb = vps->has_om && (isa & VX_ISA_EXT_OM_SRGB) != 0;
+#else
+         vps->has_om_srgb = false;
+#endif
          const bool zacas = (isa & VX_ISA_EXT_ZACAS) != 0;
          vps->has_zacas = zacas;
          uint64_t cpi = 0;
@@ -1881,9 +1886,10 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
             mesa_logw("vortexpipe: the device has no Zacas; a compare-and-swap run by "
                       "more than one lane is unreliable");
          vp_dbg("vortexpipe: caps: threads=%u, warps=%u, max_block=%u, "
-                "tex=%d, raster=%d, om=%d, rtu=%d, zacas=%d, int64_atomics=%d",
+                "tex=%d, raster=%d, om=%d, om_srgb=%d, rtu=%d, zacas=%d, int64_atomics=%d",
                 vps->hw_num_threads, vps->hw_num_warps, vps->hw_max_block_size,
-                vps->has_tex, vps->has_raster, vps->has_om, vps->has_rtu, zacas,
+                vps->has_tex, vps->has_raster, vps->has_om, vps->has_om_srgb,
+                vps->has_rtu, zacas,
                 vps->has_int64_atomics);
       } else {
          mesa_logw("vortexpipe: failed to query device caps; treating as bare");

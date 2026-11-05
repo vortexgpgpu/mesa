@@ -2688,14 +2688,22 @@ vp_om_ff_color_format(uint32_t vxfmt)
  * channels or none (a channel straddles their bytes, so a partial mask merges
  * in software). An sRGB attachment that does not blend merges there too: the
  * shader encodes it at float precision and the merger stores the bytes. A
- * blended one needs the destination decoded to more precision than the 8-bit
- * blend carries, so it merges in software. */
+ * blended one needs its destination decoded to linear before the blend and the
+ * result encoded after it: a merger that converts sRGB itself (has_om_srgb)
+ * does both at its colour port, otherwise the attachment merges in software. */
 static bool
-vp_om_ff_routes(const struct vp_context *vp, unsigned i)
+vp_om_srgb_blends(const struct vp_context *vp, unsigned i)
+{
+   return vp->fb_color_format[i] == VX_OM_COLOR_FORMAT_SRGB8A8 &&
+          vp->cur_blend && ((vp->cur_blend->rt_blend_mask >> i) & 1u);
+}
+
+static bool
+vp_om_ff_routes(const struct vp_context *vp, const struct vp_screen *vps, unsigned i)
 {
    const uint32_t f = vp->fb_color_format[i];
    if (f == VX_OM_COLOR_FORMAT_SRGB8A8)
-      return !(vp->cur_blend && ((vp->cur_blend->rt_blend_mask >> i) & 1u));
+      return !vp_om_srgb_blends(vp, i) || (vps && vps->has_om_srgb);
    const bool packed = f == VX_OM_COLOR_FORMAT_R5G6B5 || f == VX_OM_COLOR_FORMAT_A1R5G5B5 ||
                        f == VX_OM_COLOR_FORMAT_RGB10A2UI;
    if (!vp_om_ff_color_format(f) && !vp_om_ff_int_format(f))
@@ -7015,7 +7023,7 @@ vp_draw(struct pipe_context *pipe,
          if ((vp->cur_blend && vp->cur_blend->uses_src1) || vp_fb_tiled(vp))
             routing.sw_om = true;
          for (unsigned i = 0; i < vp->fb_nr_cbufs; i++) {
-            if (!vp_om_ff_routes(vp, i)) {
+            if (!vp_om_ff_routes(vp, vp_reg_get(pipe->screen), i)) {
                routing.sw_om = true;
                break;
             }
@@ -7061,10 +7069,14 @@ vp_draw(struct pipe_context *pipe,
             routing.sw_om = true;
          if (!vp_om_ff_samples_fit(vp))
             routing.sw_om = true;
+         /* The shader encodes an sRGB attachment the merger stores as bytes;
+          * one it blends (routed there only when it converts sRGB itself) is
+          * left linear for the merger to encode after the blend. */
          uint8_t srgb_mask = 0;
          uint8_t int_fmt[GFX_OM_MAX_RT] = { 0 };
          for (unsigned i = 0; i < vp->fb_nr_cbufs && i < GFX_OM_MAX_RT; i++) {
-            if (vp->fb_color_format[i] == VX_OM_COLOR_FORMAT_SRGB8A8)
+            if (vp->fb_color_format[i] == VX_OM_COLOR_FORMAT_SRGB8A8 &&
+                !vp_om_srgb_blends(vp, i))
                srgb_mask |= (uint8_t)(1u << i);
             if ((vp->fb_color_int_mask >> i) & 1u)
                int_fmt[i] = (uint8_t)vp->fb_color_format[i];
@@ -7135,6 +7147,15 @@ vp_draw(struct pipe_context *pipe,
          om.samples = vp->fb_samples ? vp->fb_samples : 1u;
          om.color_format = vp->fb_color_format[0];
          om.color_bpp    = vp->fb_color_bpp[0];
+         /* An sRGB attachment the shader left linear is the merger's to
+          * convert: its fragment variant was keyed for exactly that. */
+         if (!fs_sw_om) {
+            for (unsigned i = 0; i < vp->fb_nr_cbufs && i < GFX_OM_MAX_RT; i++) {
+               if (vp->fb_color_format[i] == VX_OM_COLOR_FORMAT_SRGB8A8 &&
+                   !((fsv->key.srgb_mask >> i) & 1u))
+                  om.srgb_merge_mask |= (uint8_t)(1u << i);
+            }
+         }
          /* With no depth/stencil attachment both tests are disabled, whatever
           * the pipeline says; the merger reads that as ALWAYS/KEEP. */
          om.depth_func   = VX_OM_DEPTH_FUNC_ALWAYS;

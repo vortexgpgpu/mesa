@@ -93,6 +93,8 @@ struct vp_screen {
                             * Gates the HW RT path (ray-query / trace-ray
                             * lowered to vx_rt_ ops) vs lavapipe's SW BVH
                             * walk. */
+   bool     has_om_srgb;   /* VX_ISA_EXT_OM_SRGB: the merger blends an SRGB8A8
+                            * attachment itself (decode, blend, encode). */
    bool     has_zacas;     /* VX_ISA_EXT_ZACAS: compare-and-swap is one AMO. */
    bool     has_int64_atomics; /* every 64-bit integer atomic is one AMO */
    bool     cp_indirect;   /* VX_CAPS_CP_INDIRECT: the command processor reads

@@ -3045,7 +3045,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                         | (VX_OM_BLEND_FUNC_ONE  << 8)  | (VX_OM_BLEND_FUNC_ONE  << 0);
                }
             }
-            DCRW(VX_DCR_OM_CBUF_FORMAT,   vp_om_ff_store_format(cfmt));
+            const bool om_srgb = cfmt == VX_OM_COLOR_FORMAT_SRGB8A8 &&
+                                 ((om->srgb_merge_mask >> k) & 1u);
+            DCRW(VX_DCR_OM_CBUF_FORMAT,   om_srgb ? cfmt : vp_om_ff_store_format(cfmt));
             DCRW(VX_DCR_OM_CBUF_WRITEMASK, cmask);
             DCRW(VX_DCR_OM_BLEND_MODE,    bmode);
             DCRW(VX_DCR_OM_BLEND_FUNC,    bfunc);
