@@ -1794,8 +1794,10 @@ vp_fs_num_color_outputs(struct nir_shader *nir)
       if (loc == FRAG_RESULT_COLOR) {
          if (n < 1) n = 1;                    /* broadcast colour -> RT0 */
       } else if (loc >= FRAG_RESULT_DATA0) {
-         unsigned rt = loc - FRAG_RESULT_DATA0;
-         if (rt + 1 > n) n = rt + 1;
+         /* An output array takes a render target per element. */
+         const unsigned end = loc - FRAG_RESULT_DATA0 +
+                              MAX2(glsl_count_attribute_slots(var->type, false), 1u);
+         if (end > n) n = end;
       }
    }
    return n ? n : 1;

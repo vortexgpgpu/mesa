@@ -1316,9 +1316,10 @@ vp_type_has_struct(const struct glsl_type *gt)
    return glsl_type_is_struct_or_ifc(glsl_without_array(gt));
 }
 
-/* Is the deref inside a variable laid out by location: a vertex output or a
- * fragment input, other than a compact clip/cull array, which packs four
- * elements to a location; or a temporary holding a struct, which takes the
+/* Is the deref inside a variable laid out by location: a vertex output, a
+ * fragment input or a fragment output (a 16-byte render-target slot per
+ * element of an output array), other than a compact clip/cull array, which
+ * packs four elements to a location; or a temporary holding a struct, which takes the
  * same layout so every member starts aligned. */
 static bool
 vp_deref_by_location(const struct vp_tr *t, nir_deref_instr *d)
@@ -1327,7 +1328,8 @@ vp_deref_by_location(const struct vp_tr *t, nir_deref_instr *d)
    if (!root || root->data.compact)
       return false;
    return ((t->is_vs || t->is_ms) && root->data.mode == nir_var_shader_out) ||
-          (t->is_fs && root->data.mode == nir_var_shader_in) ||
+          (t->is_fs && (root->data.mode == nir_var_shader_in ||
+                        root->data.mode == nir_var_shader_out)) ||
           ((t->is_gs || t->is_tcs || t->is_tes) &&
            (root->data.mode == nir_var_shader_out || root->data.mode == nir_var_shader_in)) ||
           (root->data.mode == nir_var_function_temp && vp_type_has_struct(root->type));
@@ -9673,13 +9675,15 @@ fs_scan_io(struct vp_tr *t, struct nir_shader *nir)
          slot = GFX_OM_MAX_RT + scratch;      /* scratch area past the colours */
          scratch++;
       } else {
-         if ((unsigned)rt >= GFX_OM_MAX_RT) { /* bound the RT index */
+         /* An output array takes a render target per element. */
+         const unsigned nrt = MAX2(glsl_count_attribute_slots(var->type, false), 1u);
+         if ((unsigned)rt + nrt > GFX_OM_MAX_RT) { /* bound the RT index */
             mesa_loge("vortexpipe: FS colour output RT%d exceeds VX_OM_MAX_RT=%u",
-                      rt, GFX_OM_MAX_RT);
+                      rt + (int)nrt - 1, GFX_OM_MAX_RT);
             VP_FAIL(t); return;
          }
          slot = (unsigned)rt;
-         if ((unsigned)rt + 1 > num_color) num_color = (unsigned)rt + 1;
+         if ((unsigned)rt + nrt > num_color) num_color = (unsigned)rt + nrt;
       }
       t->vars[t->nvars].var     = var;
       t->vars[t->nvars].alloca  = NULL;
