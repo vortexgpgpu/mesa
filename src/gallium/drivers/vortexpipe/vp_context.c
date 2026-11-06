@@ -6787,13 +6787,20 @@ vp_draw(struct pipe_context *pipe,
                      (num_draws == 1 && draws[0].count == 0)))
       return;
 
-   /* A multi-draw is its draws in order, each with its own gl_DrawID. */
+   /* A multi-draw is its draws in order, each with its own gl_DrawID. Unless
+    * index_bias_varies, only the first draw's index_bias is meaningful: one
+    * pVertexOffset serves them all, and the others' fields hold whatever the
+    * application's draw structs did (lavapipe's vkCmdDrawMultiIndexedEXT). */
    if (!indirect && num_draws > 1) {
       struct pipe_draw_info di = *info;
       di.take_index_buffer_ownership = false;
-      for (unsigned i = 0; i < num_draws; i++)
+      for (unsigned i = 0; i < num_draws; i++) {
+         struct pipe_draw_start_count_bias d = draws[i];
+         if (info->index_size && !info->index_bias_varies)
+            d.index_bias = draws[0].index_bias;
          vp_draw(pipe, &di, drawid_offset + (info->increment_draw_id ? i : 0),
-                 NULL, &draws[i], 1, NULL, NULL);
+                 NULL, &d, 1, NULL, NULL);
+      }
       return;
    }
 
