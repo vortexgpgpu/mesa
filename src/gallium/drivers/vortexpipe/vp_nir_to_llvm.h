@@ -610,6 +610,12 @@ unsigned vp_descriptors_max_cbuf(struct nir_shader *nir);
 
 /* True when the shader has any texture instruction. */
 bool vp_nir_uses_tex(struct nir_shader *nir);
+/* True for a compute shader whose workgroups are single invocations that never
+ * reach one another: no shared memory, no barrier that waits on other
+ * invocations, no subgroup, derivative or ray-query operation. A dispatch of it
+ * may run several workgroups as the lanes of one CTA (vp_nir_to_llvm then reads
+ * gl_WorkGroupID.x as block id x * block dim x + thread id x). */
+bool vp_nir_wg_packable(const struct nir_shader *nir);
 /* True when the shader calls the gfx_sw ABI: a texture instruction, or a load
  * from an image of unknown format. */
 bool vp_nir_uses_sw_abi(struct nir_shader *nir);

@@ -517,6 +517,9 @@ struct vp_cso {
    void  *vxbin;           /* compiled Vortex kernel image, or NULL */
    size_t vxbin_size;
    unsigned lmem_size;     /* compute: shared-memory bytes (nir shared_size) */
+   /* compute: single independent invocations a workgroup (vp_nir_wg_packable);
+    * a dispatch runs several workgroups as one CTA's lanes. */
+   bool wg_pack;
    /* compute: bitmask of set_shader_buffers slots the kernel reads as a
     * const-index load_ssbo(imm slot, off) -- the RT trace-ray command buffer,
     * whose embedded SBT shader-record pointers need device relocation. */

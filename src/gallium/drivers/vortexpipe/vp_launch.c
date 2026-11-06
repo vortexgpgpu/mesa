@@ -1197,10 +1197,13 @@ done:
    return false;
 }
 
-/* The view a null descriptor stands for: one A8R8G8B8 texel of zeros, so every
+/* The view a null descriptor stands for: one RGBA32UI texel of zeros, so every
  * sample of it reads (0, 0, 0, 0) as robustness2 requires, and no levels, so a
  * size or level query of it answers 0. `zero_dev` is the device address of
- * VP_NULL_TEXEL_BYTES zeroed bytes. */
+ * VP_NULL_TEXEL_BYTES zeroed bytes. RGBA32UI rather than an 8-bit format: every
+ * operation reads the same zeros either way, but a word format takes the software
+ * sampler's fast path (gfx_tex_*_words), where a null descriptor sampled in a loop
+ * otherwise runs the general sampler's packed path a texel at a time. */
 #define VP_NULL_TEXEL_BYTES 16u
 
 static void
@@ -1208,7 +1211,7 @@ vp_null_texstate(gfx_sw_texstate_t *e, uint64_t zero_dev)
 {
    memset(e, 0, sizeof(*e));
    e->base   = zero_dev;
-   e->format = VX_TEX_FORMAT_A8R8G8B8;
+   e->format = VX_TEX_FORMAT_RGBA32UI;
    e->width  = 1;
    e->height = 1;
 }

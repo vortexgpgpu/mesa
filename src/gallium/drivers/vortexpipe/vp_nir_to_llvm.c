@@ -447,6 +447,9 @@ struct vp_tr {
    /* The stage has derivatives: a fragment shader, or a task or mesh shader
     * with a derivative group. Implicit-LOD texture ops take their λ from them. */
    bool derivs;
+   /* Compute: the workgroups are single independent invocations
+    * (vp_nir_wg_packable), which a dispatch may pack as the lanes of a CTA. */
+   bool wg_pack;
    LLVMValueRef   ms_wg;        /* iptr: this workgroup's gfx_mesh_wg_t */
    LLVMValueRef   ms_payload;   /* iptr: its task payload */
    LLVMValueRef   ms_vrec;      /* iptr: its first vertex record */
@@ -3324,6 +3327,19 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
                                                           : VX_CSR_CTA_THREAD_ID_X;
       for (unsigned c = 0; c < in->def.num_components; c++) {
          LLVMValueRef id = emit_csr_read(t, base + c, "id");
+         /* Packed single-invocation workgroups: a CTA's lanes along x are
+          * consecutive workgroups, each its own (0,0,0) local invocation. */
+         if (t->wg_pack) {
+            if (in->intrinsic == nir_intrinsic_load_local_invocation_id) {
+               id = LLVMConstInt(t->i32, 0, false);
+            } else if (c == 0) {
+               LLVMValueRef bdim = emit_csr_read(t, VX_CSR_CTA_BLOCK_DIM_X, "bdim");
+               id = in->intrinsic == nir_intrinsic_load_num_workgroups
+                  ? LLVMBuildMul(t->b, id, bdim, "ngx")
+                  : LLVMBuildAdd(t->b, LLVMBuildMul(t->b, id, bdim, ""),
+                                 emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X, "tid"), "wgx");
+            }
+         }
          /* gl_WorkGroupID must include the vkCmdDispatchBase base offset
           * (arg[2]=base_x|base_y<<32, arg[3]=base_z). The hardware block id is
           * base-relative; the base rides in as a kernel dispatch parameter so
@@ -3963,7 +3979,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          ssa_set(t, in->def.index, 0, v);
          break;
       }
-      ssa_set(t, in->def.index, 0, emit_local_invocation_index(t));
+      ssa_set(t, in->def.index, 0, t->wg_pack ? LLVMConstInt(t->i32, 0, false)
+                                              : emit_local_invocation_index(t));
       break;
    case nir_intrinsic_barrier:
       emit_barrier(t, in);
@@ -4924,6 +4941,79 @@ tex_f32_scratch(struct vp_tr *t)
    return t->tex_f32_slot;
 }
 
+/* Declare one of the software sampler's per-texel entry points, f(texstate, ...,
+ * out): it reads the texture state and the texels, writes only the four
+ * channels at `out`, and returns. Saying so lets the kernel keep what it loaded
+ * from the texture state, its descriptors and memory across the call -- in a
+ * loop of samples, hoisted out of the loop with everything computed from it --
+ * where an opaque call forces all of it to be reloaded and recomputed after
+ * every texel. That includes the LOD's log2 of the texture's size, a libm call
+ * of some 2700 instructions on a core without double-precision floats. */
+static LLVMValueRef
+tex_sampler_decl(struct vp_tr *t, const char *name, LLVMTypeRef fty)
+{
+   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, name);
+   if (fn)
+      return fn;
+   fn = LLVMAddFunction(t->mod, name, fty);
+   /* memory(read, argmem: readwrite): ModRef on argument memory, Ref on the
+    * rest (IRMemLocation ArgMem, InaccessibleMem, Other at bits 0, 2, 4). */
+   const uint64_t mem_read_argmem_rw = 3u | (1u << 2) | (1u << 4);
+   LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
+      LLVMCreateEnumAttribute(t->ctx, LLVMGetEnumAttributeKindForName("memory", 6),
+                              mem_read_argmem_rw));
+   static const char *const fn_attrs[] = { "nounwind", "willreturn" };
+   for (unsigned i = 0; i < ARRAY_SIZE(fn_attrs); i++)
+      LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
+         LLVMCreateEnumAttribute(t->ctx, LLVMGetEnumAttributeKindForName(fn_attrs[i],
+                                 strlen(fn_attrs[i])), 0));
+   const unsigned nocap = LLVMGetEnumAttributeKindForName("nocapture", 9);
+   const unsigned n = LLVMCountParamTypes(fty);
+   /* The texture state is only read; the texel slot is only written. */
+   LLVMAddAttributeAtIndex(fn, 1,
+      LLVMCreateEnumAttribute(t->ctx, LLVMGetEnumAttributeKindForName("readonly", 8), 0));
+   LLVMAddAttributeAtIndex(fn, 1, LLVMCreateEnumAttribute(t->ctx, nocap, 0));
+   LLVMAddAttributeAtIndex(fn, n,
+      LLVMCreateEnumAttribute(t->ctx, LLVMGetEnumAttributeKindForName("writeonly", 9), 0));
+   LLVMAddAttributeAtIndex(fn, n, LLVMCreateEnumAttribute(t->ctx, nocap, 0));
+   return fn;
+}
+
+/* Try the software sampler's word-format fast path, then the general entry.
+ * gfx_tex_fetch_words(st, x, y, layer, lod, out), gfx_tex_sample_words_f32(st, u,
+ * v, layer, lod, filter, out) and gfx_tex_sample_3d_words_f32(st, u, v, w, lod,
+ * filter, out) handle a texture of a 32-bit float or integer format that is not
+ * sparse -- fetched, or point-sampled at one level -- without
+ * the general entry's frames and calls, writing `out` as it would, and return 0;
+ * anything else returns 1 and the general call follows. Those frames are what
+ * made sampling loops slow: each stack word of a lone lane takes a cache line. */
+static void
+emit_tex_words_or(struct vp_tr *t, const char *name, LLVMValueRef st, LLVMValueRef a,
+                  LLVMValueRef b, LLVMValueRef layer, LLVMValueRef lod, LLVMValueRef filter,
+                  LLVMValueRef out, LLVMTypeRef gen_fty, LLVMValueRef gen_fn,
+                  LLVMValueRef *gen_args, unsigned gen_n)
+{
+   const bool sample = strcmp(name, "gfx_tex_fetch_words") != 0;
+   LLVMTypeRef params[7] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->ptr };
+   const unsigned n = sample ? 7 : 6;
+   if (!sample)
+      params[5] = t->ptr;
+   LLVMTypeRef fty = LLVMFunctionType(t->i32, params, n, false);
+   LLVMValueRef fn = tex_sampler_decl(t, name, fty);
+   LLVMValueRef args[7] = { st, a, b, layer, lod, sample ? filter : out, out };
+   LLVMValueRef declined = LLVMBuildICmp(t->b, LLVMIntNE,
+      LLVMBuildCall2(t->b, fty, fn, args, n, "tex_words"),
+      LLVMConstInt(t->i32, 0, false), "tex_words_declined");
+   LLVMValueRef func = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_gen = LLVMAppendBasicBlockInContext(t->ctx, func, "tex_general");
+   LLVMBasicBlockRef bb_done = LLVMAppendBasicBlockInContext(t->ctx, func, "tex_done");
+   LLVMBuildCondBr(t->b, declined, bb_gen, bb_done);
+   LLVMPositionBuilderAtEnd(t->b, bb_gen);
+   LLVMBuildCall2(t->b, gen_fty, gen_fn, gen_args, gen_n, "");
+   LLVMBuildBr(t->b, bb_done);
+   LLVMPositionBuilderAtEnd(t->b, bb_done);
+}
+
 /* texelFetch returning floats: gfx_tex_fetch_f32(&texstate[0], x, y, lod, out) --
  * the exact texel at integer (x,y) of integer lod, decoded to four float channels
  * in RGBA order. Returns the scratch slot the callee filled. */
@@ -4932,12 +5022,11 @@ emit_tex_fetch_f32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y, LLVMValueRef
 {
    LLVMTypeRef params[5] = { t->ptr, t->i32, t->i32, t->i32, t->ptr };
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 5, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_fetch_f32");
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_fetch_f32", fty);
+   LLVMValueRef fn = tex_sampler_decl(t, "gfx_tex_fetch_f32", fty);
    LLVMValueRef out = tex_f32_scratch(t);
    LLVMValueRef a[5] = { t->fs_texstate, x, y, lod, out };
-   LLVMBuildCall2(t->b, fty, fn, a, 5, "");
+   emit_tex_words_or(t, "gfx_tex_fetch_words", t->fs_texstate, x, y,
+                     LLVMConstInt(t->i32, 0, false), lod, NULL, out, fty, fn, a, 5);
    return out;
 }
 
@@ -4952,12 +5041,11 @@ emit_tex_sw_f32(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef lo
 {
    LLVMTypeRef params[6] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->ptr };
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 6, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_f32");
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_f32", fty);
+   LLVMValueRef fn = tex_sampler_decl(t, "gfx_tex_sample_f32", fty);
    LLVMValueRef out = tex_f32_scratch(t);
    LLVMValueRef a[6] = { t->fs_texstate, u, v, lod, filter, out };
-   LLVMBuildCall2(t->b, fty, fn, a, 6, "");
+   emit_tex_words_or(t, "gfx_tex_sample_words_f32", t->fs_texstate, u, v,
+                     LLVMConstInt(t->i32, 0, false), lod, filter, out, fty, fn, a, 6);
    return out;
 }
 
@@ -4988,12 +5076,11 @@ emit_tex_fetch_i32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y,
 {
    LLVMTypeRef params[6] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->ptr };
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 6, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_fetch_i32");
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_fetch_i32", fty);
+   LLVMValueRef fn = tex_sampler_decl(t, "gfx_tex_fetch_i32", fty);
    LLVMValueRef out = tex_i32_scratch(t);
    LLVMValueRef a[6] = { t->fs_texstate, x, y, lod, layer, out };
-   LLVMBuildCall2(t->b, fty, fn, a, 6, "");
+   emit_tex_words_or(t, "gfx_tex_fetch_words", t->fs_texstate, x, y, layer, lod, NULL, out,
+                     fty, fn, a, 6);
    return out;
 }
 
@@ -5455,12 +5542,11 @@ emit_tex_fetch_array_f32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y,
 {
    LLVMTypeRef params[6] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->ptr };
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 6, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_fetch_array_f32");
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_fetch_array_f32", fty);
+   LLVMValueRef fn = tex_sampler_decl(t, "gfx_tex_fetch_array_f32", fty);
    LLVMValueRef out = tex_f32_scratch(t);
    LLVMValueRef a[6] = { t->fs_texstate, x, y, layer, lod, out };
-   LLVMBuildCall2(t->b, fty, fn, a, 6, "");
+   emit_tex_words_or(t, "gfx_tex_fetch_words", t->fs_texstate, x, y, layer, lod, NULL, out,
+                     fty, fn, a, 6);
    return out;
 }
 
@@ -6299,9 +6385,7 @@ emit_tex_fetch_ms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x, LLVMValue
    const char *name = is_int ? "gfx_tex_fetch_ms_i32" : "gfx_tex_fetch_ms_f32";
    LLVMTypeRef params[6] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->ptr };
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 6, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, name);
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, name, fty);
+   LLVMValueRef fn = tex_sampler_decl(t, name, fty);
    LLVMValueRef out = is_int ? tex_i32_scratch(t) : tex_f32_scratch(t);
    LLVMValueRef a[6] = { t->fs_texstate, x, y, layer, sample, out };
    LLVMBuildCall2(t->b, fty, fn, a, 6, "");
@@ -6532,12 +6616,11 @@ emit_tex_array(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x, LLVMValueRef
     * software arm; the caller merges it with the TEX unit's. */
    LLVMTypeRef params[7] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->ptr };
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 7, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_array_f32");
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_array_f32", fty);
+   LLVMValueRef fn = tex_sampler_decl(t, "gfx_tex_sample_array_f32", fty);
    LLVMValueRef out = tex_f32_scratch(t);
    LLVMValueRef a[7] = { t->fs_texstate, x, y, layer, lod, filter, out };
-   LLVMBuildCall2(t->b, fty, fn, a, 7, "");
+   emit_tex_words_or(t, "gfx_tex_sample_words_f32", t->fs_texstate, x, y, layer, lod, filter,
+                     out, fty, fn, a, 7);
    if (tex)
       emit_tex_unpack_f32(t, tex, out);
 }
@@ -6553,9 +6636,7 @@ emit_tex_cube(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMValueRef
    /* Four 32-bit lanes (see emit_tex_array); the software arm of a cube sample. */
    LLVMTypeRef params[7] = { t->ptr, t->f32, t->f32, t->f32, t->i32, t->i32, t->ptr };
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 7, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_cube_f32");
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_cube_f32", fty);
+   LLVMValueRef fn = tex_sampler_decl(t, "gfx_tex_sample_cube_f32", fty);
    LLVMValueRef out = tex_f32_scratch(t);
    LLVMValueRef a[7] = { t->fs_texstate, sc, tc, rc, lod, filter, out };
    LLVMBuildCall2(t->b, fty, fn, a, 7, "");
@@ -6574,9 +6655,7 @@ emit_tex_cube_array(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc,
     * sample. */
    LLVMTypeRef params[8] = { t->ptr, t->f32, t->f32, t->f32, t->i32, t->i32, t->i32, t->ptr };
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 8, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_cube_array_f32");
-   if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_cube_array_f32", fty);
+   LLVMValueRef fn = tex_sampler_decl(t, "gfx_tex_sample_cube_array_f32", fty);
    LLVMValueRef out = tex_f32_scratch(t);
    LLVMValueRef a[8] = { t->fs_texstate, sc, tc, rc, array_index, lod, filter, out };
    LLVMBuildCall2(t->b, fty, fn, a, 8, "");
@@ -6608,13 +6687,11 @@ emit_tex_3d(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa, LLVMValueRe
     * are shared -- only the final call differs. */
    LLVMTypeRef params[7] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->ptr };
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 7, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_3d_f32");
-   if (!fn) {
-      fn = LLVMAddFunction(t->mod, "gfx_tex_sample_3d_f32", fty);
-   }
+   LLVMValueRef fn = tex_sampler_decl(t, "gfx_tex_sample_3d_f32", fty);
    LLVMValueRef out = tex_f32_scratch(t);
    LLVMValueRef a[7] = { t->fs_texstate, u, v, w, lod, sw_filter, out };
-   LLVMBuildCall2(t->b, fty, fn, a, 7, "");
+   emit_tex_words_or(t, "gfx_tex_sample_3d_words_f32", t->fs_texstate, u, v, w, lod,
+                     sw_filter, out, fty, fn, a, 7);
    emit_tex_unpack_f32(t, tex, out);
 }
 
@@ -7342,9 +7419,7 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
       LLVMTypeRef params[10] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->i32,
                                  t->i32, t->i32, t->ptr };
       LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 10, false);
-      LLVMValueRef afn = LLVMGetNamedFunction(t->mod, "gfx_tex_sample_aniso_f32");
-      if (!afn)
-         afn = LLVMAddFunction(t->mod, "gfx_tex_sample_aniso_f32", fty);
+      LLVMValueRef afn = tex_sampler_decl(t, "gfx_tex_sample_aniso_f32", fty);
       LLVMValueRef a[10] = { t->fs_texstate, ux, vx, an_du, an_dv, an_n,
                              LLVMConstInt(t->i32, 0, false), an_lod, an_filter, texel_sw };
       LLVMBuildCall2(t->b, fty, afn, a, 10, "");
@@ -11969,6 +12044,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    t.ms_quads = (t.is_ts || t.is_ms) && nir->info.derivative_group == DERIVATIVE_GROUP_QUADS;
    t.derivs = t.is_fs ||
               ((t.is_ts || t.is_ms) && nir->info.derivative_group != DERIVATIVE_GROUP_NONE);
+   t.wg_pack = !device_scratch && vp_nir_wg_packable(nir);
    t.vs_fetch = t.is_vs ? vs_fetch : NULL;
    /* Per-unit SW routing (FS only). */
    t.sw_tex    = (t.is_fs && routing && routing->sw_tex);
@@ -13359,6 +13435,43 @@ vp_descriptors_max_cbuf(struct nir_shader *nir)
       if (scratch[i].cbuf_index > max)
          max = scratch[i].cbuf_index;
    return max;
+}
+
+bool
+vp_nir_wg_packable(const struct nir_shader *nir)
+{
+   const struct shader_info *si = &nir->info;
+   if (si->stage != MESA_SHADER_COMPUTE || si->workgroup_size_variable ||
+       si->workgroup_size[0] != 1 || si->workgroup_size[1] != 1 ||
+       si->workgroup_size[2] != 1 || si->shared_size ||
+       si->derivative_group != DERIVATIVE_GROUP_NONE)
+      return false;
+   /* Anything that names another invocation, or the workgroup's shape. */
+   static const char *const cross[] = {
+      "subgroup", "ballot", "vote", "shuffle", "quad", "reduce", "scan", "elect",
+      "read_invocation", "read_first", "write_invocation", "first_invocation",
+      "last_invocation", "rotate", "swizzle", "cluster", "shared", "workgroup_size",
+      "ddx", "ddy", "deriv", "rq_", "ray", "accel",
+   };
+   nir_foreach_function_impl(impl, (nir_shader *)nir) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_barrier) {
+               if (nir_intrinsic_execution_scope(in) != SCOPE_NONE)
+                  return false;
+               continue;
+            }
+            const char *n = nir_intrinsic_infos[in->intrinsic].name;
+            for (unsigned i = 0; i < ARRAY_SIZE(cross); i++)
+               if (strstr(n, cross[i]))
+                  return false;
+         }
+      }
+   }
+   return true;
 }
 
 bool

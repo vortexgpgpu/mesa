@@ -236,6 +236,7 @@ vp_create_compute_state(struct pipe_context *pipe,
       cso->uses_addr_table  = vp_nir_uses_addr_table(cs_nir);
       cso->typeless_indexed = vp_nir_typeless_indexed(cs_nir);
       cso->indexed_cbufs    = vp_nir_indexed_image_cbufs(cs_nir);
+      cso->wg_pack          = !cso->rt_launch && vp_nir_wg_packable(cs_nir);
       if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24, 0,
                          cso->rt_launch)) {
          if (vp_compile_vxbin(ir, VP_STARTUP_FS, vp_nir_uses_sw_abi(cs_nir),
@@ -535,6 +536,29 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
          return;
       }
       eff_grid = ind_grid;
+   }
+
+   /* A shader of single independent invocations (vp_nir_wg_packable) runs its
+    * workgroups along x as the lanes of a CTA -- P of them, the largest power
+    * of two up to the warp that divides the count, so no CTA runs past the
+    * grid. One workgroup a warp would leave every lane but one idle, and its
+    * stack, interleaved for a full warp, a cache line a word. The kernel reads
+    * gl_WorkGroupID.x back as block id x * P + lane, gl_NumWorkGroups.x as
+    * grid x * P. A device-sourced grid is not known here and stays unpacked. */
+   uint32_t pack_grid[3], pack_block[3];
+   if (cso && cso->wg_pack && !dargs.grid_addr && vps && vps->hw_num_threads) {
+      uint32_t p = 1;
+      while (p * 2 <= vps->hw_num_threads && eff_grid[0] % (p * 2) == 0)
+         p *= 2;
+      if (p > 1) {
+         pack_grid[0] = eff_grid[0] / p;
+         pack_grid[1] = eff_grid[1];
+         pack_grid[2] = eff_grid[2];
+         pack_block[0] = p;
+         pack_block[1] = pack_block[2] = 1;
+         eff_grid = pack_grid;
+         eff_block = pack_block;
+      }
    }
 
    /* Run on Vortex when the kernel compiled. Its constant buffers -- push
