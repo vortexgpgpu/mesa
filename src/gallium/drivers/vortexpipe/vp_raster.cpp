@@ -208,6 +208,8 @@ struct vp_raster_pool {
    vx_kernel_h k_setup, k_binning, k_resolve, k_blit, k_blit_raw, k_clear, k_texel_copy,
                k_tex_pack, k_scan, k_ia, k_setup_ia, k_stitch, k_mesh_post, k_mesh_launch,
                k_bytecount, k_as;
+   /* setup_k + binning_k in one launch (frontend_k), and setup_ia_k's. */
+   vx_kernel_h k_fused, k_fused_ia;
    /* SW sampler / output-merger: small resident descriptors the FS reads
     * (tex via arg[1], om via arg[2]) when the unit is routed to software;
     * created once, rewritten per draw. */
@@ -269,12 +271,13 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
 enum vp_frontend_kernel {
    VP_FE_SETUP, VP_FE_BINNING, VP_FE_RESOLVE, VP_FE_BLIT, VP_FE_BLIT_RAW, VP_FE_CLEAR,
    VP_FE_TEXEL_COPY, VP_FE_TEX_PACK, VP_FE_SCAN, VP_FE_IA, VP_FE_SETUP_IA, VP_FE_STITCH,
-   VP_FE_MESH_POST, VP_FE_MESH_LAUNCH, VP_FE_BYTECOUNT, VP_FE_AS, VP_FE_COUNT,
+   VP_FE_MESH_POST, VP_FE_MESH_LAUNCH, VP_FE_BYTECOUNT, VP_FE_AS, VP_FE_FUSED, VP_FE_FUSED_IA,
+   VP_FE_COUNT,
 };
 static const char *const vp_frontend_kernels[VP_FE_COUNT] = {
    "setup_k", "binning_k", "msaa_resolve_k", "blit_k", "blit_raw_k", "clear_k",
    "texel_copy_k", "tex_pack_k", "scan_k", "ia_k", "setup_ia_k", "tess_stitch_k",
-   "mesh_post_k", "mesh_launch_k", "bytecount_k", "as_k",
+   "mesh_post_k", "mesh_launch_k", "bytecount_k", "as_k", "frontend_k", "frontend_ia_k",
 };
 struct vp_frontend {
    vx_device_h dev;
@@ -368,6 +371,8 @@ vp_pool_module(vx_device_h dev, struct vp_raster_pool *pool)
    pool->k_mesh_launch = f.k[VP_FE_MESH_LAUNCH];
    pool->k_bytecount  = f.k[VP_FE_BYTECOUNT];
    pool->k_as         = f.k[VP_FE_AS];
+   pool->k_fused      = f.k[VP_FE_FUSED];
+   pool->k_fused_ia   = f.k[VP_FE_FUSED_IA];
    pool->fe_module    = f.module;
    return true;
 }
@@ -609,6 +614,19 @@ vp_raster_run(vx_device_h dev, vx_queue_h q, vx_kernel_h k, const void *arg, siz
    if (vx_device_max_occupancy_grid(dev, 1, &n, gdim, bdim) != VX_SUCCESS) {
       mesa_loge("vortexpipe: raster: vx_device_max_occupancy_grid(%s) failed", what);
       return false;
+   }
+   /* The occupancy grid is whole cores: a CTA fills one, so fewer items than
+    * a core has lanes still spawn every warp of it, and fewer than the device
+    * has run on one core. Spread them over the cores instead, in CTAs of whole
+    * warps no larger than the occupancy's -- the kernels stride their items
+    * over the grid, so its shape is theirs to pick. */
+   uint64_t nc = 1, nt = 1;
+   if (vx_device_query(dev, VX_CAPS_NUM_CORES, &nc) == VX_SUCCESS &&
+       vx_device_query(dev, VX_CAPS_NUM_THREADS, &nt) == VX_SUCCESS && nc && nt && n &&
+       (uint64_t)n < nc * bdim[0]) {
+      const uint64_t per = DIV_ROUND_UP((uint64_t)n, nc);
+      bdim[0] = (uint32_t)MIN2(DIV_ROUND_UP(per, nt) * nt, (uint64_t)bdim[0]);
+      gdim[0] = DIV_ROUND_UP(n, bdim[0]);
    }
    vx_launch_info_t li{};
    li.struct_size  = sizeof(li);
@@ -3345,14 +3363,32 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * reads -- n a bound when the list's length is on the device at
        * count_addr -- and the fragment launch that shades them. */
       auto PASS = [&](uint32_t base, uint32_t n, uint64_t count_addr) {
-         for (uint32_t st = 0; st < NSTAGE; ++st) {
+         if (G == 1) {
+            /* A front end of one CTA runs its nine stages as one launch of
+             * frontend_k, which hands each stage to the next at a barrier
+             * rather than draining a launch per stage. A pass of at most a
+             * warp's primitives takes a thread per primitive (a power of two,
+             * at most one warp): the stages' serial scans walk one partial sum
+             * per thread, which idle threads only lengthen. */
             kargs.push_back(arg);
             pipe_arg_t &ka = kargs.back();
-            ka.stage = st;
+            ka.stage = PIPE_STAGE_SETUP;
             ka.prim_base = base;
             ka.num_tris = n;
             ka.num_tris_addr = count_addr;
-            ADD(st < PIPE_STAGE_BCOUNT ? k_setup : k_binning, &ka, sizeof(ka), sgrid[st], T);
+            const uint32_t fT = n <= (uint32_t)nt ? util_next_power_of_two(MAX2(n, 1u)) : T;
+            ADD(k_setup == pool->k_setup_ia ? pool->k_fused_ia : pool->k_fused, &ka, sizeof(ka),
+                1u, fT);
+         } else {
+            for (uint32_t st = 0; st < NSTAGE; ++st) {
+               kargs.push_back(arg);
+               pipe_arg_t &ka = kargs.back();
+               ka.stage = st;
+               ka.prim_base = base;
+               ka.num_tris = n;
+               ka.num_tris_addr = count_addr;
+               ADD(st < PIPE_STAGE_BCOUNT ? k_setup : k_binning, &ka, sizeof(ka), sgrid[st], T);
+            }
          }
          if (!unit_state) {
             UNIT_STATE();
