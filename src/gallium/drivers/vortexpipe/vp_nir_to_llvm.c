@@ -989,7 +989,15 @@ emit_vx_wsync(struct vp_tr *t)
  * through the core's write-through L1, which other cores do not keep coherent,
  * so ordering it needs the device fence: the RISC-V fence waits for the warp's
  * accesses, drains the core's stores to the device's coherence point and drops
- * the L1's lines.
+ * the L1's lines. The fence is only as strong as the barrier's semantics: a
+ * release alone owes the drain and not the drop (fence rw,w), an acquire alone
+ * the drop and not the drain (fence r,rw). Each fence holds the warp's LSU
+ * block until the core's L1 has quiesced, so a needless one costs a memory
+ * round trip for every warp of the core.
+ * At workgroup scope an acquire alone needs no fence either: the workgroup's
+ * warps share the core's L1, the releasing warp's own fence (or execution
+ * barrier) has already put its accesses there, and the acquiring warp only has
+ * to wait for its loads, as below.
  * Alone, a shared-memory barrier only has to wait for the warp's own loads and
  * atomics (an atomic whose result is unused is not scoreboard-tracked).
  *
@@ -1002,15 +1010,23 @@ emit_barrier(struct vp_tr *t, nir_intrinsic_instr *in)
    const mesa_scope exec_scope = nir_intrinsic_execution_scope(in);
    const mesa_scope mem_scope  = nir_intrinsic_memory_scope(in);
    const nir_variable_mode modes = nir_intrinsic_memory_modes(in);
+   const nir_memory_semantics sem = nir_intrinsic_memory_semantics(in) &
+                                    (NIR_MEMORY_ACQUIRE | NIR_MEMORY_RELEASE);
    const bool cta_exec = exec_scope >= SCOPE_WORKGROUP;
    const bool cta_ordered = cta_exec && mem_scope <= SCOPE_WORKGROUP;
    bool global_fence = false, local_wait = false;
    if (mem_scope > SCOPE_INVOCATION) {
-      global_fence = (modes & ~nir_var_mem_shared) != 0 && !cta_ordered;
-      local_wait   = !global_fence && (modes & nir_var_mem_shared) && !cta_exec;
+      const bool global = (modes & ~nir_var_mem_shared) != 0 && !cta_ordered;
+      const bool cta_acquire = global && mem_scope <= SCOPE_WORKGROUP &&
+                               sem == NIR_MEMORY_ACQUIRE;
+      global_fence = global && !cta_acquire;
+      local_wait   = cta_acquire ||
+                     (!global && (modes & nir_var_mem_shared) && !cta_exec);
    }
    if (global_fence)
-      LLVMBuildFence(t->b, LLVMAtomicOrderingSequentiallyConsistent,
+      LLVMBuildFence(t->b, sem == NIR_MEMORY_ACQUIRE ? LLVMAtomicOrderingAcquire :
+                           sem == NIR_MEMORY_RELEASE ? LLVMAtomicOrderingRelease :
+                                                       LLVMAtomicOrderingSequentiallyConsistent,
                      /*singleThread*/ false, "");
    else if (local_wait)
       emit_vx_wsync(t);
@@ -2672,8 +2688,8 @@ emit_atomic_fadd(struct vp_tr *t, LLVMValueRef p, LLVMValueRef v)
       LLVMBuildBitCast(t->b, cur, t->f32, ""), LLVMBuildBitCast(t->b, v, t->f32, ""), ""),
       t->i32, "fadd_sum");
    LLVMValueRef r = LLVMBuildAtomicCmpXchg(t->b, p, cur, sum,
-      LLVMAtomicOrderingSequentiallyConsistent,
-      LLVMAtomicOrderingSequentiallyConsistent, /*singleThread*/ false);
+      LLVMAtomicOrderingMonotonic,
+      LLVMAtomicOrderingMonotonic, /*singleThread*/ false);
    LLVMValueRef seen = LLVMBuildExtractValue(t->b, r, 0, "fadd_seen");
    LLVMBuildCondBr(t->b, LLVMBuildExtractValue(t->b, r, 1, "fadd_ok"), bb_done, bb_loop);
    LLVMValueRef iv[2] = { first, seen };
@@ -2718,7 +2734,7 @@ emit_atomic_fminmax(struct vp_tr *t, LLVMValueRef p, LLVMValueRef v, bool is_max
       LLVMConstInt(t->i32, is_max ? 0x80000000u : 0x7fffffffu, false), v, "");
    LLVMValueRef old_pos = LLVMBuildAtomicRMW(t->b,
       is_max ? LLVMAtomicRMWBinOpMax : LLVMAtomicRMWBinOpMin, p, opos,
-      LLVMAtomicOrderingSequentiallyConsistent, /*singleThread*/ false);
+      LLVMAtomicOrderingMonotonic, /*singleThread*/ false);
    /* Whether the AMO stored the operand: it beat the old word in signed order. */
    LLVMValueRef st_pos = LLVMBuildICmp(t->b, is_max ? LLVMIntSGT : LLVMIntSLT,
                                        opos, old_pos, "");
@@ -2729,7 +2745,7 @@ emit_atomic_fminmax(struct vp_tr *t, LLVMValueRef p, LLVMValueRef v, bool is_max
       LLVMConstInt(t->i32, is_max ? 0xffffffffu : 0u, false), v, "");
    LLVMValueRef old_neg = LLVMBuildAtomicRMW(t->b,
       is_max ? LLVMAtomicRMWBinOpUMin : LLVMAtomicRMWBinOpUMax, p, oneg,
-      LLVMAtomicOrderingSequentiallyConsistent, /*singleThread*/ false);
+      LLVMAtomicOrderingMonotonic, /*singleThread*/ false);
    LLVMValueRef st_neg = LLVMBuildICmp(t->b, is_max ? LLVMIntULT : LLVMIntUGT,
                                        oneg, old_neg, "");
    LLVMBuildBr(t->b, bb_amo);
@@ -2758,8 +2774,8 @@ emit_atomic_fminmax(struct vp_tr *t, LLVMValueRef p, LLVMValueRef v, bool is_max
       emit_fminmax(t, is_max, LLVMBuildBitCast(t->b, cur, t->f32, ""), fv, 32),
       t->i32, "fmm_want");
    LLVMValueRef r = LLVMBuildAtomicCmpXchg(t->b, p, cur, want,
-      LLVMAtomicOrderingSequentiallyConsistent,
-      LLVMAtomicOrderingSequentiallyConsistent, /*singleThread*/ false);
+      LLVMAtomicOrderingMonotonic,
+      LLVMAtomicOrderingMonotonic, /*singleThread*/ false);
    LLVMValueRef seen = LLVMBuildExtractValue(t->b, r, 0, "fmm_seen");
    LLVMBuildCondBr(t->b, LLVMBuildExtractValue(t->b, r, 1, ""), bb_done, bb_cas);
    {
@@ -2780,16 +2796,16 @@ emit_atomic_fminmax(struct vp_tr *t, LLVMValueRef p, LLVMValueRef v, bool is_max
  * even-aligned register pairs ("R"), the RV32 pairing Zacas defines for
  * amocas.d and the device's AMO64 extension extends to every .D atomic. The
  * toolchain does not lower an i64 atomicrmw or cmpxchg to them on rv32, so they
- * are emitted as raw encodings (funct7 = funct5 << 2 | aq | rl), sequentially
- * consistent like every other device atomic. `cmp` is the compare-and-swap
- * comparand, which rides in rd. */
+ * are emitted as raw encodings (funct7 = funct5 << 2 | aq | rl), relaxed (no
+ * aq/rl) like every other device atomic (see emit_atomic_at). `cmp` is the
+ * compare-and-swap comparand, which rides in rd. */
 static LLVMValueRef
 emit_atomic64_pair(struct vp_tr *t, unsigned funct5, LLVMValueRef p,
                    LLVMValueRef v, LLVMValueRef cmp)
 {
    char s[64];
    int n = snprintf(s, sizeof s, ".insn r 0x2f, 3, 0x%x, $0, $1, $2",
-                    (funct5 << 2) | 0x3);
+                    funct5 << 2);
    LLVMTypeRef args[3] = { t->ptr, t->i64, t->i64 };
    unsigned nargs = cmp ? 3 : 2;
    const char *cons = cmp ? "=R,r,R,0,~{memory}" : "=R,r,R,~{memory}";
@@ -2846,7 +2862,17 @@ vp_is_atomic64_access(struct vp_tr *t, const nir_intrinsic_instr *in, unsigned b
  * .W for 32 bits and .D for 64 (register pairs on a 32-bit device,
  * emit_atomic64_pair); the 32-bit float ops are built from AMOs
  * (emit_atomic_fadd, emit_atomic_fminmax). Shared by the SSBO, global, shared
- * and image atomic intrinsics, which differ only in how p is formed. */
+ * and image atomic intrinsics, which differ only in how p is formed.
+ *
+ * Every atomic is relaxed (monotonic: an AMO without aq/rl). A NIR atomic
+ * orders nothing by itself; SPIR-V's acquire and release semantics reach the
+ * shader as barriers around it (vtn_emit_memory_barrier), which emit_barrier
+ * maps to fences. On the device an AMO's .aq/.rl is a fence of its own, which
+ * holds the warp's LSU block until the core's L1 has quiesced, so ordering the
+ * AMO as well would pay two more fences for every atomic, a relaxed counter's
+ * or a shared-memory one's included. The AMO is coherent without them: it is
+ * performed at the last-level cache, and the L1 drops its copy of the line on
+ * the way. */
 static void
 emit_atomic_at(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef p,
                unsigned di, bool is_swap)
@@ -2902,8 +2928,8 @@ emit_atomic_at(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef p,
       }
       LLVMValueRef r = LLVMBuildAtomicCmpXchg(t->b, p,
          intr_src(t, in, di), intr_src(t, in, di + 1),
-         LLVMAtomicOrderingSequentiallyConsistent,
-         LLVMAtomicOrderingSequentiallyConsistent, /*singleThread*/ false);
+         LLVMAtomicOrderingMonotonic,
+         LLVMAtomicOrderingMonotonic, /*singleThread*/ false);
       ssa_set(t, in->def.index, 0, LLVMBuildExtractValue(t->b, r, 0, "amocas"));
       return;
    }
@@ -2933,7 +2959,7 @@ emit_atomic_at(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef p,
       return;
    }
    LLVMValueRef r = LLVMBuildAtomicRMW(t->b, op, p, v,
-      LLVMAtomicOrderingSequentiallyConsistent, /*singleThread*/ false);
+      LLVMAtomicOrderingMonotonic, /*singleThread*/ false);
    ssa_set(t, in->def.index, 0, r);
 }
 
