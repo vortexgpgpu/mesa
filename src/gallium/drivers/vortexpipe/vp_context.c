@@ -4327,6 +4327,27 @@ vp_tex_rebase_level(struct vp_tex_params *tex, uint64_t *tex_dev, uint32_t base_
       tex->depth = (tex->depth >> base_lvl) ? (tex->depth >> base_lvl) : 1u;
 }
 
+/* A view whose format has another block size than its resource's -- an
+ * uncompressed view of a block-compressed image (VK_IMAGE_CREATE_BLOCK_TEXEL_
+ * VIEW_COMPATIBLE_BIT), or the reverse -- addresses the level in its own
+ * units: a 48-texel-wide BC4 level is 12 R32G32 texels wide. Scale the
+ * re-based (base-level) dims the way gallivm does (lp_build_scale_view_dim:
+ * blocks of the resource, times the view's block), so normalized coordinates
+ * and size queries see the view's extent. */
+static void
+vp_tex_view_units(struct vp_tex_params *tex, enum pipe_format res_format,
+                  enum pipe_format view_format)
+{
+   const struct util_format_description *rd = util_format_description(res_format);
+   const struct util_format_description *vd = util_format_description(view_format);
+   if (!rd || !vd)
+      return;
+   if (rd->block.width != vd->block.width)
+      tex->width = DIV_ROUND_UP(tex->width, rd->block.width) * vd->block.width;
+   if (rd->block.height != vd->block.height)
+      tex->height = DIV_ROUND_UP(tex->height, rd->block.height) * vd->block.height;
+}
+
 /* The device copy of a texture that is not sampled where it lives: one stored
  * outside every device-visible allocation. Single-sample only. The mip chain is
  * read back into a tight host buffer -- decoded to A8R8G8B8 for an FF-format
@@ -4751,6 +4772,7 @@ vp_texstate_from_descs(struct pipe_context *pipe, struct vp_context *vp,
          return -1;
       }
       vp_tex_rebase_level(&tp, &tex_dev, d->texture.first_level, d->texture.last_level);
+      vp_tex_view_units(&tp, res->format, vfmt);
       vp_tex_first_layer(&tp, v->first_layer);
    }
 
@@ -7516,6 +7538,7 @@ vp_draw(struct pipe_context *pipe,
                if (drew) {
                   vp_tex_rebase_level(&tex[s], &tex_dev[s], vp->cur_tex_first_level,
                                       vp->cur_tex_last_level);
+                  vp_tex_view_units(&tex[s], vp->cur_tex->format, vp_cur_tex_format(vp));
                   vp_tex_first_layer(&tex[s], vp->cur_tex_first_layer);
                }
             }
