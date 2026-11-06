@@ -286,6 +286,10 @@ vp_attr_limit(uint64_t buf_size, uint64_t offset, uint32_t stride, uint32_t fmt_
  * few format sets, and the draw selects the variant for the bound one. */
 struct vp_vs_fetch_key {
    uint16_t format[VP_MAX_VERTEX_ATTRIBS];
+   /* Bit `loc`: the attribute's offset or stride is not a multiple of the
+    * size of the components it is fetched in (VK_EXT_legacy_vertex_attributes),
+    * so its loads are compiled byte-aligned; the device traps a misaligned load. */
+   uint32_t unaligned;
    /* The draw's input assembly, which the vertex fetch is compiled for too:
     * its primitive mode (enum mesa_prim + 1; 0 for a point, line, triangle or
     * patch list draw without an index buffer, which takes no assembly), index

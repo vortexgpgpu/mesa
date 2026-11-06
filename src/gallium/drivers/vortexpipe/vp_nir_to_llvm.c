@@ -1073,9 +1073,11 @@ emit_vs_attr_addr(struct vp_tr *t, unsigned loc, LLVMValueRef *oob)
    return LLVMBuildSelect(t->b, *oob, ent, addr, "vsin_safe");
 }
 
-/* Load `bytes` (1, 2, 4 or 8) at addr + off, widened to i32 (i64 for 8). */
+/* Load `bytes` (1, 2, 4 or 8) at addr + off, widened to i32 (i64 for 8). An
+ * unaligned load is compiled from byte loads. */
 static LLVMValueRef
-emit_vs_ld(struct vp_tr *t, LLVMValueRef addr, unsigned off, unsigned bytes, bool sgn)
+emit_vs_ld(struct vp_tr *t, LLVMValueRef addr, unsigned off, unsigned bytes, bool sgn,
+           bool unaligned)
 {
    LLVMTypeRef ty = bytes == 1 ? t->i8 :
                     bytes == 2 ? LLVMInt16TypeInContext(t->ctx) :
@@ -1083,7 +1085,7 @@ emit_vs_ld(struct vp_tr *t, LLVMValueRef addr, unsigned off, unsigned bytes, boo
    LLVMValueRef p = LLVMBuildIntToPtr(t->b,
       LLVMBuildAdd(t->b, addr, vp_iptr_const(t, off), ""), t->ptr, "");
    LLVMValueRef v = LLVMBuildLoad2(t->b, ty, p, "vin");
-   LLVMSetAlignment(v, bytes);
+   LLVMSetAlignment(v, unaligned ? 1 : bytes);
    if (bytes >= 4)
       return v;
    return sgn ? LLVMBuildSExt(t->b, v, t->i32, "") : LLVMBuildZExt(t->b, v, t->i32, "");
@@ -1172,6 +1174,8 @@ emit_vs_fetch(struct vp_tr *t, unsigned loc, unsigned comp, unsigned ncomp,
 {
    const enum pipe_format fmt = (t->vs_fetch && loc < VP_MAX_VERTEX_ATTRIBS)
       ? (enum pipe_format)t->vs_fetch->format[loc] : PIPE_FORMAT_NONE;
+   const bool unal = t->vs_fetch && loc < VP_MAX_VERTEX_ATTRIBS &&
+                     (t->vs_fetch->unaligned >> loc & 1u);
    LLVMValueRef oob;
    LLVMValueRef addr = emit_vs_attr_addr(t, loc, &oob);
    LLVMTypeRef  ty   = bits == 64 ? t->i64 : t->i32;
@@ -1181,7 +1185,7 @@ emit_vs_fetch(struct vp_tr *t, unsigned loc, unsigned comp, unsigned ncomp,
       /* Raw components: 32-bit, or 64-bit with `comp` in 32-bit units. */
       for (unsigned c = 0; c < ncomp; c++) {
          const unsigned off = bits == 64 ? (comp + 2 * c) * 4u : (comp + c) * 4u;
-         LLVMValueRef v = emit_vs_ld(t, addr, off, bits / 8, false);
+         LLVMValueRef v = emit_vs_ld(t, addr, off, bits / 8, false, unal);
          ssa_set(t, def_index, c, LLVMBuildSelect(t->b, oob, zero, v, "in"));
       }
       return;
@@ -1200,7 +1204,7 @@ emit_vs_fetch(struct vp_tr *t, unsigned loc, unsigned comp, unsigned ncomp,
    LLVMValueRef chan[4] = { NULL };
    LLVMValueRef word = NULL;
    if (!desc->is_array)
-      word = emit_vs_ld(t, addr, 0, desc->block.bits / 8, false);
+      word = emit_vs_ld(t, addr, 0, desc->block.bits / 8, false, unal);
    if (fmt == PIPE_FORMAT_R9G9B9E5_FLOAT) {
       /* Three 9-bit mantissas share the 5-bit exponent in bits 31:27, and a
        * channel is m * 2^(e - 15 - 9). 2^(e - 24) is a normal f32 for every e. */
@@ -1235,7 +1239,7 @@ emit_vs_fetch(struct vp_tr *t, unsigned loc, unsigned comp, unsigned ncomp,
                             : LLVMBuildLShr(t->b, raw, LLVMConstInt(t->i32, up, false), "");
                }
             } else {
-               raw = emit_vs_ld(t, addr, ch->shift / 8, ch->size / 8, sgn);
+               raw = emit_vs_ld(t, addr, ch->shift / 8, ch->size / 8, sgn, unal);
             }
             chan[sw] = emit_vs_convert(t, ch, raw);
          }

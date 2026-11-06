@@ -1081,6 +1081,20 @@ vp_vs_fetch_key_make(const struct vp_context *vp, const struct vp_cso *vs,
    for (unsigned i = 0; ve && i < ve->num && i < VP_MAX_VERTEX_ATTRIBS; i++) {
       key->format[i] = (uint16_t)vp_vs_fetch_format((enum pipe_format)ve->src_format[i],
                                                     vs->vs_input_comps[i]);
+      /* The fetch loads an array format a channel at a time and any other
+       * format as one word. The draw's first vertex adds a multiple of the
+       * stride, and a buffer starts suitably aligned, so the binding's offset,
+       * the attribute's and the stride decide every load's alignment. */
+      const struct util_format_description *desc =
+         util_format_description((enum pipe_format)ve->src_format[i]);
+      if (!vs->vs_input_comps[i] || !desc || ve->buffer_index[i] >= vp->num_vbufs)
+         continue;
+      const unsigned bytes = desc->is_array ? desc->channel[0].size / 8u
+                                            : desc->block.bits / 8u;
+      const uint64_t at = (uint64_t)vp->vbufs[ve->buffer_index[i]].buffer_offset +
+                          ve->src_offset[i];
+      if (bytes > 1 && ((at | ve->src_stride[i]) & (bytes - 1u)))
+         key->unaligned |= 1u << i;
    }
    key->count_addr = vp->byte_count != NULL;
 }
