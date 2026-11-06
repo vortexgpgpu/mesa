@@ -34,6 +34,7 @@
 #include "util/u_memory.h"
 #include "util/set.h"
 #include "util/log.h"
+#include "util/os_misc.h"        /* os_get_page_size */
 
 struct vp_xfer_stats vp_xfer;
 
@@ -1020,6 +1021,14 @@ vp_mem_add(struct vp_screen *vps, struct pipe_memory_allocation *pmem, uint64_t 
       vps->mem = t;
       vps->mem_cap = cap;
    }
+   /* llvmpipe backs an allocation with whole pages (llvmpipe_allocate_memory
+    * rounds it up), and a range the device reads may run into that tail: a
+    * uniform buffer's descriptor counts dwords, so a 2-byte block at the end
+    * of its allocation is read as 4. Track the allocation at the extent that
+    * is mapped, so such a range still resolves inside it. */
+   uint64_t page = 0;
+   if (os_get_page_size(&page) && page)
+      size = align64(size, page);
    vps->mem[vps->n_mem++] = (struct vp_mem_alloc){ .pmem = pmem, .size = size };
    simple_mtx_unlock(&vps->mem_lock);
 }

@@ -348,7 +348,10 @@ lp_jit_buffer_from_pipe_const(struct lp_jit_buffer *jit, const struct pipe_const
       current_data = (uint8_t *)buffer->user_buffer;
    }
 
-   if (current_data && current_size >= sizeof(float)) {
+   /* Any non-empty buffer is its own data, a sub-dword one included (an i8vec2
+    * block is 2 bytes): its dword count rounds up, and the allocation behind a
+    * resource spans whole pages, so the rounded tail is mapped. */
+   if (current_data && current_size > 0) {
       current_data += buffer->buffer_offset;
       jit->f = (const float *)current_data;
       jit->num_elements = DIV_ROUND_UP(current_size, lp_get_constant_buffer_stride(screen));
