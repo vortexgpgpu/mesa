@@ -1442,6 +1442,11 @@ vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
          .lower_rotate_clustered_to_shuffle = true,
       };
       NIR_PASS(_, dev, nir_lower_subgroups, &sg);
+      /* lp_build_opt_nir only runs DCE when its late loop makes progress, so
+       * a lowered cast (f2f16_rtz from nir_lower_fp16_casts) can be left
+       * behind dead; the device translator walks every instruction and would
+       * refuse the shader over an op nothing reads. */
+      NIR_PASS(_, dev, nir_opt_dce);
    }
 
    char *err = vps->lp_finalize_nir(screen, nir);
