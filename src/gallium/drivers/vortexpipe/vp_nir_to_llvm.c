@@ -6814,9 +6814,8 @@ emit_tex_3d(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa, LLVMValueRe
 }
 
 /* The coordinates an implicit LOD differentiates, as floats, with each axis's
- * base-level size in texels: u (1D), u,v (2D, arrays) or u,v,w (3D), and for a
- * cube the direction divided by its major axis, so a unit step spans half a face.
- * Returns how many there are. */
+ * base-level size in texels: u (1D), u,v (2D, arrays) or u,v,w (3D). A cube's λ
+ * is emit_tex_lambda_cube's. Returns how many there are. */
 static unsigned
 emit_tex_lod_coords(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
                     LLVMValueRef c[3], LLVMValueRef dims[3])
@@ -6828,20 +6827,76 @@ emit_tex_lod_coords(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
       c[k] = k < n ? LLVMBuildBitCast(t->b, ssa_get(t, coord_ssa, k), t->f32, "") : NULL;
    }
    emit_tex_dims_f(t, dims);
-   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) {
-      LLVMValueRef ma = NULL;
-      for (unsigned k = 0; k < 3; k++) {
-         LLVMValueRef a = emit_funary_intrin(t, "fabs", c[k], 32);
-         ma = ma ? emit_fsel(t, LLVMBuildFCmp(t->b, LLVMRealOGT, a, ma, ""), a, ma, "")
-                 : a;
-      }
-      LLVMValueRef half_inv = LLVMBuildFDiv(t->b, LLVMConstReal(t->f32, 0.5), ma, "");
-      for (unsigned k = 0; k < 3; k++) {
-         c[k] = LLVMBuildFMul(t->b, c[k], half_inv, "");
-         dims[k] = dims[0];
-      }
-   }
    return n;
+}
+
+/* Implicit λ of a cube sample, as the reference computes it
+ * (computeCubeLodFromDerivates) and llvmpipe does (lp_build_cube_lookup): the
+ * quad's derivatives of the direction itself, which are smooth across a face
+ * edge, carried onto each lane's own face by the quotient rule,
+ * d(s/ma) = (ds * ma - s * dma) / ma^2, half a face per unit, in texels of the
+ * face. Differencing the per-lane projections instead would step across the
+ * edge between two faces whenever a quad straddles one. */
+static LLVMValueRef
+emit_tex_lambda_cube(struct vp_tr *t, unsigned coord_ssa)
+{
+   LLVMValueRef d[3];
+   for (unsigned k = 0; k < 3; k++)
+      d[k] = LLVMBuildBitCast(t->b, ssa_get(t, coord_ssa, k), t->f32, "");
+   LLVMValueRef dims[3];
+   emit_tex_dims_f(t, dims);
+   /* The face selection emit_cube_face_fx makes: x, then y, then z major. */
+   LLVMValueRef ax = emit_funary_intrin(t, "fabs", d[0], 32);
+   LLVMValueRef ay = emit_funary_intrin(t, "fabs", d[1], 32);
+   LLVMValueRef az = emit_funary_intrin(t, "fabs", d[2], 32);
+   LLVMValueRef xmaj = LLVMBuildAnd(t->b, LLVMBuildFCmp(t->b, LLVMRealOGE, ax, ay, ""),
+                                    LLVMBuildFCmp(t->b, LLVMRealOGE, ax, az, ""), "cxmaj");
+   LLVMValueRef ymaj = LLVMBuildAnd(t->b, LLVMBuildNot(t->b, xmaj, ""),
+                                    LLVMBuildFCmp(t->b, LLVMRealOGE, ay, az, ""), "cymaj");
+   /* major m, minors s and r: x-major (x; y, z), y-major (y; x, z), z-major (z; x, y) */
+   LLVMValueRef m = emit_fsel(t, xmaj, d[0], emit_fsel(t, ymaj, d[1], d[2], ""), "cm");
+   LLVMValueRef s = emit_fsel(t, xmaj, d[1], d[0], "cs");
+   LLVMValueRef r = emit_fsel(t, xmaj, d[2], emit_fsel(t, ymaj, d[2], d[1], ""), "cr");
+   LLVMValueRef inv2 = LLVMBuildFDiv(t->b, LLVMConstReal(t->f32, 0.5),
+                                     LLVMBuildFMul(t->b, m, m, ""), "cinv2");
+   LLVMValueRef bc[2] = {
+      LLVMConstInt(t->i32, (0x3c << 12) | (3 << 6) | 1, false),
+      LLVMConstInt(t->i32, (0x3c << 12) | (3 << 6) | 2, false),
+   };
+   LLVMValueRef len2[2];
+   for (unsigned dir = 0; dir < 2; dir++) {
+      LLVMValueRef dd[3];
+      for (unsigned k = 0; k < 3; k++) {
+         LLVMValueRef nb = LLVMBuildBitCast(t->b,
+            emit_shfl(t, 6, LLVMBuildBitCast(t->b, d[k], t->i32, ""), bc[dir]), t->f32, "");
+         dd[k] = LLVMBuildFSub(t->b, nb, d[k], "");
+      }
+      LLVMValueRef dm = emit_fsel(t, xmaj, dd[0], emit_fsel(t, ymaj, dd[1], dd[2], ""), "");
+      LLVMValueRef ds = emit_fsel(t, xmaj, dd[1], dd[0], "");
+      LLVMValueRef dr = emit_fsel(t, xmaj, dd[2], emit_fsel(t, ymaj, dd[2], dd[1], ""), "");
+      LLVMValueRef du = LLVMBuildFMul(t->b, LLVMBuildFMul(t->b,
+         LLVMBuildFSub(t->b, LLVMBuildFMul(t->b, ds, m, ""), LLVMBuildFMul(t->b, s, dm, ""), ""),
+         inv2, ""), dims[0], "");
+      LLVMValueRef dv = LLVMBuildFMul(t->b, LLVMBuildFMul(t->b,
+         LLVMBuildFSub(t->b, LLVMBuildFMul(t->b, dr, m, ""), LLVMBuildFMul(t->b, r, dm, ""), ""),
+         inv2, ""), dims[0], "");
+      len2[dir] = LLVMBuildFAdd(t->b, LLVMBuildFMul(t->b, du, du, ""),
+                                LLVMBuildFMul(t->b, dv, dv, ""), "");
+   }
+   LLVMValueRef rho2 = emit_fsel(t,
+      LLVMBuildFCmp(t->b, LLVMRealOGT, len2[0], len2[1], ""), len2[0], len2[1], "rho2");
+   return LLVMBuildFMul(t->b, emit_log2_f(t, rho2), LLVMConstReal(t->f32, 0.5), "lambda_f");
+}
+
+/* The implicit λ of a sample from its coordinates' quad derivatives. */
+static LLVMValueRef
+emit_tex_implicit_lambda(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa)
+{
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+      return emit_tex_lambda_cube(t, coord_ssa);
+   LLVMValueRef c[3], dims[3];
+   const unsigned n = emit_tex_lod_coords(t, tex, coord_ssa, c, dims);
+   return emit_tex_lambda_coords(t, n, c, dims);
 }
 
 /* The level and tap of a sample: textureLod's explicit λ,
@@ -6858,9 +6913,7 @@ emit_tex_resolve_lod_for(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa
    }
    LLVMValueRef lam_q = LLVMConstInt(t->i32, 0, false);
    if (t->derivs) {
-      LLVMValueRef c[3], dims[3];
-      const unsigned n = emit_tex_lod_coords(t, tex, coord_ssa, c, dims);
-      lam_q = LLVMBuildFPToSI(t->b, LLVMBuildFMul(t->b, emit_tex_lambda_coords(t, n, c, dims),
+      lam_q = LLVMBuildFPToSI(t->b, LLVMBuildFMul(t->b, emit_tex_implicit_lambda(t, tex, coord_ssa),
          LLVMConstReal(t->f32, (double)(1u << VX_TEX_LOD_FRAC_BITS)), ""), t->i32, "lambda_q");
       if (tex->op == nir_texop_txb && bias_q8) {
          lam_q = LLVMBuildAdd(t->b, lam_q, bias_q8, "lam_shbias");
@@ -6877,10 +6930,8 @@ emit_tex_resolve_lod_for(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa
 static void
 emit_tex_query_lod(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa)
 {
-   LLVMValueRef c[3], dims[3];
-   const unsigned n = emit_tex_lod_coords(t, tex, coord_ssa, c, dims);
    LLVMValueRef q_inv = LLVMConstReal(t->f32, 1.0 / (double)(1u << VX_TEX_LOD_FRAC_BITS));
-   LLVMValueRef lam = LLVMBuildFAdd(t->b, emit_tex_lambda_coords(t, n, c, dims),
+   LLVMValueRef lam = LLVMBuildFAdd(t->b, emit_tex_implicit_lambda(t, tex, coord_ssa),
       LLVMBuildFMul(t->b, LLVMBuildSIToFP(t->b, emit_tex_lod_bias(t), t->f32, ""), q_inv, ""),
       "lodq_y");
 
