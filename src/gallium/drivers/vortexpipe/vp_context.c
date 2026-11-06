@@ -4833,11 +4833,14 @@ vp_build_tex_partners(struct pipe_context *pipe, struct vp_context *vp,
             idx[k] = -1;
             struct lp_descriptor d;
             memcpy(&d, (const uint8_t *)data[n] + k * VP_DESC_STRIDE, sizeof d);
-            /* A separate sampler names a captured sampler and holds no view;
-             * a slot of another kind that passes gets an entry the shader
-             * never indexes. */
+            /* A separate sampler names a captured sampler. Writing one stores
+             * only its sampler fields (lvp_UpdateDescriptorSets), so a slot
+             * that held a view before -- a mutable descriptor rewritten as a
+             * sampler -- keeps that view's function table: it still counts as
+             * a sampler. A slot of another kind that passes gets an entry the
+             * shader never indexes. */
             const bool view = vp_desc_is_view(vp, &d);
-            const bool sampler = !view && d.texture.sampler_index < vp->samplers_cap &&
+            const bool sampler = d.texture.sampler_index < vp->samplers_cap &&
                                  vp->sampler_valid[d.texture.sampler_index];
             if (p->kind == VP_TEX_PARTNER_SAMPLER ? !view : !sampler)
                continue;
