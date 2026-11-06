@@ -1540,10 +1540,41 @@ emit_opaque(struct vp_tr *t, LLVMValueRef v)
    return LLVMBuildCall2(t->b, fnty, ia, a, 1, "opaque");
 }
 
-/* vp_bda_xlate(table, addr, is_write): binary-search the sorted ranges of the
- * translation table for the one holding `addr`; return that memory's device
- * address for it (marking the range dirty on a write), or `addr` itself when no
- * range holds it -- a device address the driver formed, not an application's. */
+/* Mark `v` warp-uniform for the Vortex divergence analysis: a branch on it
+ * takes no split/join. llvm.riscv.vx.uniform is a hint the backend strips
+ * before instruction selection; only a value that is the same in every active
+ * lane may carry it. */
+static LLVMValueRef
+emit_vx_uniform(struct vp_tr *t, LLVMValueRef v)
+{
+   LLVMTypeRef ty = LLVMTypeOf(v);
+   const unsigned w = LLVMGetIntTypeWidth(ty);
+   char nm[48];
+   snprintf(nm, sizeof nm, "llvm.riscv.vx.uniform.i%u.i%u", w, w);
+   LLVMTypeRef fty = LLVMFunctionType(ty, &ty, 1, false);
+   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, nm);
+   if (!fn)
+      fn = LLVMAddFunction(t->mod, nm, fty);
+   return LLVMBuildCall2(t->b, fty, fn, &v, 1, "uni");
+}
+
+/* vp_bda_xlate(table, addr, is_write): find the range of the translation table
+ * holding `addr` and return that memory's device address for it (marking the
+ * range dirty on a write), or `addr` itself when no range holds it -- a device
+ * address the driver formed, not an application's.
+ *
+ * The ranges are sorted and disjoint, so the only one that can hold `addr` is
+ * the last whose start is <= addr: the candidate. Every lane finds it without
+ * a branch that depends on its address -- a branchy per-lane search costs a
+ * split/join and a predicate re-check at every step even when the lanes agree.
+ * With a block index (vp_bda_begin) the candidate is one load: the block
+ * holding the address names it, and an address outside the window names the
+ * sentinel. Without one, a lower-bound search whose loop runs on the range
+ * count alone (the same in every lane) has each lane select which half to
+ * keep. Either way one range check on the candidate decides: the table's
+ * empty sentinel range after the last one keeps the candidate a readable
+ * entry, even in an empty table, and a store that hits no range marks the
+ * sentinel, which the host never reads. */
 static void
 emit_bda_fn(struct vp_tr *t)
 {
@@ -1556,67 +1587,122 @@ emit_bda_fn(struct vp_tr *t)
    LLVMValueRef wr = LLVMGetParam(t->bda_fn, 2);
 
    LLVMBuilderRef b = LLVMCreateBuilderInContext(t->ctx);
+   LLVMBuilderRef saved_b = t->b;
    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "entry");
+   LLVMBasicBlockRef direct = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "direct");
+   LLVMBasicBlockRef search = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "search");
    LLVMBasicBlockRef loop  = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "loop");
    LLVMBasicBlockRef body  = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "body");
-   LLVMBasicBlockRef chk   = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "chk");
-   LLVMBasicBlockRef hit   = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "hit");
+   LLVMBasicBlockRef found = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "found");
    LLVMBasicBlockRef mark  = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "mark");
    LLVMBasicBlockRef done  = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "done");
-   LLVMBasicBlockRef miss  = LLVMAppendBasicBlockInContext(t->ctx, t->bda_fn, "miss");
    LLVMTypeRef i8 = LLVMInt8TypeInContext(t->ctx);
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef one = LLVMConstInt(t->i32, 1, false);
+   LLVMValueRef k16 = LLVMConstInt(t->i64, offsetof(struct vp_bda_range, dev_lo), false);
+   LLVMValueRef k24 = LLVMConstInt(t->i64, offsetof(struct vp_bda_range, dirty), false);
+   LLVMValueRef k28 = LLVMConstInt(t->i64, offsetof(struct vp_bda_range, size), false);
+   LLVMValueRef rsz = LLVMConstInt(t->i64, sizeof(struct vp_bda_range), false);
+   LLVMValueRef hsz = LLVMConstInt(t->i64, sizeof(struct vp_bda_table), false);
 
+   /* The table and the write flag are the same in every lane (the table comes
+    * from the arg block, the flag is a constant at each call): said so, a
+    * call the compiler keeps out of line does not take them for divergent,
+    * and the loop below stays a uniform one. */
    LLVMPositionBuilderAtEnd(b, entry);
+   t->b = b;
+   tab = LLVMBuildIntToPtr(b, emit_vx_uniform(t, LLVMBuildPtrToInt(b, tab, t->i64, "")),
+                           t->ptr, "tabu");
+   wr = emit_vx_uniform(t, wr);
+   t->b = saved_b;
    LLVMValueRef count = LLVMBuildLoad2(b, t->i32, tab, "count");
+   LLVMValueRef k4 = LLVMConstInt(t->i64, offsetof(struct vp_bda_table, nblk), false);
+   LLVMValueRef nblk = LLVMBuildLoad2(b, t->i32, LLVMBuildGEP2(b, i8, tab, &k4, 1, ""), "nblk");
+   LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntNE, nblk, zero, ""), direct, search);
+
+   /* i = (addr - base) >> shift, or nblk outside the window (the window is
+    * under 4 GiB, so the in-window offset is 32-bit); candidate = index[i],
+    * the index following the sentinel range. */
+   LLVMPositionBuilderAtEnd(b, direct);
+   LLVMValueRef kb = LLVMConstInt(t->i64, offsetof(struct vp_bda_table, base), false);
+   LLVMValueRef ks = LLVMConstInt(t->i64, offsetof(struct vp_bda_table, shift), false);
+   LLVMValueRef kw = LLVMConstInt(t->i64, offsetof(struct vp_bda_table, wsize), false);
+   LLVMValueRef wbase = LLVMBuildLoad2(b, t->i64, LLVMBuildGEP2(b, i8, tab, &kb, 1, ""), "wbase");
+   LLVMValueRef shift = LLVMBuildLoad2(b, t->i32, LLVMBuildGEP2(b, i8, tab, &ks, 1, ""), "shift");
+   LLVMValueRef wsize = LLVMBuildLoad2(b, t->i32, LLVMBuildGEP2(b, i8, tab, &kw, 1, ""), "wsize");
+   LLVMValueRef rel = LLVMBuildSub(b, addr, wbase, "rel");
+   LLVMValueRef inwin = LLVMBuildICmp(b, LLVMIntULT, rel,
+                                      LLVMBuildZExt(b, wsize, t->i64, ""), "inwin");
+   LLVMValueRef blk = LLVMBuildSelect(b, inwin,
+      LLVMBuildLShr(b, LLVMBuildTrunc(b, rel, t->i32, ""), shift, ""), nblk, "blk");
+   LLVMValueRef ioff = LLVMBuildAdd(b,
+      LLVMBuildMul(b, LLVMBuildZExt(b, LLVMBuildAdd(b, count, one, ""), t->i64, ""), rsz, ""),
+      LLVMBuildAdd(b, hsz, LLVMBuildShl(b, LLVMBuildZExt(b, blk, t->i64, ""),
+                                        LLVMConstInt(t->i64, 1, false), ""), ""), "ioff");
+   LLVMValueRef dcand = LLVMBuildZExt(b,
+      LLVMBuildLoad2(b, LLVMInt16TypeInContext(t->ctx),
+                     LLVMBuildGEP2(b, i8, tab, &ioff, 1, ""), "index"), t->i32, "dcand");
+   LLVMBuildBr(b, found);
+
+   LLVMPositionBuilderAtEnd(b, search);
    LLVMBuildBr(b, loop);
 
+   /* while (n > 1) { half = n / 2; if (r[base + half].lo <= addr) base += half;
+    *                 n -= half; } */
    LLVMPositionBuilderAtEnd(b, loop);
-   LLVMValueRef lo = LLVMBuildPhi(b, t->i32, "lo");
-   LLVMValueRef hi = LLVMBuildPhi(b, t->i32, "hi");
-   LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, lo, hi, ""), body, miss);
+   LLVMValueRef base = LLVMBuildPhi(b, t->i32, "base");
+   LLVMValueRef n = LLVMBuildPhi(b, t->i32, "n");
+   LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntUGT, n, one, ""), body, found);
 
    LLVMPositionBuilderAtEnd(b, body);
-   LLVMValueRef mid = LLVMBuildLShr(b, LLVMBuildAdd(b, lo, hi, ""),
-                                    LLVMConstInt(t->i32, 1, false), "mid");
+   LLVMValueRef half = LLVMBuildLShr(b, n, one, "half");
+   LLVMValueRef probe = LLVMBuildAdd(b, base, half, "probe");
+   LLVMValueRef poff = LLVMBuildAdd(b,
+      LLVMBuildMul(b, LLVMBuildZExt(b, probe, t->i64, ""), rsz, ""), hsz, "poff");
+   LLVMValueRef plo = LLVMBuildLoad2(b, t->i64, LLVMBuildGEP2(b, i8, tab, &poff, 1, ""), "plo");
+   LLVMValueRef base1 = LLVMBuildSelect(b, LLVMBuildICmp(b, LLVMIntULE, plo, addr, ""),
+                                        probe, base, "base1");
+   LLVMValueRef n1 = LLVMBuildSub(b, n, half, "n1");
+   LLVMBuildBr(b, loop);
+
+   /* The candidate entry (after the search, in an empty table, base 0 is the
+    * sentinel). */
+   LLVMPositionBuilderAtEnd(b, found);
+   LLVMValueRef cand = LLVMBuildPhi(b, t->i32, "cand");
+   LLVMValueRef cand_in[2] = { dcand, base };
+   LLVMBasicBlockRef cand_from[2] = { direct, loop };
+   LLVMAddIncoming(cand, cand_in, cand_from, 2);
    LLVMValueRef eoff = LLVMBuildAdd(b,
-      LLVMBuildMul(b, LLVMBuildZExt(b, mid, t->i64, ""),
-                   LLVMConstInt(t->i64, sizeof(struct vp_bda_range), false), ""),
-      LLVMConstInt(t->i64, sizeof(struct vp_bda_table), false), "eoff");
+      LLVMBuildMul(b, LLVMBuildZExt(b, cand, t->i64, ""), rsz, ""), hsz, "eoff");
    LLVMValueRef e = LLVMBuildGEP2(b, i8, tab, &eoff, 1, "e");
+   /* addr is in the range iff addr - lo, taken unsigned, is below its size
+    * (an address under lo wraps to a huge offset). */
    LLVMValueRef elo = LLVMBuildLoad2(b, t->i64, e, "elo");
-   LLVMValueRef mid1 = LLVMBuildAdd(b, mid, LLVMConstInt(t->i32, 1, false), "mid1");
-   LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, addr, elo, ""), loop, chk);
-
-   LLVMPositionBuilderAtEnd(b, chk);
-   LLVMValueRef k8 = LLVMConstInt(t->i64, offsetof(struct vp_bda_range, host_hi), false);
-   LLVMValueRef ehi = LLVMBuildLoad2(b, t->i64, LLVMBuildGEP2(b, i8, e, &k8, 1, ""), "ehi");
-   LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntUGE, addr, ehi, ""), loop, hit);
-
-   LLVMPositionBuilderAtEnd(b, hit);
-   LLVMValueRef k16 = LLVMConstInt(t->i64, offsetof(struct vp_bda_range, dev_lo), false);
+   LLVMValueRef esz = LLVMBuildLoad2(b, t->i32, LLVMBuildGEP2(b, i8, e, &k28, 1, ""), "esz");
    LLVMValueRef dev = LLVMBuildLoad2(b, t->i64, LLVMBuildGEP2(b, i8, e, &k16, 1, ""), "dev");
-   LLVMValueRef res = LLVMBuildAdd(b, dev, LLVMBuildSub(b, addr, elo, ""), "res");
-   LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntNE, wr, LLVMConstInt(t->i32, 0, false), ""),
-                   mark, done);
+   LLVMValueRef off = LLVMBuildSub(b, addr, elo, "off");
+   LLVMValueRef hit = LLVMBuildICmp(b, LLVMIntULT, off,
+                                    LLVMBuildZExt(b, esz, t->i64, ""), "hit");
+   LLVMValueRef res = LLVMBuildSelect(b, hit, LLVMBuildAdd(b, dev, off, ""), addr, "res");
+   LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntNE, wr, zero, ""), mark, done);
 
+   /* A store marks its range dirty; a lane that hit none marks the sentinel. */
    LLVMPositionBuilderAtEnd(b, mark);
-   LLVMValueRef k24 = LLVMConstInt(t->i64, offsetof(struct vp_bda_range, dirty), false);
-   LLVMBuildStore(b, LLVMConstInt(t->i32, 1, false), LLVMBuildGEP2(b, i8, e, &k24, 1, ""));
+   LLVMValueRef soff = LLVMBuildAdd(b,
+      LLVMBuildMul(b, LLVMBuildZExt(b, count, t->i64, ""), rsz, ""), hsz, "soff");
+   LLVMValueRef sent = LLVMBuildGEP2(b, i8, tab, &soff, 1, "sentinel");
+   LLVMValueRef mrk = LLVMBuildSelect(b, hit, e, sent, "markrange");
+   LLVMBuildStore(b, one, LLVMBuildGEP2(b, i8, mrk, &k24, 1, ""));
    LLVMBuildBr(b, done);
 
    LLVMPositionBuilderAtEnd(b, done);
    LLVMBuildRet(b, res);
 
-   LLVMPositionBuilderAtEnd(b, miss);
-   LLVMBuildRet(b, addr);
-
-   /* lo/hi: from entry, from body (go left: hi = mid), from chk (go right: lo = mid+1). */
-   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
-   LLVMValueRef lo_in[3] = { zero, lo, mid1 };
-   LLVMValueRef hi_in[3] = { count, mid, hi };
-   LLVMBasicBlockRef from[3] = { entry, body, chk };
-   LLVMAddIncoming(lo, lo_in, from, 3);
-   LLVMAddIncoming(hi, hi_in, from, 3);
+   LLVMValueRef base_in[2] = { zero, base1 };
+   LLVMValueRef n_in[2] = { count, n1 };
+   LLVMBasicBlockRef from[2] = { search, body };
+   LLVMAddIncoming(base, base_in, from, 2);
+   LLVMAddIncoming(n, n_in, from, 2);
    LLVMDisposeBuilder(b);
 }
 

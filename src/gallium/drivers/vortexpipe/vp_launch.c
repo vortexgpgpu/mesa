@@ -397,12 +397,56 @@ vp_bda_begin(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
       n = 0;
    }
    b->count = (uint32_t)n;
-   b->bytes = (uint32_t)(sizeof(struct vp_bda_table) +
-                         (size_t)n * sizeof(struct vp_bda_range));
+   /* The ranges, then an empty sentinel (calloc'd: host_lo == 0, size == 0)
+    * that the shader's search may read and a store hitting no range marks
+    * (vp_bda_xlate); nothing on the host reads it back. */
+   b->mark_bytes = (uint32_t)(sizeof(struct vp_bda_table) +
+                              ((size_t)n + 1) * sizeof(struct vp_bda_range));
+   /* Then, when the ranges allow it, the block index: the window from the
+    * lowest range start to the highest end, cut in blocks of 2^shift bytes,
+    * where shift is the largest every range start is aligned to. No range
+    * starts inside a block, so the range that can hold an address in block i
+    * is the last one starting at or below the block's start: index[i]. One
+    * more entry, index[nblk], names the sentinel for an address outside the
+    * window. Too many blocks, or too many ranges for a 16-bit index, and the
+    * shader binary-searches instead (nblk = 0). */
+   uint32_t nblk = 0, shift = 0;
+   uint64_t wbase = 0;
+   if (n > 0 && n < UINT16_MAX) {
+      shift = 31;
+      for (int k = 0; k < n; k++) {
+         const uint64_t lo = (uint64_t)(uintptr_t)b->mem[k].host;
+         shift = MIN2(shift, lo ? (uint32_t)ffsll((long long)lo) - 1 : 31u);
+      }
+      wbase = (uint64_t)(uintptr_t)b->mem[0].host;
+      const uint64_t span = (uint64_t)(uintptr_t)b->mem[n - 1].host + b->mem[n - 1].size - wbase;
+      const uint64_t blocks = (span + (1ull << shift) - 1) >> shift;
+      if (blocks <= VP_BDA_MAX_BLOCKS && (blocks << shift) <= UINT32_MAX)
+         nblk = (uint32_t)blocks;
+   }
+   b->bytes = b->mark_bytes;
+   if (nblk)
+      b->bytes += (uint32_t)align64((nblk + 1) * sizeof(uint16_t), 8);
    b->tab = calloc(1, b->bytes);
    if (!b->tab) {
       mesa_loge("vortexpipe: launch: device-address table OOM");
       return false;
+   }
+   struct vp_bda_table *hdr = (struct vp_bda_table *)b->tab;
+   hdr->nblk  = nblk;
+   hdr->shift = shift;
+   hdr->base  = wbase;
+   hdr->wsize = nblk << shift;
+   if (nblk) {
+      uint16_t *index = (uint16_t *)(b->tab + b->mark_bytes);
+      int k = 0;
+      for (uint32_t i = 0; i < nblk; i++) {
+         const uint64_t start = wbase + ((uint64_t)i << shift);
+         while (k + 1 < n && (uint64_t)(uintptr_t)b->mem[k + 1].host <= start)
+            k++;
+         index[i] = (uint16_t)k;
+      }
+      index[nblk] = (uint16_t)n;
    }
    ((struct vp_bda_table *)b->tab)->count = b->count;
    struct vp_bda_range *r = (struct vp_bda_range *)(b->tab + sizeof(struct vp_bda_table));
@@ -419,10 +463,11 @@ vp_bda_begin(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
       b->shared[k] = vp_screen_resident_shared(screen, b->mem[k].host, b->mem[k].size);
       r[k].host_lo = (uint64_t)(uintptr_t)b->mem[k].host;
       r[k].host_hi = r[k].host_lo + b->mem[k].size;
+      r[k].size    = b->mem[k].size;
       r[k].dev_lo  = dev_addr;
    }
    if (n)
-      vp_dbg("vortexpipe: address table: %d range(s)", n);
+      vp_dbg("vortexpipe: address table: %d range(s), %u block(s) of 2^%u", n, nblk, shift);
    VP_CHECK(vx_buffer_create(dev, b->bytes, 0, &b->buf), "vx_buffer_create(bda)");
    VP_CHECK(vx_buffer_address(b->buf, &b->dev_addr), "vx_buffer_address(bda)");
    VP_CHECK(vx_enqueue_write(q, b->buf, 0, b->tab, b->bytes, 0, NULL, NULL),
@@ -439,7 +484,7 @@ vp_bda_enqueue_readback(vx_queue_h q, struct vp_bda *b)
     * comes home, and copies built from any of them go stale. */
    if (!b->count)
       return true;
-   VP_CHECK(vx_enqueue_read(q, b->tab, b->buf, 0, b->bytes, 0, NULL, NULL),
+   VP_CHECK(vx_enqueue_read(q, b->tab, b->buf, 0, b->mark_bytes, 0, NULL, NULL),
             "vx_enqueue_read(bda)");
    return true;
 done:

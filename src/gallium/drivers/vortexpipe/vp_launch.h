@@ -121,6 +121,7 @@ struct vp_bda {
    uint64_t             dev_addr;
    uint8_t             *tab;     /* host copy; the stores' dirty marks come back here */
    uint32_t             bytes;
+   uint32_t             mark_bytes;  /* the header and ranges: what the read-back needs */
    uint32_t             count;
    struct vp_mem_range *mem;
    vx_buffer_h         *res;

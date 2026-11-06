@@ -227,21 +227,31 @@ struct vp_desc_sideband {
    uint32_t reserved;
 };
 
-/* Device layout of the translation table: a count, then ranges sorted by host
- * address. A store through a range sets its `dirty` word, and the host writes
- * those ranges back after the dispatch. */
+/* Device layout of the translation table: the header, then `count` ranges
+ * sorted by host address (disjoint), then one empty sentinel range, then --
+ * when nblk != 0 -- the block index: uint16_t index[nblk + 1], where index[i]
+ * is the range that can hold an address in [base + (i << shift),
+ * base + ((i + 1) << shift)) and index[nblk] the sentinel (vp_bda_begin). A
+ * store through a range sets its `dirty` word, and the host writes those
+ * ranges back after the dispatch. */
 struct vp_bda_range {
    uint64_t host_lo;
    uint64_t host_hi;
    uint64_t dev_lo;
    uint32_t dirty;
-   uint32_t pad;
+   uint32_t size;           /* host_hi - host_lo; a range is under 4 GiB */
 };
 struct vp_bda_table {
    uint32_t count;
-   uint32_t pad;
-   /* struct vp_bda_range range[count] follows */
+   uint32_t nblk;           /* blocks in the index; 0: none, search the ranges */
+   uint64_t base;           /* the index's window start */
+   uint32_t shift;          /* log2 of the block size */
+   uint32_t wsize;          /* the window's size, nblk << shift (under 4 GiB) */
+   /* struct vp_bda_range range[count + 1] follows; range[count] is the sentinel */
 };
+
+/* The most blocks the translation table's index may have. */
+#define VP_BDA_MAX_BLOCKS 8192u
 
 /* Vertex-attribute table (VS arg slot 1): one entry per VS input
  * driver_location, holding { device base, stride, divisor, limit }. The
