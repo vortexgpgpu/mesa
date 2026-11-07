@@ -462,7 +462,7 @@ vp_bda_begin(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
          goto done;
       b->shared[k] = vp_screen_resident_shared(screen, b->mem[k].host, b->mem[k].size);
       r[k].host_lo = (uint64_t)(uintptr_t)b->mem[k].host;
-      r[k].host_hi = r[k].host_lo + b->mem[k].size;
+      r[k].wlo     = nblk ? (uint32_t)(r[k].host_lo - wbase) : 0;
       r[k].size    = b->mem[k].size;
       r[k].dev_lo  = dev_addr;
    }

@@ -236,10 +236,11 @@ struct vp_desc_sideband {
  * ranges back after the dispatch. */
 struct vp_bda_range {
    uint64_t host_lo;
-   uint64_t host_hi;
+   uint32_t wlo;            /* host_lo - the index's window base (nblk != 0) */
+   uint32_t pad;
    uint64_t dev_lo;
    uint32_t dirty;
-   uint32_t size;           /* host_hi - host_lo; a range is under 4 GiB */
+   uint32_t size;           /* the range's size; a range is under 4 GiB */
 };
 struct vp_bda_table {
    uint32_t count;
