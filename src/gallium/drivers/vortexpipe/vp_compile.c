@@ -581,6 +581,15 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
                         unsigned link, const char *stage_src, void **out_blob,
                         size_t *out_size)
 {
+   return vp_compile_vxbin_defs(llvm_ir, startup_addr, link, stage_src, NULL,
+                                out_blob, out_size);
+}
+
+bool
+vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
+                      unsigned link, const char *stage_src, const char *defs,
+                      void **out_blob, size_t *out_size)
+{
    *out_blob = NULL;
    *out_size = 0;
 
@@ -621,10 +630,10 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
    cache_path[0] = '\0';
    if (cache_enabled) {
       char cfg[1024];
-      snprintf(cfg, sizeof cfg, "%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%llx|%d|%s",
+      snprintf(cfg, sizeof cfg, "%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%llx|%d|%s|%s",
                VP_CACHE_VERSION, td, vh, bd, target, gnu_dir, march, mabi,
                linker, libc, libcrt, startup_addr, (int)link,
-               stage_src ? stage_src : "");
+               stage_src ? stage_src : "", defs ? defs : "");
       uint64_t key = vp_hash(0xcbf29ce484222325ull, cfg, strlen(cfg));
       key = vp_hash(key, llvm_ir, strlen(llvm_ir));
       const uint64_t inputs = vp_link_inputs_stamp(vh, bd, linker, link, stage_src);
@@ -697,9 +706,9 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
          snprintf(srcs + n, sizeof srcs - n, "%s%s/sw/gfx/gfx_tess_abi.cpp", n ? " " : "", vh);
       }
       snprintf(gfx_flags, sizeof gfx_flags,
-         "-std=c++17 -DNDEBUG -D__VORTEX__ -DGFX_SW_DIVERGENCE_OK "
+         "-std=c++17 -DNDEBUG -D__VORTEX__ -DGFX_SW_DIVERGENCE_OK %s "
          "-I%s/sw/gfx -I%s/sw/common -I%s/third_party -I%s/sw",
-         vh, vh, vh, bd);
+         defs ? defs : "", vh, vh, vh, bd);
       snprintf(gfx_seg, sizeof gfx_seg, "%s %s", gfx_flags, srcs);
    }
 

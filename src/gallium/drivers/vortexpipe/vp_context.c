@@ -1782,6 +1782,18 @@ vp_fs_writes_output(struct nir_shader *nir, unsigned location)
    return false;
 }
 
+/* True when the fragment shader writes a second colour source, which the
+ * translator merges through the dual-source merger. */
+static bool
+vp_fs_writes_src1(struct nir_shader *nir)
+{
+   nir_foreach_shader_out_variable(var, nir) {
+      if (var->data.location >= FRAG_RESULT_DATA0 && var->data.index == 1)
+         return true;
+   }
+   return false;
+}
+
 /* Count the fragment shader's colour outputs (max render-target index
  * + 1). >1 means the draw targets multiple render targets, which the SW OM MRT
  * fallback handles (the FF vx_om4 unit is single-RT). */
@@ -1869,7 +1881,8 @@ vp_fs_uses_sw_texop(struct nir_shader *nir)
 static struct vp_fs_variant_key
 vp_fs_key_make(const struct vp_sw_routing *routing, unsigned samples,
                uint8_t bgra_mask, uint8_t wide_mask, uint8_t srgb_mask,
-               const uint8_t *int_fmt, unsigned zfmt, unsigned ms_flags)
+               const uint8_t *int_fmt, unsigned zfmt, unsigned ms_flags,
+               const uint8_t *om_fmt, bool dual_src)
 {
    struct vp_fs_variant_key k;
    memset(&k, 0, sizeof(k));
@@ -1896,6 +1909,13 @@ vp_fs_key_make(const struct vp_sw_routing *routing, unsigned samples,
       else
          k.int_fmt[i] = int_fmt[i];
    }
+   /* The single-sample software merges of a wide attachment and of dual-source
+    * blending are built for the attachments' formats (om_fmt: 1 + the format,
+    * 0 for none), which turns the merger's per-channel format dispatch into
+    * constants. They are what makes such a merge expensive; the others keep
+    * one variant for every format. */
+   if (om_fmt && k.routing.sw_om && k.samples == 1 && (k.wide_mask || dual_src))
+      memcpy(k.om_fmt, om_fmt, sizeof k.om_fmt);
    return k;
 }
 
@@ -1927,6 +1947,7 @@ vp_fs_key_equal(const struct vp_fs_variant_key *a,
        && !memcmp(a->int_fmt, b->int_fmt, sizeof a->int_fmt)
        && a->zfmt == b->zfmt
        && a->ms_flags == b->ms_flags
+       && !memcmp(a->om_fmt, b->om_fmt, sizeof a->om_fmt)
        && a->routing.sw_tex == b->routing.sw_tex
        && a->routing.sw_om == b->routing.sw_om
        && a->routing.sw_raster == b->routing.sw_raster;
@@ -1956,11 +1977,33 @@ vp_fs_variant_compile(struct vp_cso *cso, struct vp_fs_variant *v,
     * from the routing the variant was built with. */
    const bool uses_sw = v->key.routing.sw_tex || v->key.routing.sw_om ||
                         cso->has_tex_desc || vp_nir_uses_sw_abi(cso->fs_nir);
-   const bool ok = vp_compile_vxbin(ir, VP_STARTUP_FS, uses_sw,
-                                    &v->vxbin, &v->vxbin_size);
+   /* The attachment formats the software merger is built for
+    * (GFX_OM_RT_FMT<k> in gfx_sw_abi.cpp). */
+   char defs[160] = "";
+   size_t dl = 0;
+   for (unsigned i = 0; i < GFX_OM_MAX_RT; i++) {
+      if (v->key.om_fmt[i])
+         dl += snprintf(defs + dl, sizeof defs - dl, "%s-DGFX_OM_RT_FMT%u=%u",
+                        dl ? " " : "", i, v->key.om_fmt[i] - 1u);
+   }
+   const bool ok = vp_compile_vxbin_defs(ir, VP_STARTUP_FS,
+                                         uses_sw ? VP_LINK_GFX_SW : 0u, NULL,
+                                         dl ? defs : NULL,
+                                         &v->vxbin, &v->vxbin_size);
    vp_free_ir(ir);
    *out_toolchain_failed = !ok;
    return ok;
+}
+
+/* The variant for `key` if it has been made, compiled or not. */
+static const struct vp_fs_variant *
+vp_fs_variant_find(const struct vp_cso *cso, const struct vp_fs_variant_key *key)
+{
+   for (unsigned i = 0; i < cso->num_fs_variants; i++) {
+      if (vp_fs_key_equal(&cso->fs_variants[i].key, key))
+         return &cso->fs_variants[i];
+   }
+   return NULL;
 }
 
 /* Resolve the variant for `key`, compiling it on first use. Returns NULL when
@@ -2077,6 +2120,7 @@ vp_create_fs_state(struct pipe_context *pipe,
          vp_fs_writes_output((struct nir_shader *)state->ir.nir, FRAG_RESULT_STENCIL);
       if (cso->fs_writes_stencil)
          cso->fs_routing.sw_om = true;
+      cso->fs_dual_src = vp_fs_writes_src1((struct nir_shader *)state->ir.nir);
       cso->fs_color_written =
          vp_fs_color_written((struct nir_shader *)state->ir.nir);
       cso->fs_writes_memory = ((struct nir_shader *)state->ir.nir)->info.writes_memory;
@@ -2144,7 +2188,7 @@ vp_create_fs_state(struct pipe_context *pipe,
        * yet, so a pipeline that turns out to render blue-first compiles its
        * variant on its first draw instead. */
       const struct vp_fs_variant_key k0 =
-         vp_fs_key_make(&cso->fs_routing, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24, 0);
+         vp_fs_key_make(&cso->fs_routing, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24, 0, NULL, false);
       if (!vp_fs_variant_get(cso, &k0)) {
          mesa_logw("vortexpipe: FS NIR->LLVM unavailable; "
                    "fragment stage runs on llvmpipe");
@@ -7262,15 +7306,29 @@ vp_draw(struct pipe_context *pipe,
             if ((vp->fb_color_int_mask >> i) & 1u)
                int_fmt[i] = (uint8_t)vp->fb_color_format[i];
          }
-         const struct vp_fs_variant_key key =
+         uint8_t om_fmt[GFX_OM_MAX_RT] = { 0 };
+         for (unsigned i = 0; i < vp->fb_nr_cbufs && i < GFX_OM_MAX_RT; i++) {
+            if (vp->fb_cbufs[i])
+               om_fmt[i] = (uint8_t)(vp->fb_color_format[i] + 1u);
+         }
+         const unsigned ms_flags =
+            (vp->cur_blend ? vp->cur_blend->ms_flags : 0u) |
+            (fb_layers > 1u ? VP_FS_LAYERED : 0u) |
+            ((vp->fb_samples > 1 && (vp->min_samples > 1 || fs->fs_sample_shading))
+             ? VP_FS_MS_SAMPLE_RATE : 0u);
+         struct vp_fs_variant_key key =
             vp_fs_key_make(&routing, vp->fb_samples, vp->fb_color_bgra_mask,
                            vp->fb_color_wide_mask, srgb_mask, int_fmt,
-                           vp_fs_zfmt(vp->fb_depth),
-                           (vp->cur_blend ? vp->cur_blend->ms_flags : 0u) |
-                           (fb_layers > 1u ? VP_FS_LAYERED : 0u) |
-                           ((vp->fb_samples > 1 &&
-                             (vp->min_samples > 1 || fs->fs_sample_shading))
-                            ? VP_FS_MS_SAMPLE_RATE : 0u));
+                           vp_fs_zfmt(vp->fb_depth), ms_flags, om_fmt,
+                           fs->fs_dual_src);
+         /* A merger built for the attachments' formats is an optimisation: one
+          * not compiled yet takes a variant slot only while another stays free
+          * for the general key, which a shader drawn into many formats shares. */
+         static const uint8_t no_fmt[GFX_OM_MAX_RT];
+         if (memcmp(key.om_fmt, no_fmt, sizeof no_fmt) &&
+             !vp_fs_variant_find(fs, &key) &&
+             fs->num_fs_variants + 1 >= VP_MAX_FS_VARIANTS)
+            memset(key.om_fmt, 0, sizeof key.om_fmt);
          fsv = vp_fs_variant_get(fs, &key);
       }
 

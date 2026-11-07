@@ -54,6 +54,13 @@ bool vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_add
                              unsigned link, const char *stage_src, void **out_blob,
                              size_t *out_size);
 
+/* vp_compile_vxbin_linked with `defs` -- preprocessor definitions, or NULL --
+ * added to the co-compiled software units' command line and to the cache key:
+ * GFX_OM_RT_FMT<k> builds the software merger for attachment k's format. */
+bool vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
+                           unsigned link, const char *stage_src, const char *defs,
+                           void **out_blob, size_t *out_size);
+
 void vp_free_blob(void *blob);
 
 /* True when $MESA_VORTEX_XLEN selects rv64 (otherwise rv32). Single

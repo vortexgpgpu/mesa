@@ -487,6 +487,9 @@ struct vp_fs_variant_key {
    /* Multisample coverage modifiers (VP_FS_MS_*); alpha-to-coverage and
     * alpha-to-one apply at one sample too, sample-rate shading only above it. */
    uint8_t              ms_flags;
+   /* Per render target: 1 + the VX_OM_COLOR_FORMAT_* the software merger is
+    * built for, 0 for an attachment it is not built for (vp_fs_key_make). */
+   uint8_t              om_fmt[GFX_OM_MAX_RT];
 };
 
 /* One compiled fragment shader: its image, and the device residency handles
@@ -675,6 +678,8 @@ struct vp_cso {
    bool     fs_writes_depth;
    /* The shader supplies gl_FragStencilRefARB. */
    bool     fs_writes_stencil;
+   /* The shader writes a second colour source (dual-source blending). */
+   bool     fs_dual_src;
    /* Bit k: the shader writes colour output k. An attachment the shader
     * leaves unwritten keeps its contents. */
    uint32_t fs_color_written;
