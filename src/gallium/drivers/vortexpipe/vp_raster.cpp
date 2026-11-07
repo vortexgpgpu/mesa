@@ -997,6 +997,39 @@ done:
    return ok;
 }
 
+/* A strided write of host bytes into a span by the device's DMA engine. `rect`
+ * is relative to the span: its buffer_* fields describe `dst`, its host_*
+ * fields `src`. */
+extern "C" bool
+vp_dev_write_rect(vx_device_h dev, const struct vp_span *dst, const void *src,
+                  const vx_rect_info_t *rect)
+{
+   if (!dev || !dst || !src || !rect)
+      return false;
+
+   vx_queue_h q = NULL;
+   struct vp_span_stage ds = {};
+   bool ok = false;
+
+   VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(write rect)");
+   /* A staged span loads first: the rect need not cover all of it. */
+   if (!vp_span_bind(dev, q, dst, true, &ds))
+      goto done;
+   {
+      vx_rect_info_t r = *rect;
+      r.buffer_origin[0] += ds.buf ? 0 : dst->off;
+      ok = vx_enqueue_write_rect(q, ds.buf ? ds.buf : dst->buf, src, &r, 0, NULL, NULL) ==
+              VX_SUCCESS &&
+           vp_span_store(q, dst, &ds) &&
+           vp_queue_finish(q) == VX_SUCCESS;
+   }
+
+done:
+   vp_span_release(&ds);
+   if (q) vx_queue_release(q);
+   return ok;
+}
+
 /* Fold a multisample image down to one texel per pixel, on the device: `src_dev`
  * is sample 0's image, the others following it `src_sample_stride` bytes apart;
  * `dst` receives the single-sample result. */

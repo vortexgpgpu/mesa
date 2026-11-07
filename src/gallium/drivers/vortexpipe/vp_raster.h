@@ -652,6 +652,12 @@ bool vp_raster_tex_pack(vx_device_h dev, struct vp_raster_pool *pool,
 bool vp_dev_copy_rect(vx_device_h dev, const struct vp_span *src,
                       const struct vp_span *dst, const vx_rect_info_t *rect);
 
+/* A strided write of host bytes into a span by the device's DMA engine. `rect`
+ * is relative to the span: its buffer_* fields describe `dst`, its host_*
+ * fields `src`. */
+bool vp_dev_write_rect(vx_device_h dev, const struct vp_span *dst, const void *src,
+                       const vx_rect_info_t *rect);
+
 #ifdef __cplusplus
 }
 #endif

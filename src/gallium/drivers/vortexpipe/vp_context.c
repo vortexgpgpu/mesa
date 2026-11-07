@@ -8559,6 +8559,9 @@ vp_render_cond_resolve(struct pipe_context *pipe, struct vp_context *vp,
    return vp_render_cond_skips(pipe, vp) ? VP_COND_SKIP : VP_COND_RUN;
 }
 
+/* Largest fill (in bytes of texels) the DMA engine writes instead of clear_k. */
+#define VP_DMA_FILL_MAX (64u * 1024u)
+
 /* Fill a box of one level on the device: every texel takes `value` under
  * `mask`. The box is in texels; a 1D array's layers may sit in y or z (its
  * rows and layers are equally pitched). Returns false for a fill the device
@@ -8589,6 +8592,39 @@ vp_fill_box_device(struct pipe_context *pipe, struct vp_context *vp,
 
    if (vp_res_in_resident_fb(vp, res))
       vp_fb_invalidate(pipe, vp);
+
+   /* A small fill of whole texels of a linear level is a DMA write of the
+    * texel repeated: the launch it would otherwise take costs far more than
+    * the texels. A device predicate needs the launch. */
+   bool whole = true;
+   for (unsigned i = 0; i < tb; i++)
+      whole = whole && ((const uint8_t *)mask)[i] == 0xff;
+   const uint64_t fill_bytes = (uint64_t)w * tb * h * d;
+   if (!g.shape && !pred && whole && fill_bytes <= VP_DMA_FILL_MAX) {
+      uint8_t *pat = (uint8_t *)malloc(fill_bytes);
+      if (!pat)
+         return false;
+      for (uint64_t o = 0; o < fill_bytes; o += tb)
+         memcpy(pat + o, value, tb);
+      vx_rect_info_t rect;
+      memset(&rect, 0, sizeof rect);
+      rect.struct_size = sizeof rect;
+      rect.region[0] = (size_t)w * tb;
+      rect.region[1] = h;
+      rect.region[2] = d;
+      rect.buffer_row_pitch = g.row_pitch;
+      rect.buffer_slice_pitch = g.slice_pitch;
+      rect.host_row_pitch = (size_t)w * tb;
+      rect.host_slice_pitch = (size_t)w * tb * h;
+      bool ok = true;
+      for (unsigned s = 0; ok && s < g.samples; s++) {
+         struct vp_span ds;
+         vp_span_of(pipe, g.base + s * g.sample_stride + first, span, &ds);
+         ok = vp_dev_write_rect(vp->dev, &ds, pat, &rect);
+      }
+      free(pat);
+      return ok;
+   }
 
    clear_arg_t a;
    memset(&a, 0, sizeof a);
