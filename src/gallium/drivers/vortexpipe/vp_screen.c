@@ -223,7 +223,7 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
       if (p >= e->host_base && p + bytes <= e->host_base + e->size) {
          uint32_t off = (uint32_t)(p - e->host_base);
          *out_buf = e->buf;
-         *out_off = off;
+         *out_off = e->pad + off;
          uint64_t addr = e->dev_addr + off;
          simple_mtx_unlock(&vps->resident_lock);
          return addr;
@@ -301,6 +301,7 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
    vx_buffer_h buf = NULL;
    uint64_t addr = 0;
    uint32_t *dirty = NULL;
+   uint32_t pad = 0;
 
    /* An allocation's pages are the device's own when the backend can import
     * them: llvmpipe maps each one page aligned, over whole pages. Anything
@@ -332,7 +333,12 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
    if (!alias) {
       const uint32_t words = DIV_ROUND_UP(DIV_ROUND_UP(span, VP_RESIDENT_PAGE), 32u);
       dirty = malloc(words * sizeof *dirty);
-      if (!dirty || vx_buffer_create(vps->dev, span, 0, &buf) != VX_SUCCESS) {
+      /* The copy starts where lo sits within VP_RESIDENT_ALIGN bytes, so every
+       * host address keeps its alignment on the device: llvmpipe's ranges need
+       * not start 8-byte aligned, and an 8-byte field 8 bytes into a range that
+       * starts 4 bytes into a block must not become a misaligned rv64 access. */
+      pad = (uint32_t)((uintptr_t)lo % VP_RESIDENT_ALIGN);
+      if (!dirty || vx_buffer_create(vps->dev, (uint64_t)span + pad, 0, &buf) != VX_SUCCESS) {
          free(dirty);
          simple_mtx_unlock(&vps->resident_lock);
          return 0;
@@ -346,15 +352,16 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
       return 0;
    }
 
+   addr += pad;
    vps->resident[vps->n_resident++] = (struct vp_resident){
-      .host_base = lo, .size = span, .buf = buf, .dev_addr = addr, .alias = alias,
-      .dirty = dirty,
+      .host_base = lo, .size = span, .buf = buf, .pad = pad, .dev_addr = addr,
+      .alias = alias, .dirty = dirty,
    };
-   vp_dbg("vortexpipe: resident %s %u bytes (%u live)", alias ? "import" : "alloc",
-          span, vps->n_resident);
+   vp_dbg("vortexpipe: resident %s %u bytes at +%u (%u live)", alias ? "import" : "alloc",
+          span, pad, vps->n_resident);
    simple_mtx_unlock(&vps->resident_lock);
    *out_buf = buf;
-   *out_off = (uint32_t)(p - lo);
+   *out_off = pad + (uint32_t)(p - lo);
    return addr + (uint32_t)(p - lo);
 }
 
@@ -438,7 +445,7 @@ vp_screen_resident_upload(struct pipe_screen *screen, vx_queue_h q,
             end++;
          const uint32_t off = pg * VP_RESIDENT_PAGE;
          const uint32_t size = MIN2((end + 1) * VP_RESIDENT_PAGE, e->size) - off;
-         ok = vx_enqueue_write(q, e->buf, off, e->host_base + off, size,
+         ok = vx_enqueue_write(q, e->buf, e->pad + off, e->host_base + off, size,
                                0, NULL, NULL) == VX_SUCCESS;
          if (ok) {
             vp_resident_mark(e, e->host_base + off, size, false);

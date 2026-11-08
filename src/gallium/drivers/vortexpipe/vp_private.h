@@ -204,6 +204,10 @@ vp_queue_finish(vx_queue_h q)
 /* Dirt is tracked in pages of this many bytes, so a request uploads only the
  * part of an entry it reaches that the host has changed. */
 #define VP_RESIDENT_PAGE 4096u
+/* A mirrored range keeps its host address's offset within this many bytes on
+ * the device too, so a field naturally aligned on the host is naturally aligned
+ * in the copy (a 64-bit access on rv64 is a single, aligned load or store). */
+#define VP_RESIDENT_ALIGN 64u
 
 /* One host allocation's device-resident mirror. `host_base`/`size` describe the
  * host range it stands for, so a descriptor pointing anywhere inside that range
@@ -212,6 +216,9 @@ struct vp_resident {
    const uint8_t *host_base;
    uint32_t       size;
    vx_buffer_h    buf;
+   /* host_base's offset in buf: 0 for an import, host_base % VP_RESIDENT_ALIGN
+    * for a mirror. dev_addr already includes it; a buffer offset adds it. */
+   uint32_t       pad;
    uint64_t       dev_addr;
    /* The buffer is the host allocation itself, imported into the device
     * address space: there is one copy, so nothing is ever uploaded or read
