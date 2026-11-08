@@ -242,6 +242,12 @@ get_scratch_layout(struct vk_device *device,
    scratch->lbvh_node_offset = offset;
    offset += MAX3(requirements.internal_size, ploc_scratch_space, lbvh_node_space);
 
+   /* The leaf IR nodes are referenced with their natural alignment (an
+    * instance node's base_ptr is a 64-bit field: buffer_reference_align = 8),
+    * but the header and the sort space before them are sized in 4-byte units.
+    * Without this, an instance node's 64-bit field can sit at 4 mod 8, which a
+    * device without misaligned 64-bit accesses (rv64 Vortex) faults on. */
+   offset = align(offset, 8);
    scratch->ir_offset = offset;
    offset += ir_leaf_size * leaf_count;
 
