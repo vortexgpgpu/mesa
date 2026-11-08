@@ -303,6 +303,21 @@ wsi_headless_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
    }
 }
 
+/* VK_EXT_swapchain_maintenance1: released images go back unpresented, free to
+ * acquire again. */
+static VkResult
+wsi_headless_swapchain_release_images(struct wsi_swapchain *wsi_chain,
+                                      uint32_t count, const uint32_t *indices)
+{
+   struct wsi_headless_swapchain *chain =
+      (struct wsi_headless_swapchain *)wsi_chain;
+
+   for (uint32_t i = 0; i < count; i++)
+      chain->images[indices[i]].busy = false;
+
+   return VK_SUCCESS;
+}
+
 static VkResult
 wsi_headless_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
                                      uint32_t image_index,
@@ -467,6 +482,7 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.get_wsi_image = wsi_headless_swapchain_get_wsi_image;
    chain->base.acquire_next_image = wsi_headless_swapchain_acquire_next_image;
    chain->base.queue_present = wsi_headless_swapchain_queue_present;
+   chain->base.release_images = wsi_headless_swapchain_release_images;
    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
    chain->base.image_count = num_images;
    chain->extent = pCreateInfo->imageExtent;
