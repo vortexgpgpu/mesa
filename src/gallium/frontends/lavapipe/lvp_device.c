@@ -56,13 +56,12 @@
 #include "vk_android.h"
 #endif
 
-#if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
-    defined(VK_USE_PLATFORM_WIN32_KHR) || \
-    defined(VK_USE_PLATFORM_XCB_KHR) || \
-    defined(VK_USE_PLATFORM_XLIB_KHR) || \
-    defined(VK_USE_PLATFORM_METAL_EXT)
+/* Every build has a WSI platform: the headless one is built everywhere but on
+ * Windows (wsi_common_headless.c), which has its own, and
+ * VK_EXT_headless_surface is advertised there. Its surfaces need
+ * VK_KHR_surface and VK_KHR_swapchain like any other's, so a build with no
+ * window-system platform (-Dplatforms=) still offers them. */
 #define LVP_USE_WSI_PLATFORM
-#endif
 
 #if LLVM_VERSION_MAJOR >= 10
 #define LVP_API_VERSION VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION)
