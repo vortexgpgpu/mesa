@@ -1311,15 +1311,13 @@ create_shader_object(struct lvp_device *device, const VkShaderCreateInfoEXT *pCr
       shader->tess_ccw = lvp_create_pipeline_nir(nir_shader_clone(NULL, shader->pipeline_nir->nir));
       shader->tess_ccw->nir->info.tess.ccw = !shader->pipeline_nir->nir->info.tess.ccw;
       shader->tess_ccw_cso = lvp_shader_compile(device, shader, nir_shader_clone(NULL, shader->tess_ccw->nir), false);
-   } else if (stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_fbfetch_output) {
-      /* this is (currently) illegal */
-      assert(!nir->info.fs.uses_fbfetch_output);
-      shader_destroy(device, shader, false);
-
-      vk_object_base_finish(&shader->base);
-      vk_free2(&device->vk.alloc, pAllocator, shader);
-      return VK_NULL_HANDLE;
    }
+   /* A fragment shader object may read input attachments
+    * (VK_KHR_dynamic_rendering_local_read, advertised): lvp_shader_lower turned
+    * every subpass load into a load of the attachment's descriptor at the
+    * fragment's position, as for a pipeline, so it needs nothing a pipeline
+    * would not -- nir_shader_gather_info's uses_fbfetch_output only says such
+    * loads are there. */
    nir_serialize(&shader->blob, nir, true);
    shader->shader_cso = lvp_shader_compile(device, shader, nir_shader_clone(NULL, nir), false);
    return lvp_shader_to_handle(shader);
