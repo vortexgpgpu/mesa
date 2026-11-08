@@ -867,19 +867,37 @@ emit_scan_identity(struct vp_tr *t, nir_op rop, unsigned bits, LLVMTypeRef lt)
    }
 }
 
-/* read a RISC-V CSR via inline asm: `csrr <rd>, <csr>` -> i32 */
+/* read a RISC-V CSR via inline asm: `csrr <rd>, <csr>` -> `ty` */
 static LLVMValueRef
-emit_csr_read(struct vp_tr *t, unsigned csr, const char *name)
+emit_csr_read_typed(struct vp_tr *t, unsigned csr, LLVMTypeRef ty, const char *name)
 {
    char s[32];
    int n = snprintf(s, sizeof s, "csrr $0, %u", csr);
-   LLVMTypeRef fnty = LLVMFunctionType(t->i32, NULL, 0, false);
+   LLVMTypeRef fnty = LLVMFunctionType(ty, NULL, 0, false);
    LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, (size_t)n, "=r", 2,
                                       /*HasSideEffects*/ true,
                                       /*IsAlignStack*/ false,
                                       LLVMInlineAsmDialectATT,
                                       /*CanThrow*/ false);
    return LLVMBuildCall2(t->b, fnty, ia, NULL, 0, name);
+}
+
+/* A CSR holding a count or an index: i32 at either XLEN. */
+static LLVMValueRef
+emit_csr_read(struct vp_tr *t, unsigned csr, const char *name)
+{
+   return emit_csr_read_typed(t, csr, t->i32, name);
+}
+
+/* A CSR holding a device address, read at its full XLEN width. On rv64 the
+ * local-memory window sits above 4 GiB (VX_MEM_LMEM_BASE_ADDR = 0x1FFF80000):
+ * an i32 read would drop bit 32 and turn every CTA's shared-memory base into an
+ * ordinary global address -- the same one on every core, so the workgroups of
+ * different cores would share their "shared" memory. */
+static LLVMValueRef
+emit_csr_read_iptr(struct vp_tr *t, unsigned csr, const char *name)
+{
+   return emit_csr_read_typed(t, csr, t->iptr, name);
 }
 
 /* The nearest lower active lane of every lane, or -1 when there is none: the
@@ -12960,7 +12978,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
       if (t.is_ms)
          ms_scan_outputs(&t, nir, ms_info);
       t.ms_wg = LLVMBuildPtrToInt(t.b, t.arg, t.iptr, "mswg");
-      t.lmem_base = vp_to_iptr(&t, emit_csr_read(&t, VX_CSR_CTA_LMEM_ADDR, "lmem"));
+      t.lmem_base = emit_csr_read_iptr(&t, VX_CSR_CTA_LMEM_ADDR, "lmem");
       t.ms_payload = ms_wg_addr(&t, offsetof(gfx_mesh_wg_t, payload), "payload");
       t.draw_id = ms_wg_u32(&t, offsetof(gfx_mesh_wg_t, draw_id));
       t.view_index = ms_wg_u32(&t, offsetof(gfx_mesh_wg_t, view));
@@ -13003,11 +13021,9 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    }
 
    /* Compute-shader prologue: the workgroup's shared-memory base, read
-    * once so load/store_shared can address it. CSR-read is i32; widen
-    * to iptr so address arithmetic against it has matching widths. */
+    * once, at XLEN width, so load/store_shared can address it. */
    if (!t.is_vs && !t.is_fs && !t.is_gs && !t.is_tcs && !t.is_tes && !t.is_ts && !t.is_ms) {
-      t.lmem_base = vp_to_iptr(&t,
-         emit_csr_read(&t, VX_CSR_CTA_LMEM_ADDR, "lmem"));
+      t.lmem_base = emit_csr_read_iptr(&t, VX_CSR_CTA_LMEM_ADDR, "lmem");
       /* Its constant buffers -- push constants and every descriptor set's blob
        * -- arrive as a table at arg[VP_ARG_DESC], as the vertex stage's do. */
       LLVMValueRef dsi = LLVMConstInt(t.i32, VP_ARG_DESC, false);
