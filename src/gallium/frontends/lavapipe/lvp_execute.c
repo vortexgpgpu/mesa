@@ -1853,9 +1853,12 @@ handle_rendering_attachment_locations(struct vk_cmd_queue_entry *cmd, struct ren
    memset(state->fb_map, PIPE_MAX_COLOR_BUFS, sizeof(state->fb_map));
    assert(state->color_att_count == set->colorAttachmentCount);
    for (unsigned i = 0; i < state->color_att_count; i++) {
-      if (set->pColorAttachmentLocations[i] == VK_ATTACHMENT_UNUSED)
+      /* A NULL pColorAttachmentLocations maps every attachment to its own
+       * location. */
+      const uint32_t loc = set->pColorAttachmentLocations ? set->pColorAttachmentLocations[i] : i;
+      if (loc == VK_ATTACHMENT_UNUSED)
          continue;
-      state->fb_map[i] = set->pColorAttachmentLocations[i];
+      state->fb_map[i] = loc;
    }
    emit_fb_state(state);
 }
