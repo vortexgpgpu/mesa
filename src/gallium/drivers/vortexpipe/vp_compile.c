@@ -747,9 +747,12 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
             "-fstack-size-section";
       /* The typeless image helpers (gfx_image_abi.cpp) join the kernel's IR
        * rather than its link, so they inline: as calls, every texel access
-       * pays the frame of a helper that decodes any format. The helpers keep
-       * their own target features, so only the code inlined into the kernel
-       * gives up x31. */
+       * pays the frame of a helper that decodes any format. They are compiled
+       * with x31 withheld like the kernel: a helper that does not inline
+       * reaches its own helpers by fastcc, which passes arguments around the
+       * registers each side reserves, so the toolchain rejects a caller and a
+       * callee that reserve different ones ("fastcc callee reserves different
+       * registers than its caller"). */
       char p_merged[256];
       const char *p_kernel = p_ll;
       if ((link & VP_LINK_GFX_SW) && strstr(llvm_ir, "@gfx_image_")) {
@@ -757,7 +760,7 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
          p_kernel = p_merged;
          if (asprintf(&cmd,
                "%s/llvm-vortex/bin/clang --target=%s --sysroot=%s/%s/%s "
-               "--gcc-toolchain=%s/%s -march=%s -mabi=%s %s %s -emit-llvm "
+               "--gcc-toolchain=%s/%s -march=%s -mabi=%s %s -ffixed-x31 %s -emit-llvm "
                "-c %s/sw/gfx/gfx_image_abi.cpp -o %s/image_abi.bc 2>%s/clang.log && "
                "%s/llvm-vortex/bin/llvm-link --only-needed --internalize "
                "%s %s/image_abi.bc -o %s 2>>%s/clang.log",
