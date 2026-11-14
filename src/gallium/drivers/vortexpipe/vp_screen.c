@@ -470,6 +470,29 @@ vp_screen_imports(struct pipe_screen *screen)
    return vps && p_atomic_read(&vps->import_host);
 }
 
+uint64_t
+vp_screen_zero_cbuf(struct pipe_screen *screen, vx_queue_h q)
+{
+   static const uint8_t zeros[VP_ZERO_CBUF_BYTES];
+   struct vp_screen *vps = vp_reg_get(screen);
+   simple_mtx_lock(&vps->zero_cbuf_lock);
+   if (!vps->zero_cbuf) {
+      vx_buffer_h b = NULL;
+      uint64_t dev = 0;
+      if (vx_buffer_create(vps->dev, VP_ZERO_CBUF_BYTES, 0, &b) == VX_SUCCESS &&
+          vx_buffer_address(b, &dev) == VX_SUCCESS &&
+          vx_enqueue_write(q, b, 0, zeros, VP_ZERO_CBUF_BYTES, 0, NULL, NULL) == VX_SUCCESS) {
+         vps->zero_cbuf = b;
+         vps->zero_cbuf_dev = dev;
+      } else if (b) {
+         vx_buffer_release(b);
+      }
+   }
+   const uint64_t dev = vps->zero_cbuf_dev;
+   simple_mtx_unlock(&vps->zero_cbuf_lock);
+   return dev;
+}
+
 bool
 vp_screen_resident_shared(struct pipe_screen *screen, const void *host, uint32_t bytes)
 {
@@ -1323,6 +1346,9 @@ vp_screen_destroy(struct pipe_screen *screen)
       free(vps->sparse[i].bitmap);
    free(vps->sparse);
    simple_mtx_destroy(&vps->resident_lock);
+   if (vps->zero_cbuf)
+      vx_buffer_release(vps->zero_cbuf);
+   simple_mtx_destroy(&vps->zero_cbuf_lock);
 
    if (vps->dev) {
       /* Dump GPU perf counters at device teardown, matching pocl_vortex's
@@ -1867,6 +1893,7 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
    simple_mtx_init(&vps->dev_nir_lock, mtx_plain);
 
    simple_mtx_init(&vps->resident_lock, mtx_plain);
+   simple_mtx_init(&vps->zero_cbuf_lock, mtx_plain);
 
    /* Open the Vortex device once, held for the screen's lifetime. */
    uint32_t ndev = 0;

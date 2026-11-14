@@ -115,6 +115,12 @@ struct vp_screen {
    unsigned            n_resident;
    unsigned            resident_cap;
    simple_mtx_t        resident_lock;
+   /* A zero-filled device buffer of VP_ZERO_CBUF_BYTES that a kernel's unbound
+    * constant-buffer slots point at, created on first use: a read through an
+    * unbound slot returns 0, as llvmpipe's does, instead of reading address 0. */
+   simple_mtx_t        zero_cbuf_lock;
+   vx_buffer_h         zero_cbuf;
+   uint64_t            zero_cbuf_dev;
    /* Mapped allocations are imported into the device address space rather
     * than mirrored (VX_MEM_IMPORT_HOST). Cleared when the backend cannot
     * import, or by VORTEXPIPE_NO_IMPORT, which leaves every entry a mirror.
@@ -333,6 +339,13 @@ uint64_t vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
 
 /* Whether mapped allocations are imported into the device address space. */
 bool vp_screen_imports(struct pipe_screen *screen);
+
+/* The largest constant buffer llvmpipe binds (its zero buffer's size). */
+#define VP_ZERO_CBUF_BYTES 65536u
+
+/* Device address of the screen's zero-filled constant buffer, its contents
+ * enqueued on `q` when it is created; 0 on failure. */
+uint64_t vp_screen_zero_cbuf(struct pipe_screen *screen, vx_queue_h q);
 
 /* Whether the device copy of [host, host+bytes) is the host memory itself, so
  * a device write needs no read-back. */

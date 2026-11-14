@@ -974,6 +974,13 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       VP_CHECK(vx_enqueue_write(q, cbufs[i], 0, stages[i], cb->size[i], 0, NULL, NULL),
                "vx_enqueue_write(constant buffer)");
    }
+   /* An unbound slot reads as zeros, as llvmpipe's does: lavapipe binds no push
+    * constants until a pipeline that declares them is given some, and a kernel
+    * that reads them anyway must see 0, not whatever lies at address 0. */
+   for (uint32_t i = 0; i < GFX_FS_DESC_SLOTS; i++) {
+      if (!stages[i] && !cbuf_table[i])
+         cbuf_table[i] = vp_screen_zero_cbuf(screen, q);
+   }
    if (!vp_tex_pairs_upload(dev, q, cb->pairs, cb->num_pairs, &pbuf, &pstage,
                             &cbuf_table[VP_DESC_SLOT_TEXPAIR]))
       goto done;
