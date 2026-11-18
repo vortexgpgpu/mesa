@@ -2887,8 +2887,15 @@ static bool
 vp_om_ff_routes(const struct vp_context *vp, const struct vp_screen *vps, unsigned i)
 {
    const uint32_t f = vp->fb_color_format[i];
+   /* A blended sRGB attachment merges in software even on a merger that
+    * converts sRGB (has_om_srgb): that one blends in A8R8G8B8, i.e. through
+    * 8-bit linear, which Vulkan does not allow -- blending must be no less
+    * precise than the attachment, and sRGB8 resolves 1/(255*12.92) near black
+    * where 8-bit linear resolves 1/255 (73 of the 256 sRGB codes cannot come
+    * out of it). The software merger takes it as VX_OM_COLOR_FORMAT_SRGB8A8F. */
+   (void)vps;
    if (f == VX_OM_COLOR_FORMAT_SRGB8A8)
-      return !vp_om_srgb_blends(vp, i) || (vps && vps->has_om_srgb);
+      return !vp_om_srgb_blends(vp, i);
    const bool packed = f == VX_OM_COLOR_FORMAT_R5G6B5 || f == VX_OM_COLOR_FORMAT_A1R5G5B5 ||
                        f == VX_OM_COLOR_FORMAT_RGB10A2UI;
    if (!vp_om_ff_color_format(f) && !vp_om_ff_int_format(f))
@@ -3853,6 +3860,8 @@ vp_om_logic_op_applies(uint32_t color_format, uint32_t blend_mode)
    if ((blend_mode & 0xffffu) != VX_OM_BLEND_MODE_LOGICOP)
       return true;
    return color_format != VX_OM_COLOR_FORMAT_SRGB8A8 &&
+          color_format != VX_OM_COLOR_FORMAT_SRGB8A8F &&
+          color_format != VX_OM_COLOR_FORMAT_SBGR8A8F &&
           (color_format < VX_OM_COLOR_FORMAT_R16F ||
            color_format > VX_OM_COLOR_FORMAT_R11G11B10F);
 }
@@ -7233,6 +7242,23 @@ vp_draw(struct pipe_context *pipe,
          goto llvmpipe;
       }
 
+      /* The attachments as this draw merges them: an sRGB one that blends is
+       * the software merger's float-precision sRGB format (vp_om_ff_routes),
+       * a wide attachment whose four channels the shader hands over as floats
+       * in RGBA order, so it is neither blue-first nor shader-encoded. */
+      uint8_t srgbf_mask = 0;
+      uint32_t eff_fmt[GFX_OM_MAX_RT];
+      for (unsigned i = 0; i < GFX_OM_MAX_RT; i++) {
+         eff_fmt[i] = vp->fb_color_format[i];
+         if (i < vp->fb_nr_cbufs && vp_om_srgb_blends(vp, i)) {
+            srgbf_mask |= (uint8_t)(1u << i);
+            eff_fmt[i] = ((vp->fb_color_bgra_mask >> i) & 1u) ? VX_OM_COLOR_FORMAT_SBGR8A8F
+                                                               : VX_OM_COLOR_FORMAT_SRGB8A8F;
+         }
+      }
+      const uint8_t eff_bgra = vp->fb_color_bgra_mask & (uint8_t)~srgbf_mask;
+      const uint8_t eff_wide = vp->fb_color_wide_mask | srgbf_mask;
+
       /* Only a draw that rasterizes gets this far, so a fragment variant is
        * resolved -- and compiled, the first time -- for drawing alone. */
       struct vp_fs_variant *fsv = NULL;
@@ -7309,7 +7335,7 @@ vp_draw(struct pipe_context *pipe,
          uint8_t om_fmt[GFX_OM_MAX_RT] = { 0 };
          for (unsigned i = 0; i < vp->fb_nr_cbufs && i < GFX_OM_MAX_RT; i++) {
             if (vp->fb_cbufs[i])
-               om_fmt[i] = (uint8_t)(vp->fb_color_format[i] + 1u);
+               om_fmt[i] = (uint8_t)(eff_fmt[i] + 1u);
          }
          const unsigned ms_flags =
             (vp->cur_blend ? vp->cur_blend->ms_flags : 0u) |
@@ -7317,8 +7343,8 @@ vp_draw(struct pipe_context *pipe,
             ((vp->fb_samples > 1 && (vp->min_samples > 1 || fs->fs_sample_shading))
              ? VP_FS_MS_SAMPLE_RATE : 0u);
          struct vp_fs_variant_key key =
-            vp_fs_key_make(&routing, vp->fb_samples, vp->fb_color_bgra_mask,
-                           vp->fb_color_wide_mask, srgb_mask, int_fmt,
+            vp_fs_key_make(&routing, vp->fb_samples, eff_bgra,
+                           eff_wide, srgb_mask, int_fmt,
                            vp_fs_zfmt(vp->fb_depth), ms_flags, om_fmt,
                            fs->fs_dual_src);
          /* A merger built for the attachments' formats is an optimisation: one
@@ -7384,7 +7410,7 @@ vp_draw(struct pipe_context *pipe,
          struct vp_om_params om = { 0 };
          /* Never zero: the merger multiplies its row stride by this. */
          om.samples = vp->fb_samples ? vp->fb_samples : 1u;
-         om.color_format = vp->fb_color_format[0];
+         om.color_format = eff_fmt[0];
          om.color_bpp    = vp->fb_color_bpp[0];
          /* An sRGB attachment the shader left linear is the merger's to
           * convert: its fragment variant was keyed for exactly that. */
@@ -7473,12 +7499,12 @@ vp_draw(struct pipe_context *pipe,
                om.earlyz_safe = false;
          if (vp->cur_blend) {
             om.blend_const = vp_om_color_order(vp->cur_blend_color,
-                                               vp->fb_color_bgra_mask & 1u);
+                                               eff_bgra & 1u);
             om.logic_op    = vp->cur_blend->logic_op;
             om.blend_mode = vp->cur_blend->blend_mode;
             om.blend_func = vp->cur_blend->blend_func;
             om.colormask  = vp_om_colormask_order(vp->cur_blend->colormask,
-                                                  vp->fb_color_bgra_mask & 1u);
+                                                  eff_bgra & 1u);
          } else {
             /* no blend cso bound: passthrough (src*ONE + dst*ZERO) */
             om.blend_mode = (VX_OM_BLEND_MODE_ADD << 16)
@@ -7492,7 +7518,7 @@ vp_draw(struct pipe_context *pipe,
          if (fs && !(fs->fs_color_written & 1u))
             om.colormask = 0;
          memcpy(om.blend_constf, vp->cur_blend_colorf, sizeof om.blend_constf);
-         if (!vp_om_logic_op_applies(vp->fb_color_format[0], om.blend_mode))
+         if (!vp_om_logic_op_applies(eff_fmt[0], om.blend_mode))
             vp_om_blend_passthrough(&om.blend_mode, &om.blend_func);
          /* Writes to an unbound attachment are discarded. */
          if (!vp->fb_color)
@@ -7636,8 +7662,8 @@ vp_draw(struct pipe_context *pipe,
                   mrt.colormask[k]    = 0;
                   continue;
                }
-               const bool kbgra = (vp->fb_color_bgra_mask >> k) & 1u;
-               mrt.color_format[k] = vp->fb_color_format[k];
+               const bool kbgra = (eff_bgra >> k) & 1u;
+               mrt.color_format[k] = eff_fmt[k];
                mrt.blend_const[k]  = vp_om_color_order(vp->cur_blend_color,
                                                        kbgra);
                if (vp->cur_blend) {
