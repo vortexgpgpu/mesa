@@ -7256,8 +7256,8 @@ vp_draw(struct pipe_context *pipe,
                                                                : VX_OM_COLOR_FORMAT_SRGB8A8F;
          }
       }
-      const uint8_t eff_bgra = vp->fb_color_bgra_mask & (uint8_t)~srgbf_mask;
-      const uint8_t eff_wide = vp->fb_color_wide_mask | srgbf_mask;
+      uint8_t eff_bgra = vp->fb_color_bgra_mask & (uint8_t)~srgbf_mask;
+      uint8_t eff_wide = vp->fb_color_wide_mask | srgbf_mask;
 
       /* Only a draw that rasterizes gets this far, so a fragment variant is
        * resolved -- and compiled, the first time -- for drawing alone. */
@@ -7320,6 +7320,24 @@ vp_draw(struct pipe_context *pipe,
             routing.sw_om = true;
          if (!vp_om_ff_samples_fit(vp))
             routing.sw_om = true;
+         /* A draw the software merger takes -- for any reason above, or one
+          * vp_fs_key_make sends there for a wide attachment or software
+          * rasterization -- encodes every sRGB attachment in that merger, so
+          * each takes the merger's float-precision sRGB format, not only one
+          * that blends: the byte format converts through 8-bit linear
+          * (om_encode_color), which cannot produce 73 of the 256 sRGB codes. */
+         if (routing.sw_om || routing.sw_raster || eff_wide) {
+            for (unsigned i = 0; i < vp->fb_nr_cbufs && i < GFX_OM_MAX_RT; i++) {
+               if (vp->fb_color_format[i] == VX_OM_COLOR_FORMAT_SRGB8A8 &&
+                   !((srgbf_mask >> i) & 1u)) {
+                  srgbf_mask |= (uint8_t)(1u << i);
+                  eff_fmt[i] = ((vp->fb_color_bgra_mask >> i) & 1u)
+                             ? VX_OM_COLOR_FORMAT_SBGR8A8F : VX_OM_COLOR_FORMAT_SRGB8A8F;
+               }
+            }
+            eff_bgra = vp->fb_color_bgra_mask & (uint8_t)~srgbf_mask;
+            eff_wide = vp->fb_color_wide_mask | srgbf_mask;
+         }
          /* The shader encodes an sRGB attachment the merger stores as bytes;
           * one it blends (routed there only when it converts sRGB itself) is
           * left linear for the merger to encode after the blend. */
