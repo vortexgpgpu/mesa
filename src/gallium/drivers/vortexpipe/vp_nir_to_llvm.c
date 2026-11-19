@@ -9967,7 +9967,16 @@ emit_vx_quad_swap(struct vp_tr *t, LLVMValueRef value, unsigned dir)
  * two lanes of a pair opposite signs. The derivative must point the same way for the
  * whole quad -- increasing x for ddx, increasing y for ddy -- so the lane that holds
  * the FAR pixel of the pair (sub & dir) subtracts the other way.
- * (|d| is unaffected, which is why an fwidth()-only shader would never notice.) */
+ * (|d| is unaffected, which is why an fwidth()-only shader would never notice.)
+ *
+ * The pixel's place in its quad is the SIMD lane (VX_CSR_THREAD_ID), the same
+ * lane the shuffle permutes by -- never the CTA thread index. A fragment warp
+ * the RASTER unit pushes is not a CTA: the RTL keeps its quad stamp in the
+ * per-lane launch record the CTA thread index otherwise occupies, so
+ * CTA_THREAD_ID_X reads stamp bits there and the far/near choice, hence the
+ * derivative's sign, followed the pixel position. (SimX gives such a warp a
+ * thread index equal to the lane modulo its whole-quad block, which hid this on
+ * every SimX run.) */
 static LLVMValueRef
 emit_quad_deriv(struct vp_tr *t, LLVMValueRef value, unsigned dir)
 {
@@ -9976,7 +9985,7 @@ emit_quad_deriv(struct vp_tr *t, LLVMValueRef value, unsigned dir)
    LLVMValueRef fs   = LLVMBuildBitCast(t->b, self, t->f32, "");
    LLVMValueRef fn_  = LLVMBuildBitCast(t->b, nb,   t->f32, "");
 
-   LLVMValueRef lane = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X, "lane");
+   LLVMValueRef lane = emit_csr_read(t, VX_CSR_THREAD_ID, "lane");
    LLVMValueRef far  = LLVMBuildICmp(t->b, LLVMIntNE,
       LLVMBuildAnd(t->b, lane, LLVMConstInt(t->i32, dir, false), ""),
       LLVMConstInt(t->i32, 0, false), "far");
