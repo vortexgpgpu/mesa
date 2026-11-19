@@ -1376,8 +1376,14 @@ lvp_physical_device_init(struct lvp_physical_device *device,
    device->pld = pld;
 
    device->pscreen = pipe_loader_create_screen_vk(device->pld, true, false);
-   if (!device->pscreen)
-      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (!device->pscreen) {
+      /* No screen: the GALLIUM_DRIVER named (vortexpipe) refused its device,
+       * having logged why. That is no device to offer, not an allocation
+       * failure: VK_ERROR_INCOMPATIBLE_DRIVER makes the enumeration report zero
+       * physical devices instead of failing it. */
+      vk_physical_device_finish(&device->vk);
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+   }
    for (unsigned i = 0; i < ARRAY_SIZE(device->drv_options); i++)
       device->drv_options[i] = device->pscreen->get_compiler_options(device->pscreen, PIPE_SHADER_IR_NIR, i);
 

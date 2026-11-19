@@ -1912,6 +1912,30 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vps->hw_num_warps      = (uint32_t)nw;
          vps->hw_max_block_size = (uint32_t)(nt * nw);
          vps->hw_isa_flags      = isa;
+         /* Every kernel vortexpipe builds -- the shaders and the graphics front
+          * end alike -- is compiled for rv32imaf / rv64imafd: the toolchain
+          * emits AMOs and LR/SC for atomics, the front end's binning and its
+          * descriptor allocator. A device configured without the A extension
+          * cannot execute them: SimX stops at the first one, and the RTL
+          * retires it as something else and renders wrong pixels without a
+          * word (vortexgpgpu/vortex#440). So no device is offered at all. */
+         if (!(isa & VX_ISA_STD_A)) {
+            mesa_loge("vortexpipe: the Vortex device has no RISC-V A extension "
+                      "(VX_CFG_EXT_A_ENABLE), which every vortexpipe kernel is "
+                      "compiled to use (%s); refusing the device -- rebuild "
+                      "the hardware with the A extension enabled",
+                      vp_xlen_is_64() ? "rv64imafd" : "rv32imaf");
+            vx_device_release(vps->dev);
+            vps->dev = NULL;
+            _mesa_hash_table_destroy(vps->dev_nir, NULL);
+            _mesa_hash_table_destroy(vps->rtu_refused_nir, NULL);
+            simple_mtx_destroy(&vps->dev_nir_lock);
+            simple_mtx_destroy(&vps->resident_lock);
+            simple_mtx_destroy(&vps->zero_cbuf_lock);
+            FREE(vps);
+            screen->destroy(screen);
+            return NULL;
+         }
          uint64_t lmem = 0;
          vps->hw_lmem_size = vx_device_query(vps->dev, VX_CAPS_LOCAL_MEM_SIZE, &lmem) == VX_SUCCESS
                            ? lmem : 0u;
