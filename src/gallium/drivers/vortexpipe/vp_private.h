@@ -510,6 +510,11 @@ struct vp_fs_variant_key {
    /* Per render target: 1 + the VX_OM_COLOR_FORMAT_* the software merger is
     * built for, 0 for an attachment it is not built for (vp_fs_key_make). */
    uint8_t              om_fmt[GFX_OM_MAX_RT];
+   /* The colour outputs the variant exports (vp_fs_draw_colors): one past the
+    * draw's last bound attachment, capped by the shader's own count. An output
+    * at or beyond it has no attachment and is discarded -- stored to scratch,
+    * never exported. 1..GFX_OM_MAX_RT. */
+   uint8_t              color_limit;
 };
 
 /* One compiled fragment shader: its image, and the device residency handles

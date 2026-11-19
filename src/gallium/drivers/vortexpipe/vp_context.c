@@ -238,7 +238,7 @@ vp_create_compute_state(struct pipe_context *pipe,
       cso->indexed_cbufs    = vp_nir_indexed_image_cbufs(cs_nir);
       cso->wg_pack          = !cso->rt_launch && vp_nir_wg_packable(cs_nir);
       if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24, 0,
-                         cso->rt_launch)) {
+                         cso->rt_launch, 0)) {
          if (vp_compile_vxbin(ir, VP_STARTUP_FS, vp_nir_uses_sw_abi(cs_nir),
                               &cso->vxbin, &cso->vxbin_size))
             vp_dbg("vortexpipe: compiled shader -> %zu-byte .vxbin",
@@ -1882,11 +1882,12 @@ static struct vp_fs_variant_key
 vp_fs_key_make(const struct vp_sw_routing *routing, unsigned samples,
                uint8_t bgra_mask, uint8_t wide_mask, uint8_t srgb_mask,
                const uint8_t *int_fmt, unsigned zfmt, unsigned ms_flags,
-               const uint8_t *om_fmt, bool dual_src)
+               const uint8_t *om_fmt, bool dual_src, unsigned color_limit)
 {
    struct vp_fs_variant_key k;
    memset(&k, 0, sizeof(k));
    k.routing = *routing;
+   k.color_limit = (uint8_t)MAX2(MIN2(color_limit, GFX_OM_MAX_RT), 1u);
    k.samples = samples ? samples : 1u;
    k.bgra_mask = bgra_mask;
    k.wide_mask = wide_mask;
@@ -1947,6 +1948,7 @@ vp_fs_key_equal(const struct vp_fs_variant_key *a,
        && !memcmp(a->int_fmt, b->int_fmt, sizeof a->int_fmt)
        && a->zfmt == b->zfmt
        && a->ms_flags == b->ms_flags
+       && a->color_limit == b->color_limit
        && !memcmp(a->om_fmt, b->om_fmt, sizeof a->om_fmt)
        && a->routing.sw_tex == b->routing.sw_tex
        && a->routing.sw_om == b->routing.sw_om
@@ -1968,7 +1970,8 @@ vp_fs_variant_compile(struct vp_cso *cso, struct vp_fs_variant *v,
     * error, and the caller needs the two apart to say which happened. */
    if (!vp_nir_to_llvm(cso->fs_nir, &ir, NULL, &v->key.routing, v->key.samples,
                        v->key.bgra_mask, v->key.wide_mask, v->key.srgb_mask,
-                       v->key.int_fmt, v->key.zfmt, v->key.ms_flags, false))
+                       v->key.int_fmt, v->key.zfmt, v->key.ms_flags, false,
+                       v->key.color_limit))
       return false;
    /* Co-compile the gfx_sw ABI whenever this variant could call it -- a
     * routed-to-SW unit, or any shader that samples a texture (a mipmapped
@@ -2188,7 +2191,8 @@ vp_create_fs_state(struct pipe_context *pipe,
        * yet, so a pipeline that turns out to render blue-first compiles its
        * variant on its first draw instead. */
       const struct vp_fs_variant_key k0 =
-         vp_fs_key_make(&cso->fs_routing, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24, 0, NULL, false);
+         vp_fs_key_make(&cso->fs_routing, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24, 0, NULL, false,
+                        cso->fs_num_color);
       if (!vp_fs_variant_get(cso, &k0)) {
          mesa_logw("vortexpipe: FS NIR->LLVM unavailable; "
                    "fragment stage runs on llvmpipe");
@@ -3612,6 +3616,25 @@ static bool
 vp_mrt_bound(const struct vp_context *vp, unsigned k)
 {
    return k < (unsigned)vp->fb_nr_cbufs && vp->fb_cbufs[k];
+}
+
+/* The colour outputs a draw merges: the shader's, up to the last attachment the
+ * framebuffer binds. Vulkan discards an output with no attachment behind it, so
+ * the variant built for this count (vp_fs_variant_key::color_limit) stores the
+ * rest to scratch and exports nothing for them, and a draw whose shader declares
+ * more outputs than the pass binds stays a single-attachment draw -- on the
+ * fixed-function merger even while it writes depth or stencil. At least 1, so a
+ * pass without colour attachments keeps the single-attachment layout. */
+static unsigned
+vp_fs_draw_colors(const struct vp_context *vp, const struct vp_cso *fs)
+{
+   unsigned bound = 0;
+   for (unsigned k = 0; k < (unsigned)vp->fb_nr_cbufs && k < GFX_OM_MAX_RT; k++) {
+      if (vp_mrt_bound(vp, k))
+         bound = k + 1;
+   }
+   unsigned n = fs ? MIN2(fs->fs_num_color, bound) : 1u;
+   return n ? n : 1u;
 }
 
 /* Every bound attachment of the view as the merger's target in place, or false
@@ -7285,7 +7308,7 @@ vp_draw(struct pipe_context *pipe,
           * draw merges in software. Depth testing is fine: every export tests the
           * same unchanged value. The device asserts this rather than trusting the
           * driver, in both the RTL and the SimX model. */
-         if (fs->fs_num_color > 1 && vp->cur_dsa &&
+         if (vp_fs_draw_colors(vp, fs) > 1 && vp->cur_dsa &&
              (vp->cur_dsa->depth_write ||
               vp->cur_dsa->stencil_writemask[0] ||
               vp->cur_dsa->stencil_writemask[1])) {
@@ -7311,12 +7334,12 @@ vp_draw(struct pipe_context *pipe,
           * record for a single-attachment draw with its colour masked off
           * (vp_raster_draw), a colour+depth pair otherwise. A multisample target
           * must also fit the merger's column and pitch fields. */
-         const bool depth_only = fs->fs_num_color <= 1 &&
+         const bool depth_only = vp_fs_draw_colors(vp, fs) <= 1 &&
             (!(fs->fs_color_written & 1u) ||
              (vp->cur_blend && (vp->cur_blend->colormask & 0xfu) == 0u));
          if (!vp_om_aperture_fits(vp->fb_width, stack_h,
                                   vp_fs_zfmt(vp->fb_depth) == VP_FS_Z_FLOAT32,
-                                  fs->fs_num_color, vp->fb_samples, depth_only))
+                                  vp_fs_draw_colors(vp, fs), vp->fb_samples, depth_only))
             routing.sw_om = true;
          if (!vp_om_ff_samples_fit(vp))
             routing.sw_om = true;
@@ -7364,7 +7387,7 @@ vp_draw(struct pipe_context *pipe,
             vp_fs_key_make(&routing, vp->fb_samples, eff_bgra,
                            eff_wide, srgb_mask, int_fmt,
                            vp_fs_zfmt(vp->fb_depth), ms_flags, om_fmt,
-                           fs->fs_dual_src);
+                           fs->fs_dual_src, vp_fs_draw_colors(vp, fs));
          /* A merger built for the attachments' formats is an optimisation: one
           * not compiled yet takes a variant slot only while another stays free
           * for the general key, which a shader drawn into many formats shares. */
@@ -7609,7 +7632,7 @@ vp_draw(struct pipe_context *pipe,
           * software. */
          const uint8_t vmask = vp->fb_viewmask;
          const unsigned pass_layers = vmask ? (unsigned)util_last_bit(vmask) : fb_layers;
-         unsigned num_color = fs ? fs->fs_num_color : 1;
+         unsigned num_color = vp_fs_draw_colors(vp, fs);
          if (num_color > GFX_OM_MAX_RT) num_color = GFX_OM_MAX_RT;
          struct vp_fb_target ctgt[GFX_OM_MAX_RT], ztgt;
          uint64_t tex_dev[VX_TEX_STAGE_COUNT] = { 0 };

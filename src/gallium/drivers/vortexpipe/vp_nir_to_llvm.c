@@ -364,6 +364,10 @@ struct vp_tr {
     * FS output area; the wrapper packs slots 0..num_color-1 into a src_colors[]
     * array and calls gfx_om_fragment_mrt_sw when num_color > 1. */
    unsigned       fs_num_color;
+   /* Render targets the draw keeps: a colour output at or beyond this index has
+    * no attachment, and Vulkan discards it, so it takes a scratch slot (as depth
+    * and stencil do) instead of an export. 1..GFX_OM_MAX_RT. */
+   unsigned       fs_color_limit;
    unsigned       fs_out_words;  /* i32 words in the FS output area (incl. scratch) */
    int            fs_depth_off;  /* byte offset of gl_FragDepth's slot; -1 if unwritten */
    int            fs_stencil_off; /* gl_FragStencilRefARB's slot; -1 if unwritten */
@@ -9863,13 +9867,22 @@ fs_scan_io(struct vp_tr *t, struct nir_shader *nir)
       } else {
          /* An output array takes a render target per element. */
          const unsigned nrt = MAX2(glsl_count_attribute_slots(var->type, false), 1u);
-         if ((unsigned)rt + nrt > GFX_OM_MAX_RT) { /* bound the RT index */
-            mesa_loge("vortexpipe: FS colour output RT%d exceeds VX_OM_MAX_RT=%u",
-                      rt + (int)nrt - 1, GFX_OM_MAX_RT);
-            VP_FAIL(t); return;
+         if ((unsigned)rt >= t->fs_color_limit || (unsigned)rt + nrt > GFX_OM_MAX_RT) {
+            /* No colour attachment behind it (at or past the draw's attachment
+             * slots), or past what the merger can address: Vulkan discards such
+             * an output, so it takes scratch slots -- the shader still stores to
+             * it -- and exports nothing, and the outputs that have attachments
+             * keep the draw on the device. (Failing the shader instead sent
+             * every draw with it to llvmpipe, a no-op under STRICT.) */
+            slot = GFX_OM_MAX_RT + scratch;
+            scratch += nrt;
+         } else {
+            /* Elements of an array that run past the draw's attachments still
+             * land in the colour area, which is not exported beyond num_color. */
+            slot = (unsigned)rt;
+            const unsigned end = MIN2((unsigned)rt + nrt, t->fs_color_limit);
+            if (end > num_color) num_color = end;
          }
-         slot = (unsigned)rt;
-         if ((unsigned)rt + nrt > num_color) num_color = (unsigned)rt + nrt;
       }
       t->vars[t->nvars].var     = var;
       t->vars[t->nvars].alloca  = NULL;
@@ -12290,7 +12303,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
                     unsigned ms_flags, const struct vp_vs_fetch_key *vs_fetch,
                     bool device_scratch, struct vp_gs_info *gs_info,
                     struct vp_tcs_info *tcs_info, struct vp_tes_info *tes_info,
-                    struct vp_mesh_info *ms_info)
+                    struct vp_mesh_info *ms_info, unsigned color_limit)
 {
    if (out_ir)
       *out_ir = NULL;
@@ -12337,6 +12350,8 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    }
 
    struct vp_tr t = {0};
+   t.fs_color_limit = (color_limit == 0 || color_limit > GFX_OM_MAX_RT) ? GFX_OM_MAX_RT
+                                                                        : color_limit;
    t.ok    = true;
    t.is_vs = (nir->info.stage == MESA_SHADER_VERTEX);
    t.is_fs = (nir->info.stage == MESA_SHADER_FRAGMENT);
@@ -13148,11 +13163,11 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
                const struct vp_sw_routing *routing,
                unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
                uint8_t srgb_mask, const uint8_t *int_fmt, unsigned zfmt,
-               unsigned ms_flags, bool device_scratch)
+               unsigned ms_flags, bool device_scratch, unsigned color_limit)
 {
    return vp_nir_to_llvm_impl(nir, out_ir, out_vs, routing, samples, bgra_mask,
                               wide_mask, srgb_mask, int_fmt, zfmt, ms_flags, NULL,
-                              device_scratch, NULL, NULL, NULL, NULL);
+                              device_scratch, NULL, NULL, NULL, NULL, color_limit);
 }
 
 bool
@@ -13161,7 +13176,7 @@ vp_nir_to_llvm_vs(struct nir_shader *nir, char **out_ir,
                   const struct vp_vs_fetch_key *fetch)
 {
    return vp_nir_to_llvm_impl(nir, out_ir, out_vs, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
-                              0, fetch, false, NULL, NULL, NULL, NULL);
+                              0, fetch, false, NULL, NULL, NULL, NULL, 0);
 }
 
 /* The one call of `op` in the shader, when there is exactly one and it sits
@@ -13273,7 +13288,7 @@ vp_nir_to_llvm_mesh(struct nir_shader *nir, char **out_ir, struct vp_mesh_info *
          info->static_prims = (int)MIN2(nir_src_as_uint(in->src[1]), info->max_prims);
    }
    return vp_nir_to_llvm_impl(nir, out_ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
-                              0, NULL, false, NULL, NULL, NULL, info);
+                              0, NULL, false, NULL, NULL, NULL, info, 0);
 }
 
 static unsigned
@@ -13331,7 +13346,7 @@ vp_nir_to_llvm_gs_impl(struct nir_shader *nir, char **out_ir, struct vp_gs_info 
       return false;
    }
    return vp_nir_to_llvm_impl(nir, out_ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
-                              0, NULL, false, info, NULL, NULL, NULL);
+                              0, NULL, false, info, NULL, NULL, NULL, 0);
 }
 
 void
@@ -14071,7 +14086,7 @@ vp_nir_to_llvm_tcs(struct nir_shader *nir, char **out_ir, struct vp_tcs_info *in
    info->barrier_nested = vp_tcs_barrier_nested(nir);
    vp_tcs_scan_levels(nir, info);
    return vp_nir_to_llvm_impl(nir, out_ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
-                              0, NULL, false, NULL, info, NULL, NULL);
+                              0, NULL, false, NULL, info, NULL, NULL, 0);
 }
 
 bool
@@ -14105,5 +14120,5 @@ vp_nir_to_llvm_tes(struct nir_shader *nir, char **out_ir, struct vp_tes_info *in
               : out == GFX_TESS_OUT_LINE ? MESA_PRIM_LINES : MESA_PRIM_TRIANGLES;
    info->in_verts = nir->info.tess.tcs_vertices_out;
    return vp_nir_to_llvm_impl(nir, out_ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
-                              0, NULL, false, NULL, NULL, info, NULL);
+                              0, NULL, false, NULL, NULL, info, NULL, 0);
 }

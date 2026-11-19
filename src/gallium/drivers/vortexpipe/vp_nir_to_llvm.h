@@ -101,13 +101,16 @@ enum vp_fs_ms_flags {
 
 /* device_scratch: the shader is a ray-tracing launch whose scratch lives in
  * device memory, one slice per hardware thread (VP_ARG_SCRATCH); every other
- * shader's scratch is a stack allocation. */
+ * shader's scratch is a stack allocation.
+ * color_limit: a fragment shader's colour outputs at or beyond this render
+ * target are discarded, as Vulkan discards an output with no colour attachment
+ * (the draw's colour attachment slots); 0 = every one the merger can hold. */
 bool vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
                     struct vp_vs_layout *out_vs,
                     const struct vp_sw_routing *routing,
                     unsigned samples, uint8_t bgra_mask, uint8_t wide_mask,
                     uint8_t srgb_mask, const uint8_t *int_fmt, unsigned zfmt,
-                    unsigned ms_flags, bool device_scratch);
+                    unsigned ms_flags, bool device_scratch, unsigned color_limit);
 
 /* Release a string returned via vp_nir_to_llvm()'s out_ir. */
 void vp_free_ir(char *ir);
