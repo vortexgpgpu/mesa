@@ -562,6 +562,9 @@ emit_fpow(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y)
    return LLVMBuildCall2(t->b, fty, fn, a, 2, "fpow");
 }
 
+static LLVMValueRef emit_exp2_f32(struct vp_tr *t, LLVMValueRef x);
+static LLVMValueRef emit_log2_f32(struct vp_tr *t, LLVMValueRef x);
+
 static LLVMTypeRef cty(struct vp_tr *t, unsigned bits);
 
 /* Width-aware unary float intrinsic (llvm.<base>.f32/f64). `base` is the
@@ -2458,11 +2461,16 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
              LLVMConstInt(t->i32, -1, true), tz, "find_lsb");
          break;
       }
+      /* pow as exp2(y log2(x)), inline for 16- and 32-bit floats: Vulkan defines
+       * its precision as inherited from exactly that, and the libm powf the
+       * backend would call is soft double on a core without D. */
       case nir_op_fpow: {
          unsigned bs = alu->def.bit_size;
          LLVMValueRef x = as_float(t, alu_src(t, alu, 0, c), bs);
          LLVMValueRef y = as_float(t, alu_src(t, alu, 1, c), bs);
-         r = from_float(t, emit_fpow(t, x, y), bs);
+         r = from_float(t, bs == 64 ? emit_fpow(t, x, y)
+                                    : emit_exp2_f32(t, LLVMBuildFMul(t->b, y, emit_log2_f32(t, x), "")),
+                        bs);
          break;
       }
       /* Unary float rounding + transcendentals. floor/ceil/trunc are synthesized
@@ -2482,8 +2490,11 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
          case nir_op_fceil:       res = emit_fceil(t, fa, bs);  break;
          case nir_op_ftrunc:      res = emit_ftrunc(t, fa, bs); break;
          case nir_op_fround_even: res = emit_funary_intrin(t, "nearbyint", fa, bs); break;
-         case nir_op_fexp2:       res = emit_funary_intrin(t, "exp2", fa, bs); break;
-         case nir_op_flog2:       res = emit_funary_intrin(t, "log2", fa, bs); break;
+         /* exp2/log2 inline below 64 bits (libm exp2f/log2f are soft double here). */
+         case nir_op_fexp2:       res = bs == 64 ? emit_funary_intrin(t, "exp2", fa, bs)
+                                                 : emit_exp2_f32(t, fa); break;
+         case nir_op_flog2:       res = bs == 64 ? emit_funary_intrin(t, "log2", fa, bs)
+                                                 : emit_log2_f32(t, fa); break;
          case nir_op_fsin:        res = emit_funary_intrin(t, "sin",  fa, bs); break;
          default:                 res = emit_funary_intrin(t, "cos",  fa, bs); break;
          }
@@ -6236,6 +6247,104 @@ emit_log2_f(struct vp_tr *t, LLVMValueRef x)
    return emit_fsel(t,
       LLVMBuildFCmp(t->b, LLVMRealOGT, x, LLVMConstReal(t->f32, 0.0), ""),
       l, LLVMConstReal(t->f32, -64.0), "");
+}
+
+/* Horner step acc * x + c in f32. */
+static LLVMValueRef
+emit_horner_f32(struct vp_tr *t, LLVMValueRef acc, LLVMValueRef x, double c)
+{
+   return LLVMBuildFAdd(t->b, LLVMBuildFMul(t->b, acc, x, ""), LLVMConstReal(t->f32, c), "");
+}
+
+/* exp2 of an f32, inline. The device has no D extension, so the libm exp2f
+ * (and powf, log2f) the backend would call runs its double arithmetic in
+ * software: hundreds of times the cost of the polynomial below. Cephes exp2f:
+ * x = i + f with i = round(x), f in [-0.5, 0.5]; 2^f = 1 + f P(f) (degree 6,
+ * relative error about 1.7e-7, within Vulkan's 3 + 2|x| ULP); 2^i is applied as
+ * two exponent-field scales so that i = 128 still overflows to +Inf and i down
+ * to -150 underflows through the denormals. NaN returns NaN. */
+static LLVMValueRef
+emit_exp2_f32(struct vp_tr *t, LLVMValueRef x)
+{
+   LLVMValueRef nan = LLVMBuildFCmp(t->b, LLVMRealUNO, x, x, "e2nan");
+   /* Clamp to [-150, 128]; a NaN takes 0 so the integer conversions stay defined. */
+   LLVMValueRef xc = emit_fsel(t, nan, LLVMConstReal(t->f32, 0.0), x, "");
+   xc = emit_fsel(t, LLVMBuildFCmp(t->b, LLVMRealOGT, xc, LLVMConstReal(t->f32, 128.0), ""),
+                  LLVMConstReal(t->f32, 128.0), xc, "");
+   xc = emit_fsel(t, LLVMBuildFCmp(t->b, LLVMRealOLT, xc, LLVMConstReal(t->f32, -150.0), ""),
+                  LLVMConstReal(t->f32, -150.0), xc, "e2x");
+   LLVMValueRef fi = emit_ffloor(t, LLVMBuildFAdd(t->b, xc, LLVMConstReal(t->f32, 0.5), ""), 32);
+   LLVMValueRef i = LLVMBuildFPToSI(t->b, fi, t->i32, "e2i");
+   LLVMValueRef f = LLVMBuildFSub(t->b, xc, fi, "e2f");
+   LLVMValueRef p = LLVMConstReal(t->f32, 1.535336188319500E-004);
+   p = emit_horner_f32(t, p, f, 1.339887440266574E-003);
+   p = emit_horner_f32(t, p, f, 9.618437357674640E-003);
+   p = emit_horner_f32(t, p, f, 5.550332471162809E-002);
+   p = emit_horner_f32(t, p, f, 2.402264791363012E-001);
+   p = emit_horner_f32(t, p, f, 6.931472028550421E-001);
+   LLVMValueRef r = LLVMBuildFAdd(t->b, LLVMConstReal(t->f32, 1.0),
+                                  LLVMBuildFMul(t->b, p, f, ""), "e2r");
+   LLVMValueRef i1 = LLVMBuildAShr(t->b, i, LLVMConstInt(t->i32, 1, false), "");
+   LLVMValueRef i2 = LLVMBuildSub(t->b, i, i1, "");
+   LLVMValueRef s1 = LLVMBuildBitCast(t->b, LLVMBuildShl(t->b,
+      LLVMBuildAdd(t->b, i1, LLVMConstInt(t->i32, 127, false), ""), LLVMConstInt(t->i32, 23, false), ""),
+      t->f32, "");
+   LLVMValueRef s2 = LLVMBuildBitCast(t->b, LLVMBuildShl(t->b,
+      LLVMBuildAdd(t->b, i2, LLVMConstInt(t->i32, 127, false), ""), LLVMConstInt(t->i32, 23, false), ""),
+      t->f32, "");
+   r = LLVMBuildFMul(t->b, LLVMBuildFMul(t->b, r, s1, ""), s2, "exp2");
+   return emit_fsel(t, nan, x, r, "exp2n");
+}
+
+/* log2 of an f32, inline (see emit_exp2_f32 for why). Cephes log2f: x = m 2^e
+ * with m in [sqrt(1/2), sqrt(2)); z = m - 1; ln(m) = z - z^2/2 + z^3 P(z)
+ * (degree 8); log2 = e + z + y + (z + y) (log2(e) - 1), summed small terms
+ * first. Error below 1 ULP outside [0.5, 2] and below 1e-7 absolute inside
+ * (Vulkan: 3 ULP, 2^-21). Zero and denormals give -Inf, negatives NaN, +Inf
+ * +Inf, NaN NaN. */
+static LLVMValueRef
+emit_log2_f32(struct vp_tr *t, LLVMValueRef x)
+{
+   LLVMValueRef bits = LLVMBuildBitCast(t->b, x, t->i32, "");
+   LLVMValueRef ef = LLVMBuildLShr(t->b, bits, LLVMConstInt(t->i32, 23, false), "");
+   LLVMValueRef e = LLVMBuildSub(t->b, LLVMBuildAnd(t->b, ef, LLVMConstInt(t->i32, 0xff, false), ""),
+                                 LLVMConstInt(t->i32, 127, false), "");
+   LLVMValueRef m = LLVMBuildBitCast(t->b, LLVMBuildOr(t->b,
+      LLVMBuildAnd(t->b, bits, LLVMConstInt(t->i32, 0x007fffff, false), ""),
+      LLVMConstInt(t->i32, 0x3f800000, false), ""), t->f32, "l2m");
+   LLVMValueRef big = LLVMBuildFCmp(t->b, LLVMRealOGT, m, LLVMConstReal(t->f32, 1.41421356237), "");
+   m = emit_fsel(t, big, LLVMBuildFMul(t->b, m, LLVMConstReal(t->f32, 0.5), ""), m, "");
+   e = LLVMBuildAdd(t->b, e, LLVMBuildZExt(t->b, big, t->i32, ""), "l2e");
+   LLVMValueRef z = LLVMBuildFSub(t->b, m, LLVMConstReal(t->f32, 1.0), "l2z");
+   LLVMValueRef z2 = LLVMBuildFMul(t->b, z, z, "");
+   LLVMValueRef p = LLVMConstReal(t->f32, 7.0376836292E-2);
+   p = emit_horner_f32(t, p, z, -1.1514610310E-1);
+   p = emit_horner_f32(t, p, z, 1.1676998740E-1);
+   p = emit_horner_f32(t, p, z, -1.2420140846E-1);
+   p = emit_horner_f32(t, p, z, 1.4249322787E-1);
+   p = emit_horner_f32(t, p, z, -1.6668057665E-1);
+   p = emit_horner_f32(t, p, z, 2.0000714765E-1);
+   p = emit_horner_f32(t, p, z, -2.4999993993E-1);
+   p = emit_horner_f32(t, p, z, 3.3333331174E-1);
+   LLVMValueRef y = LLVMBuildFMul(t->b, LLVMBuildFMul(t->b, z, z2, ""), p, "");
+   y = LLVMBuildFAdd(t->b, y, LLVMBuildFMul(t->b, LLVMConstReal(t->f32, -0.5), z2, ""), "l2y");
+   const double log2ea = 0.44269504088896340736; /* log2(e) - 1 */
+   LLVMValueRef r = LLVMBuildFMul(t->b, y, LLVMConstReal(t->f32, log2ea), "");
+   r = LLVMBuildFAdd(t->b, r, LLVMBuildFMul(t->b, z, LLVMConstReal(t->f32, log2ea), ""), "");
+   r = LLVMBuildFAdd(t->b, r, y, "");
+   r = LLVMBuildFAdd(t->b, r, z, "");
+   r = LLVMBuildFAdd(t->b, r, LLVMBuildSIToFP(t->b, e, t->f32, ""), "log2");
+   /* Specials, on the bits: exponent field 0 (zero, denormal) -> -Inf; sign set
+    * (below -0) -> NaN; exponent 0xff -> the input itself (+Inf, NaN; -Inf and
+    * negative NaN already took the sign rule). */
+   LLVMValueRef expf = LLVMBuildAnd(t->b, ef, LLVMConstInt(t->i32, 0xff, false), "");
+   LLVMValueRef zero = LLVMBuildICmp(t->b, LLVMIntEQ, expf, LLVMConstInt(t->i32, 0, false), "");
+   LLVMValueRef inf_nan = LLVMBuildICmp(t->b, LLVMIntEQ, expf, LLVMConstInt(t->i32, 0xff, false), "");
+   LLVMValueRef neg = LLVMBuildICmp(t->b, LLVMIntSLT, bits, LLVMConstInt(t->i32, 0, false), "");
+   r = emit_fsel(t, inf_nan, x, r, "");
+   r = emit_fsel(t, zero, LLVMConstReal(t->f32, -INFINITY), r, "");
+   LLVMValueRef negnz = LLVMBuildAnd(t->b, neg, LLVMBuildNot(t->b, zero, ""), "");
+   return emit_fsel(t, negnz, LLVMConstReal(t->f32, NAN), r, "log2s");
 }
 
 static void
