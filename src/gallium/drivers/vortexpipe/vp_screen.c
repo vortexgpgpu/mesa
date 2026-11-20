@@ -2081,6 +2081,12 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vps->hw_rtu_trace_depth =
             (vx_device_query(vps->dev, VX_CAPS_RTU_TRACE_DEPTH, &depth) == VX_SUCCESS && depth)
             ? (uint32_t)depth : 1u;
+#ifdef VX_ISA_EXT_GEOM
+         vps->has_geom = vps->has_raster && (isa & VX_ISA_EXT_GEOM) != 0 &&
+                         !getenv("VORTEXPIPE_NO_GEOM");
+#else
+         vps->has_geom = false;
+#endif
          const bool zacas = (isa & VX_ISA_EXT_ZACAS) != 0;
          vps->has_zacas = zacas;
          uint64_t cpi = 0;

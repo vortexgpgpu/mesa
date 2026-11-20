@@ -508,6 +508,87 @@ vp_pool_ensure(vx_device_h dev, struct vp_raster_pool *pool,
  * one CTA, the three in one launch of it. `rec` and `iargs` are read when the
  * queue runs, so they must outlive it. Returns the record's device address, 0
  * on failure. */
+/* VORTEXPIPE_IA_REUSE (set): measures how many vertex-shader invocations an
+ * indexed draw would take if the input assembly reused vertices in hardware, as
+ * a primitive assembler with a vertex batcher does. The vertex stage today shades
+ * every index position (three per triangle of a strip or fan). The batcher
+ * model: primitives in order fill a batch of at most 32 distinct indices (one
+ * warp of vertex invocations); a primitive whose new indices would overflow it
+ * starts the next. Restart and adjacency topologies are not modelled. Printed
+ * per draw and as a running total; measurement only. */
+static void
+vp_ia_reuse_stat(const struct vp_ia_params *ia, uint32_t instances)
+{
+   static const bool on = getenv("VORTEXPIPE_IA_REUSE") != NULL;
+   static uint64_t tot_pos, tot_batched, tot_draws;
+   if (!on || (ia->index_size && !ia->index_host) || ia->restart ||
+       (!ia->index_size && ia->topology == GFX_IA_LIST) ||
+       (ia->topology != GFX_IA_LIST && ia->topology != GFX_IA_TRI_STRIP &&
+        ia->topology != GFX_IA_TRI_FAN) || (ia->topology == GFX_IA_LIST && ia->per != 3))
+      return;
+   const uint8_t *ib = (const uint8_t *)ia->index_host;
+   const uint32_t limit = ia->index_size ? ia->index_bytes / ia->index_size : 0u;
+   auto idx = [&](uint32_t pos) -> uint32_t {
+      const uint32_t i = ia->first + pos;
+      if (!ia->index_size)
+         return i;
+      if (i >= limit)
+         return 0;
+      switch (ia->index_size) {
+      case 1: return ib[i];
+      case 2: { uint16_t v; memcpy(&v, ib + 2u * i, 2); return v; }
+      default: { uint32_t v; memcpy(&v, ib + 4u * i, 4); return v; }
+      }
+   };
+   uint64_t pos = 0, batched = 0;
+   uint32_t batch[32], nb = 0;
+   for (uint32_t p = 0; p < ia->prims; p++) {
+      uint32_t v[3];
+      if (ia->topology == GFX_IA_LIST) {
+         v[0] = idx(3 * p); v[1] = idx(3 * p + 1); v[2] = idx(3 * p + 2);
+      } else if (ia->topology == GFX_IA_TRI_STRIP) {
+         v[0] = idx(p); v[1] = idx(p + 1); v[2] = idx(p + 2);
+      } else {
+         v[0] = idx(0); v[1] = idx(p + 1); v[2] = idx(p + 2);
+      }
+      pos += 3;
+      uint32_t fresh[3], nf = 0;
+      for (uint32_t k = 0; k < 3; k++) {
+         bool seen = false;
+         for (uint32_t j = 0; j < nb && !seen; j++)
+            seen = batch[j] == v[k];
+         for (uint32_t j = 0; j < nf && !seen; j++)
+            seen = fresh[j] == v[k];
+         if (!seen)
+            fresh[nf++] = v[k];
+      }
+      if (nb + nf > 32) {
+         batched += nb;
+         nb = 0;
+         for (uint32_t k = 0; k < 3; k++) {
+            bool seen = false;
+            for (uint32_t j = 0; j < nb && !seen; j++)
+               seen = batch[j] == v[k];
+            if (!seen)
+               batch[nb++] = v[k];
+         }
+      } else {
+         for (uint32_t k = 0; k < nf; k++)
+            batch[nb++] = fresh[k];
+      }
+   }
+   batched += nb;
+   const uint32_t inst = instances ? instances : 1u;
+   tot_pos += pos * inst;
+   tot_batched += batched * inst;
+   tot_draws++;
+   fprintf(stderr, "vortexpipe-ia-reuse: draw prims=%u inst=%u vs_now=%llu vs_batched=%llu"
+           " | total draws=%llu vs_now=%llu vs_batched=%llu (%.2fx)\n",
+           ia->prims, inst, (unsigned long long)(pos * inst), (unsigned long long)(batched * inst),
+           (unsigned long long)tot_draws, (unsigned long long)tot_pos,
+           (unsigned long long)tot_batched, tot_batched ? (double)tot_pos / tot_batched : 0.0);
+}
+
 static uint64_t
 vp_ia_bind(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
            struct vp_raster_pool *pool, const struct vp_ia_params *ia, uint32_t instances,
@@ -515,6 +596,7 @@ vp_ia_bind(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
            gfx_ia_t *rec, ia_arg_t iargs[3], vx_launch_info_t li[3], uint32_t *nli)
 {
    *nli = 0;
+   vp_ia_reuse_stat(ia, instances);
    uint64_t index_dev = 0;
    if (ia->index_size) {
       if (ia->index_user) {
@@ -2070,6 +2152,9 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    vx_buffer_h vsbuf = NULL, tbuf = NULL, fabuf = NULL, ia_user_buf = NULL;
    /* The geometry stage's records and primitive list. */
    vx_buffer_h gsbuf = NULL, plbuf = NULL, scanbuf = NULL, gxbuf = NULL;
+   /* Each front-end pass's pipe_arg_t, where the rasterizer's geometry front
+    * end reads it (VX_DCR_GEOM_ARG). */
+   std::vector<vx_buffer_h> geom_bufs;
    /* Read by the queue, so they live until it drains. */
    gfx_ia_t ia_rec;
    ia_arg_t ia_args[3];
@@ -3259,6 +3344,13 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * — no per-launch round-trip, no module swap. RASTER's device-produced
        * tile + prim buffers feed it; TILE_COUNT is the dense grid count
        * (host-known, no readback). Stencil disabled for gfx-v1 (ALWAYS/KEEP). */
+      /* The rasterizer's geometry front end sets each pass up itself. */
+      const struct vp_screen *geom_vps = (const struct vp_screen *)vp_reg_get(screen);
+      const bool has_geom = geom_vps && geom_vps->has_geom;
+      const bool geom = has_geom && !sw_raster;
+      bool geom_err = false;
+      if (geom && !vs_only)
+         vp_dbg("vortexpipe: raster: the geometry front end sets the draw up");
       std::vector<vx_command_t> cmds;
       auto LAUNCH = [&](const vx_launch_info_t *l) {
          vx_command_t c{}; c.type = VX_COMMAND_LAUNCH; c.data.launch = l;
@@ -3303,6 +3395,14 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
           * whichever earlier draw left it armed. The software merger keeps its
           * depth where the OM's depth registers do not point. */
          DCRW(VX_DCR_OM_EARLYZ_SAFE, (!sw_om && om->earlyz_safe) ? 1u : 0u);
+#ifdef VX_ISA_EXT_GEOM
+         /* Sticky: a draw the SIMT front end sets up disarms the geometry
+          * front end an earlier draw armed. */
+         if (has_geom && !geom) {
+            DCRW(VX_DCR_GEOM_ARG_LO, 0u);
+            DCRW(VX_DCR_GEOM_ARG_HI, 0u);
+         }
+#endif
          }
 
          /* FF OM config — skipped when OM is routed to software (the FS merges via
@@ -3460,6 +3560,38 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * reads -- n a bound when the list's length is on the device at
        * count_addr -- and the fragment launch that shades them. */
       auto PASS = [&](uint32_t base, uint32_t n, uint64_t count_addr) {
+#ifdef VX_ISA_EXT_GEOM
+         if (geom) {
+            /* The pass's pipe_arg_t in device memory, and the rasterizer armed
+             * to set its primitives up from it at the fragment launch's kick:
+             * no setup or binning launch. */
+            kargs.push_back(arg);
+            pipe_arg_t &ka = kargs.back();
+            ka.stage = PIPE_STAGE_SETUP;
+            ka.prim_base = base;
+            ka.num_tris = n;
+            ka.num_tris_addr = count_addr;
+            vx_buffer_h gb = NULL;
+            uint64_t gd = 0;
+            if (vx_buffer_create(dev, sizeof(pipe_arg_t), VX_MEM_READ, &gb) != VX_SUCCESS ||
+                vx_buffer_address(gb, &gd) != VX_SUCCESS ||
+                stage_write(gb, 0, &ka, sizeof(ka)) != VX_SUCCESS) {
+               if (gb)
+                  vx_buffer_release(gb);
+               geom_err = true;
+               return;
+            }
+            geom_bufs.push_back(gb);
+            if (!unit_state) {
+               UNIT_STATE();
+               unit_state = true;
+            }
+            DCRW(VX_DCR_GEOM_ARG_LO, (uint32_t)(gd & 0xffffffffu));
+            DCRW(VX_DCR_GEOM_ARG_HI, (uint32_t)(gd >> 32));
+            LAUNCH(&fli);
+            return;
+         }
+#endif
          if (G == 1) {
             /* A front end of one CTA runs its nine stages as one launch of
              * frontend_k, which hands each stage to the next at a barrier
@@ -4256,6 +4388,11 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          goto done;
       }
 
+      if (geom_err) {
+         mesa_loge("vortexpipe: raster: no device memory for a geometry front-end pass");
+         goto done;
+      }
+
       GUARD();
 
       /* Submit the whole draw as ONE device-orchestrated command: the CP
@@ -4327,6 +4464,8 @@ done:
    if (scanbuf) vx_buffer_release(scanbuf);
    if (gxbuf) vx_buffer_release(gxbuf);
    if (fabuf) vx_buffer_release(fabuf);
+   for (vx_buffer_h b : geom_bufs)
+      vx_buffer_release(b);
    if (ia_user_buf) vx_buffer_release(ia_user_buf);
    if (fs_desc_buf) vx_buffer_release(fs_desc_buf);
    for (vx_buffer_h b : fs_cbuf_bufs)

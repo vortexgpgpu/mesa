@@ -99,6 +99,11 @@ struct vp_screen {
                             * half/packed float, sRGB, snorm and packed 16-bit
                             * formats in the canonical layout (in place). */
    bool     has_zacas;     /* VX_ISA_EXT_ZACAS: compare-and-swap is one AMO. */
+   bool     has_geom;      /* VX_ISA_EXT_GEOM: the rasterizer sets up a pass's
+                            * primitives itself from its pipe_arg_t
+                            * (VX_DCR_GEOM_ARG), in place of the SIMT setup and
+                            * binning launches. VORTEXPIPE_NO_GEOM (set) keeps the
+                            * SIMT front end on such a device. */
    bool     has_int64_atomics; /* every 64-bit integer atomic is one AMO */
    bool     cp_indirect;   /* VX_CAPS_CP_INDIRECT: the command processor reads
                             * launch grids and predicates from device memory. */
