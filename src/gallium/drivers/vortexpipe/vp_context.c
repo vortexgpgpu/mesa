@@ -4781,7 +4781,17 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
       bool aligned = (src_dev & 15u) == 0;
       for (uint32_t l = 0; aligned && l <= last; l++)
          aligned = (src.mip_off[l] & 15u) == 0;
-      if (cls && aligned &&
+      /* A sampler every sample of which takes the software sampler anyway --
+       * seamless linear cube filtering, anisotropy -- reads an 8-bit format
+       * faster from the A8R8G8B8 pack (the 8-bit software path) than in place
+       * (the float path), so a narrow format keeps the pack there. */
+      const bool cube_view = vp->cur_tex_target == PIPE_TEXTURE_CUBE ||
+                             vp->cur_tex_target == PIPE_TEXTURE_CUBE_ARRAY;
+      const bool sw_bound = (cube_view && src.seamless &&
+                             (src.filter == VX_TEX_FILTER_BILINEAR ||
+                              src.min_filter == VX_TEX_FILTER_BILINEAR)) ||
+                            src.aniso > 1u;
+      if (cls && aligned && !(sw_bound && cls == 1u) &&
           !(wide && (src.reduction != VX_TEX_REDUCTION_AVG ||
                      src.wrap_u == VX_TEX_WRAP_BORDER || src.wrap_v == VX_TEX_WRAP_BORDER)) &&
           vp_tex_fmt_layout(&src, last + 1u, util_format_get_blocksize(src_format),
