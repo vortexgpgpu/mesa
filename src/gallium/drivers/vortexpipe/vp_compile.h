@@ -74,6 +74,10 @@ bool vp_xlen_is_64(void);
  * toolchain expands after its divergence passes, which breaks it whenever more
  * than one lane runs it. Set once, when the screen opens the device. */
 void vp_compile_set_zacas(bool zacas);
+/* The TEX unit decodes the extended formats (VX_ISA_EXT_TEX_FMT); without it no
+ * shader emits the wide-format sampling arm. */
+void vp_compile_set_tex_fmt(bool on);
+bool vp_compile_tex_fmt(void);
 
 /* The device runs every 64-bit integer atomic as one AMO: native .D on a
  * 64-bit device, register-pair .D (AMO64) on a 32-bit one. The int64-atomic

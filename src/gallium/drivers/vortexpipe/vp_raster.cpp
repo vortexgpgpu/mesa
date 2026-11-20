@@ -36,6 +36,7 @@
 #include "gfx_frontend_abi.h"    /* pipe_arg_t, setup_vertex_t, PIPE_STAGE_*, SETUP_* */
 #include "rtu_cfg.h"              /* RTU_SCENE_KIND_TRI_LIST */
 #include "gfx_sw_abi.h"          /* gfx_sw_texstate_t — SW sampler descriptor */
+#include "gfx_tex_fmt.h"         /* TEX format extension: format classes, layout rule */
 #include "gfx_tess.h"            /* gfx_tess_patch_t, gfx_tess_draw_t, gfx_tess::process */
 #include "gfx_mesh_abi.h"        /* gfx_mesh_arg_t, gfx_task_arg_t */
 #include "gallivm/lp_bld_jit_types.h"  /* struct lp_jit_buffer (descriptor layout) */
@@ -137,6 +138,47 @@ vp_log2u(uint32_t n)
  * texture's, which only the SW sampler addresses in its tiles. The mip-0 integer dims address any
  * size, power of two or not, on both. Depth formats carry the real VX format so
  * the SW sampler reads and compares raw depth; colour textures stay A8R8G8B8. */
+/* TEX format extension: the class the unit samples a VX format in
+ * (gfx_tex::TEX_FMT_CLASS_*), 0 for a format it does not decode. */
+extern "C" uint32_t
+vp_tex_fmt_class(uint32_t vx_format)
+{
+   return gfx_tex::TexFmtClass(vx_format);
+}
+
+/* TEX format extension: the VX_DCR_TEX_LAYOUT under which the unit's pitch rule
+ * reproduces the row and layer pitches of every level of `tp` below `levels`
+ * (`bytes` per texel, or per 4x4 block when `block`). False when no rule does:
+ * the texture then keeps the software sampler. The candidates are llvmpipe's 2D
+ * rule (4x4-aligned levels, 64-byte rows), its 1D-array rule (4x1) and packed
+ * rows (block formats, whose rows llvmpipe does not pad). */
+extern "C" bool
+vp_tex_fmt_layout(const struct vp_tex_params *tp, uint32_t levels, uint32_t bytes, bool block,
+                  uint32_t *layout)
+{
+   static const uint32_t cand[] = {
+      VX_TEX_LAYOUT_CANONICAL | VX_TEX_LAYOUT_ALIGN_X | VX_TEX_LAYOUT_ALIGN_Y | 6u,
+      VX_TEX_LAYOUT_CANONICAL | VX_TEX_LAYOUT_ALIGN_X | 6u,
+      VX_TEX_LAYOUT_CANONICAL,
+   };
+   if (!bytes || levels == 0 || levels > (uint32_t)VX_TEX_LOD_MAX + 1u)
+      return false;
+   for (uint32_t c = 0; c < sizeof cand / sizeof cand[0]; ++c) {
+      bool ok = true;
+      for (uint32_t l = 0; ok && l < levels; ++l) {
+         uint32_t pitch, rows;
+         gfx_tex::TexLayoutLevelB(cand[c], block, bytes, tp->width, tp->height, l, &pitch, &rows);
+         ok = pitch == tp->row_pitch[l] &&
+              (tp->slice_pitch[l] == 0 || (uint64_t)pitch * rows == tp->slice_pitch[l]);
+      }
+      if (ok) {
+         *layout = cand[c];
+         return true;
+      }
+   }
+   return false;
+}
+
 extern "C" void
 vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev, const struct vp_tex_params *tex)
 {
@@ -164,7 +206,9 @@ vp_texstate_fill(gfx_sw_texstate_t *ts, uint64_t tex_dev, const struct vp_tex_pa
       | (tex->min_filter == VX_TEX_FILTER_BILINEAR ? GFX_SW_TEX_FILTER_MIN_BILINEAR : 0u)
       | (tex->mip_linear ? VX_TEX_FILTER_MIP_LINEAR : 0u)
       | (tex->mip_enable ? GFX_SW_TEX_FILTER_MIP_ENABLE : 0u)
-      | (ts->format > (uint32_t)VX_TEX_FORMAT_FF_MAX ? GFX_SW_TEX_FILTER_EXT_FORMAT : 0u)
+      | (ts->format > (uint32_t)VX_TEX_FORMAT_FF_MAX && !tex->hw_class ? GFX_SW_TEX_FILTER_EXT_FORMAT : 0u)
+      | (tex->hw_class >= gfx_tex::TEX_FMT_CLASS_WIDE2 ? GFX_SW_TEX_FILTER_HW_WIDE : 0u)
+      | (tex->hw_class == gfx_tex::TEX_FMT_CLASS_WIDE4 ? GFX_SW_TEX_FILTER_HW_WIDE4 : 0u)
       | (tex->sparse.bitmap ? GFX_SW_TEX_FILTER_TILED : 0u)
       | (tex->is_3d ? GFX_SW_TEX_FILTER_3D : 0u)
       | (tex->reduction << VX_TEX_FILTER_REDUCTION_SHIFT)
@@ -3328,6 +3372,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
           * path serves, raw depth for the D16/D24/D32F views its compare stage
           * reads. SW-textured draws (sw_tex) skip the FF TEX config -- the FS
           * samples in software from the resident descriptors (argblk[1]). */
+         const struct vp_screen *tf_vps = (const struct vp_screen *)vp_reg_get(screen);
+         const bool tex_fmt = tf_vps && tf_vps->has_tex_fmt;
          for (uint32_t s = 0; s < num_tex && !sw_tex; ++s) {
             const struct vp_tex_params *ts = &tex[s];
             const bool depth = ts->format == VX_TEX_FORMAT_D16 ||
@@ -3335,7 +3381,12 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                                ts->format == VX_TEX_FORMAT_D32F;
             DCRW(VX_DCR_TEX_STAGE,        s);
             DCRW(VX_DCR_TEX_DIM,          (ts->height << 16) | ts->width);
-            DCRW(VX_DCR_TEX_FORMAT,       depth ? ts->format : (uint32_t)VX_TEX_FORMAT_A8R8G8B8);
+            /* The format extension decodes the texture's own format where it
+             * lives (hw_class), at the layout its pitches follow. */
+            DCRW(VX_DCR_TEX_FORMAT,       (depth || ts->hw_class) ? ts->format
+                                                                : (uint32_t)VX_TEX_FORMAT_A8R8G8B8);
+            if (tex_fmt)
+               DCRW(VX_DCR_TEX_LAYOUT,    ts->hw_class ? ts->hw_layout : 0u);
             DCRW(VX_DCR_TEX_FILTER,       ts->filter | (ts->reduction << VX_TEX_FILTER_REDUCTION_SHIFT) |
                                           ((ts->compare_func & ((1u << VX_TEX_FILTER_COMPARE_BITS) - 1u))
                                            << VX_TEX_FILTER_COMPARE_SHIFT));

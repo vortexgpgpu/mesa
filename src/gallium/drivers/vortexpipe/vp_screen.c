@@ -1951,6 +1951,12 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 #else
          vps->has_om_srgb = false;
 #endif
+#ifdef VX_ISA_EXT_TEX_FMT
+         vps->has_tex_fmt = vps->has_tex && (isa & VX_ISA_EXT_TEX_FMT) != 0 &&
+                            !getenv("VORTEXPIPE_NO_TEX_FMT");
+#else
+         vps->has_tex_fmt = false;
+#endif
          uint64_t depth = 1;
          vps->hw_rtu_trace_depth =
             (vx_device_query(vps->dev, VX_CAPS_RTU_TRACE_DEPTH, &depth) == VX_SUCCESS && depth)
@@ -1961,6 +1967,7 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vps->cp_indirect = vx_device_query(vps->dev, VX_CAPS_CP_INDIRECT, &cpi) == VX_SUCCESS
                          && cpi != 0;
          vp_compile_set_zacas(zacas);
+         vp_compile_set_tex_fmt(vps->has_tex_fmt);
          /* 64-bit integer atomics: the .D atomics, native on a 64-bit device and
           * register-pair atomics (AMO64) on a 32-bit one; compare-and-swap is
           * amocas.d either way. */
@@ -1971,9 +1978,9 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
             mesa_logw("vortexpipe: the device has no Zacas; a compare-and-swap run by "
                       "more than one lane is unreliable");
          vp_dbg("vortexpipe: caps: threads=%u, warps=%u, max_block=%u, "
-                "tex=%d, raster=%d, om=%d, om_srgb=%d, rtu=%d, zacas=%d, int64_atomics=%d",
+                "tex=%d, tex_fmt=%d, raster=%d, om=%d, om_srgb=%d, rtu=%d, zacas=%d, int64_atomics=%d",
                 vps->hw_num_threads, vps->hw_num_warps, vps->hw_max_block_size,
-                vps->has_tex, vps->has_raster, vps->has_om, vps->has_om_srgb,
+                vps->has_tex, vps->has_tex_fmt, vps->has_raster, vps->has_om, vps->has_om_srgb,
                 vps->has_rtu, zacas,
                 vps->has_int64_atomics);
       } else {

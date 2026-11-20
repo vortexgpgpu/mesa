@@ -4766,6 +4766,35 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
       if (!src.sparse.bitmap)
          return false;
    }
+   /* The TEX format extension reads the texture where it lives, in its own
+    * format, when the unit decodes that format and its pitch rule reproduces
+    * the texture's: no pack to build or rebuild, and no software sampler for
+    * the block-compressed, half-float, sRGB and snorm formats. A half-float
+    * (wide) format filters by the average only and has no border colour of its
+    * format's precision, so a reduction or border sampler of one stays in
+    * software (hw_class 0 keeps the extended-format bit). */
+   const struct vp_screen *fvps = vp_reg_get(pipe->screen);
+   if (ff && !sparse && !is_buf && res->nr_samples <= 1 && fvps && fvps->has_tex_fmt) {
+      const uint32_t cls = vp_tex_fmt_class(native);
+      const bool wide = cls >= 2u;
+      uint32_t layout = 0;
+      bool aligned = (src_dev & 15u) == 0;
+      for (uint32_t l = 0; aligned && l <= last; l++)
+         aligned = (src.mip_off[l] & 15u) == 0;
+      if (cls && aligned &&
+          !(wide && (src.reduction != VX_TEX_REDUCTION_AVG ||
+                     src.wrap_u == VX_TEX_WRAP_BORDER || src.wrap_v == VX_TEX_WRAP_BORDER)) &&
+          vp_tex_fmt_layout(&src, last + 1u, util_format_get_blocksize(src_format),
+                            util_format_is_compressed(src_format), &layout)) {
+         *tp = src;
+         tp->hw_class = cls;
+         tp->hw_layout = layout;
+         *tex_dev = src_dev;
+         vp_dbg("vortexpipe: TEX samples %s in place (VX format %u, class %u, layout 0x%x)",
+                util_format_name(src_format), native, cls, layout);
+         return true;
+      }
+   }
    /* What the TEX unit reads: A8R8G8B8 colour, and for its compare stage D16 or
     * D32F depth -- a D24 texel converted, as the unit's D32F, and D32F_S8 its
     * depth word. */

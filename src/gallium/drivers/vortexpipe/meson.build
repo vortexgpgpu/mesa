@@ -102,6 +102,7 @@ foreach vp_xlen : [['32', vp_vortex_build], ['64', vp_vortex_build64]]
         vp_vortex_home / 'sw' / 'common' / 'gfx_sw.h',
         vp_vortex_home / 'sw' / 'common' / 'gfx_frag_tex.h',
         vp_vortex_home / 'sw' / 'common' / 'gfx_tex_const.h',
+        vp_vortex_home / 'sw' / 'common' / 'gfx_tex_fmt.h',
         vp_vortex_home / 'sw' / 'common' / 'vx_gfx_abi.h',
         vp_vortex_home / 'sw' / 'kernel' / 'include' / 'vx_intrinsics.h',
         vp_vortex_home / 'sw' / 'kernel' / 'include' / 'vx_spawn2.h',

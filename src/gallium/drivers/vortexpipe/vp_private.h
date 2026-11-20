@@ -95,6 +95,9 @@ struct vp_screen {
                             * walk. */
    bool     has_om_srgb;   /* VX_ISA_EXT_OM_SRGB: the merger blends an SRGB8A8
                             * attachment itself (decode, blend, encode). */
+   bool     has_tex_fmt;   /* VX_ISA_EXT_TEX_FMT: the TEX unit decodes BC1-7,
+                            * half/packed float, sRGB, snorm and packed 16-bit
+                            * formats in the canonical layout (in place). */
    bool     has_zacas;     /* VX_ISA_EXT_ZACAS: compare-and-swap is one AMO. */
    bool     has_int64_atomics; /* every 64-bit integer atomic is one AMO */
    bool     cp_indirect;   /* VX_CAPS_CP_INDIRECT: the command processor reads

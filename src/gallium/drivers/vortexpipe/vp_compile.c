@@ -435,6 +435,21 @@ vp_kernel_stack_need(const char *elf_path, bool is64)
 }
 
 static bool vp_zacas;
+/* The device's TEX unit has the format extension (VX_ISA_EXT_TEX_FMT): shaders
+ * then carry the wide-format arm of every TEX sample. */
+static bool vp_tex_fmt;
+
+void
+vp_compile_set_tex_fmt(bool on)
+{
+   vp_tex_fmt = on;
+}
+
+bool
+vp_compile_tex_fmt(void)
+{
+   return vp_tex_fmt;
+}
 static bool vp_int64_atomics;
 
 void

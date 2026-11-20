@@ -336,6 +336,11 @@ struct vp_tex_params {
     * as vp_null_texstate does a null bindless slot, so every read, size and
     * sample-count query of it answers 0. */
    bool        null_view;
+   /* TEX format extension: the class the TEX unit samples this texture in
+    * (gfx_tex::TEX_FMT_CLASS_*, 0 = not by the extension: the FF set, a pack,
+    * or the software sampler) and the VX_DCR_TEX_LAYOUT reproducing its pitches. */
+   uint32_t    hw_class;
+   uint32_t    hw_layout;
    /* A sparse texture's residency, origin and tiles (gfx_sw_texstate_t::sparse);
     * bitmap 0 for any other. */
    gfx_sparse_t sparse;
@@ -638,6 +643,12 @@ bool vp_raster_clear(vx_device_h dev, struct vp_raster_pool *pool, clear_arg_t *
 bool vp_raster_texel_copy(vx_device_h dev, struct vp_raster_pool *pool,
                           texel_copy_arg_t *arg, const struct vp_span *src,
                           const struct vp_span *dst);
+
+/* TEX format extension (vp_raster.cpp): the class the unit decodes a VX format
+ * in, and the VX_DCR_TEX_LAYOUT that reproduces a texture's pitches. */
+uint32_t vp_tex_fmt_class(uint32_t vx_format);
+bool vp_tex_fmt_layout(const struct vp_tex_params *tp, uint32_t levels, uint32_t bytes, bool block,
+                       uint32_t *layout);
 
 /* Build the TEX unit's packed A8R8G8B8 copy of a texture on the device
  * (tex_pack_k): `ts` describes the source where it lives, `arg` the packed chain
