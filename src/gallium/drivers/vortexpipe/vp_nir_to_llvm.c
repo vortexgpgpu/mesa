@@ -5631,7 +5631,12 @@ emit_tex_gather_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x, LLVMVa
    LLVMBasicBlockRef bb_sw = LLVMAppendBasicBlockInContext(t->ctx, fn, "tg4_sw");
    LLVMBasicBlockRef bb_hw = LLVMAppendBasicBlockInContext(t->ctx, fn, "tg4_hw");
    LLVMBasicBlockRef bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "tg4_merge");
-   LLVMBuildCondBr(t->b, emit_tex_use_sw(t), bb_sw, bb_hw);
+   /* The unit gathers bytes: a wide (half-float) format gathers in software. */
+   LLVMValueRef g_wide = vp_compile_tex_fmt()
+      ? LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, emit_tex_filter_word(t),
+           LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE, false), ""), zero, "tg4_wide")
+      : LLVMConstInt(LLVMInt1TypeInContext(t->ctx), 0, false);
+   LLVMBuildCondBr(t->b, LLVMBuildOr(t->b, emit_tex_use_sw(t), g_wide, ""), bb_sw, bb_hw);
 
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
    emit_tex_gather(t, NULL, x, y, layer);
@@ -6906,6 +6911,92 @@ emit_tex_argb_to_f32_scratch(struct vp_tr *t, LLVMValueRef texel)
    return out;
 }
 
+/* An IEEE half (the low 16 bits of `h`) as f32 bits: its magnitude moved into
+ * an f32's fields and scaled by 2^112, exact for normal and subnormal halves; an
+ * infinity or NaN keeps an all-ones exponent; the sign copies. */
+static LLVMValueRef
+emit_half_to_f32_bits(struct vp_tr *t, LLVMValueRef h)
+{
+   LLVMValueRef mag = LLVMBuildAnd(t->b, h, LLVMConstInt(t->i32, 0x7fff, false), "");
+   LLVMValueRef sh = LLVMBuildShl(t->b, mag, LLVMConstInt(t->i32, 13, false), "");
+   LLVMValueRef f = LLVMBuildFMul(t->b, LLVMBuildBitCast(t->b, sh, t->f32, ""),
+                                  LLVMConstReal(t->f32, 0x1p112), "");
+   LLVMValueRef bits = LLVMBuildBitCast(t->b, f, t->i32, "");
+   LLVMValueRef special = LLVMBuildICmp(t->b, LLVMIntUGE, mag,
+                                        LLVMConstInt(t->i32, 0x7c00, false), "");
+   bits = LLVMBuildSelect(t->b, special,
+      LLVMBuildOr(t->b, sh, LLVMConstInt(t->i32, 0x7f800000u, false), ""), bits, "");
+   LLVMValueRef sign = LLVMBuildShl(t->b,
+      LLVMBuildAnd(t->b, h, LLVMConstInt(t->i32, 0x8000, false), ""),
+      LLVMConstInt(t->i32, 16, false), "");
+   return LLVMBuildOr(t->b, bits, sign, "half_f32");
+}
+
+/* Store the two halves of a wide TEX result into float[4] scratch lanes c, c+1. */
+static void
+emit_tex_halves_to_scratch(struct vp_tr *t, LLVMValueRef out, LLVMValueRef pair, unsigned c)
+{
+   for (unsigned k = 0; k < 2; k++) {
+      LLVMValueRef h = k ? LLVMBuildLShr(t->b, pair, LLVMConstInt(t->i32, 16, false), "") : pair;
+      LLVMValueRef f = LLVMBuildBitCast(t->b, emit_half_to_f32_bits(t, h), t->f32, "");
+      LLVMValueRef idx[2] = { LLVMConstInt(t->i32, 0, false), LLVMConstInt(t->i32, c + k, false) };
+      LLVMBuildStore(t->b, f, LLVMBuildGEP2(t->b, LLVMArrayType(t->f32, 4), out, idx, 2, ""));
+   }
+}
+
+/* A TEX-unit sample into the float[4] scratch slot. An A8R8G8B8 texel -- the FF
+ * formats and the format extension's narrow ones -- expands as it always has. A
+ * wide format (GFX_SW_TEX_FILTER_HW_WIDE) returns two IEEE halves per op: R,G,
+ * then B,A from a second op with VX_TEX_ARG_PAIR when the format has them
+ * (HW_WIDE4), else (0, 1). The branches are on uniform descriptor bits. Every
+ * HW sampling arm goes through here, so a composition of HW probes (an
+ * anisotropic footprint) inherits every format the unit decodes. */
+static LLVMValueRef
+emit_tex_hw_f32(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op)
+{
+   /* A unit without the format extension never sees a wide format. */
+   if (!vp_compile_tex_fmt())
+      return emit_tex_argb_to_f32_scratch(t, emit_tex_hw(t, u, v, op));
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef fw = emit_tex_filter_word(t);
+   LLVMValueRef wide = LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, fw,
+      LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE, false), ""), zero, "hw_wide");
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_n = LLVMAppendBasicBlockInContext(t->ctx, fn, "texhw_argb");
+   LLVMBasicBlockRef bb_w = LLVMAppendBasicBlockInContext(t->ctx, fn, "texhw_wide");
+   LLVMBasicBlockRef bb_w4 = LLVMAppendBasicBlockInContext(t->ctx, fn, "texhw_wide4");
+   LLVMBasicBlockRef bb_w2 = LLVMAppendBasicBlockInContext(t->ctx, fn, "texhw_wide2");
+   LLVMBasicBlockRef bb_m = LLVMAppendBasicBlockInContext(t->ctx, fn, "texhw_done");
+   LLVMBuildCondBr(t->b, wide, bb_w, bb_n);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_n);
+   emit_tex_argb_to_f32_scratch(t, emit_tex_hw(t, u, v, op));
+   LLVMBuildBr(t->b, bb_m);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_w);
+   LLVMValueRef out = tex_f32_scratch(t);
+   emit_tex_halves_to_scratch(t, out, emit_tex_hw(t, u, v, op), 0);
+   LLVMValueRef wide4 = LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, fw,
+      LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE4, false), ""), zero, "hw_wide4");
+   LLVMBuildCondBr(t->b, wide4, bb_w4, bb_w2);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_w4);
+   emit_tex_halves_to_scratch(t, out, emit_tex_hw(t, u, v, LLVMBuildOr(t->b, op,
+      LLVMConstInt(t->i32, 1u << VX_TEX_ARG_PAIR, false), "")), 2);
+   LLVMBuildBr(t->b, bb_m);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_w2);
+   for (unsigned c = 2; c < 4; c++) {
+      LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, c, false) };
+      LLVMBuildStore(t->b, LLVMConstReal(t->f32, c == 3 ? 1.0 : 0.0),
+                     LLVMBuildGEP2(t->b, LLVMArrayType(t->f32, 4), out, idx, 2, ""));
+   }
+   LLVMBuildBr(t->b, bb_m);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_m);
+   return tex_f32_scratch(t);
+}
+
 /* The software arm of a 2D sampling op, in the four-lane carrier: textureLod
  * samples the explicit lambda, textureBias adds its bias to the quad-gradient
  * LOD, and plain texture() takes the gradient alone. */
@@ -7366,7 +7457,7 @@ emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMVal
    emit_cube_face_fx(t, sc, tc, rc, &u, &v, &face);
    LLVMValueRef layer = LLVMBuildAdd(t->b,
       LLVMBuildMul(t->b, cube, LLVMConstInt(t->i32, 6, false), ""), face, "cube_layer");
-   emit_tex_argb_to_f32_scratch(t, emit_tex_hw(t, u, v, emit_tex_hw_op(t, lod, filter, layer)));
+   emit_tex_hw_f32(t, u, v, emit_tex_hw_op(t, lod, filter, layer));
    LLVMBuildBr(t->b, bb_mg);
    LLVMPositionBuilderAtEnd(t->b, bb_mg);
    emit_tex_unpack_f32(t, tex, tex_f32_scratch(t));
@@ -7775,10 +7866,10 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
        * coordinate (see the 2D arm). */
       LLVMValueRef uh = uf, vh = vf;
       emit_tex_offset_uv(t, off_x, off_y, &uh, &vh);
-      emit_tex_argb_to_f32_scratch(t, emit_tex_hw(t,
+      emit_tex_hw_f32(t,
          (off_x || off_y) ? emit_tex_coord_fx(t, uh, 0) : ux,
          (off_x || off_y) ? emit_tex_coord_fx(t, vh, 1) : vx,
-         emit_tex_hw_op(t, r_lod, r_filter, hw_layer)));
+         emit_tex_hw_op(t, r_lod, r_filter, hw_layer));
       LLVMBuildBr(t->b, bb_mg);
       LLVMPositionBuilderAtEnd(t->b, bb_mg);
       emit_tex_unpack_f32(t, tex, tex_f32_scratch(t));
@@ -8042,8 +8133,7 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
    LLVMBuildBr(t->b, bb_mg);
 
    LLVMPositionBuilderAtEnd(t->b, bb_hw);
-   emit_tex_argb_to_f32_scratch(t, emit_tex_hw(t, ux_hw, vx_hw,
-      emit_tex_hw_op(t, h_lod, h_filter, NULL)));
+   emit_tex_hw_f32(t, ux_hw, vx_hw, emit_tex_hw_op(t, h_lod, h_filter, NULL));
    LLVMBuildBr(t->b, bb_mg);
 
    /* Both arms filled the one scratch slot, so there is nothing to merge: the slot
