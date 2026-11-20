@@ -2793,6 +2793,10 @@ emit_deref(struct vp_tr *t, nir_deref_instr *d)
 
 static void emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in);
 static void emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in);
+static void emit_image_access(struct vp_tr *t, nir_intrinsic_instr *in, bool store,
+                              bool sparse, enum pipe_format fmt);
+static bool img_may_take_view_format(nir_intrinsic_instr *in, bool store, bool sparse,
+                                     enum pipe_format fmt);
 static LLVMValueRef emit_image_texel_off(struct vp_tr *t, nir_intrinsic_instr *in,
                                          LLVMValueRef desc, unsigned bpp,
                                          LLVMValueRef coords[3], LLVMValueRef *resident,
@@ -4572,247 +4576,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
             emit_image_load_typeless(t, in);
          break;
       }
-      /* Storage layouts by class: verbatim 32-bit lanes (RAW32: R/RG/RGBA x
-       * FLOAT/UINT/SINT, raw bits copied), one 16-bit half (F16), single 32-bit
-       * packed words (UNORM8; R10G10B10A2 UNORM/UINT; R11G11B10 float), and one
-       * 8- or 16-bit element per channel (ELEM). Only the format's own channels
-       * are touched. */
-      unsigned bpp, nchan;
-      enum { IMG_RAW32, IMG_UNORM8, IMG_F16, IMG_RGB10A2_UNORM,
-             IMG_RGB10A2_UINT, IMG_RG11B10F, IMG_ELEM } cls;
-      /* IMG_ELEM: one element per channel, `esz` bytes each, of kind `ek`. */
-      enum { EK_F16, EK_UNORM, EK_SNORM, EK_UINT, EK_SINT } ek = EK_UINT;
-      unsigned esz = 0;
-      bool is_float;
-#define IMG_ELEM_FMT(pf, n, sz, kind, flt) \
-      case pf: nchan = n; esz = sz; ek = kind; bpp = (n) * (sz); cls = IMG_ELEM; \
-               is_float = flt; break;
-      switch (fmt) {
-      IMG_ELEM_FMT(PIPE_FORMAT_R16G16_FLOAT,       2, 2, EK_F16,   true)
-      IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_FLOAT, 4, 2, EK_F16,   true)
-      IMG_ELEM_FMT(PIPE_FORMAT_R16_UNORM,          1, 2, EK_UNORM, true)
-      IMG_ELEM_FMT(PIPE_FORMAT_R16G16_UNORM,       2, 2, EK_UNORM, true)
-      IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_UNORM, 4, 2, EK_UNORM, true)
-      IMG_ELEM_FMT(PIPE_FORMAT_R16_SNORM,          1, 2, EK_SNORM, true)
-      IMG_ELEM_FMT(PIPE_FORMAT_R16G16_SNORM,       2, 2, EK_SNORM, true)
-      IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_SNORM, 4, 2, EK_SNORM, true)
-      IMG_ELEM_FMT(PIPE_FORMAT_R16_UINT,           1, 2, EK_UINT,  false)
-      IMG_ELEM_FMT(PIPE_FORMAT_R16G16_UINT,        2, 2, EK_UINT,  false)
-      IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_UINT,  4, 2, EK_UINT,  false)
-      IMG_ELEM_FMT(PIPE_FORMAT_R16_SINT,           1, 2, EK_SINT,  false)
-      IMG_ELEM_FMT(PIPE_FORMAT_R16G16_SINT,        2, 2, EK_SINT,  false)
-      IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_SINT,  4, 2, EK_SINT,  false)
-      IMG_ELEM_FMT(PIPE_FORMAT_R8_UNORM,           1, 1, EK_UNORM, true)
-      IMG_ELEM_FMT(PIPE_FORMAT_R8G8_UNORM,         2, 1, EK_UNORM, true)
-      IMG_ELEM_FMT(PIPE_FORMAT_R8_SNORM,           1, 1, EK_SNORM, true)
-      IMG_ELEM_FMT(PIPE_FORMAT_R8G8_SNORM,         2, 1, EK_SNORM, true)
-      IMG_ELEM_FMT(PIPE_FORMAT_R8G8B8A8_SNORM,     4, 1, EK_SNORM, true)
-      IMG_ELEM_FMT(PIPE_FORMAT_R8_UINT,            1, 1, EK_UINT,  false)
-      IMG_ELEM_FMT(PIPE_FORMAT_R8G8_UINT,          2, 1, EK_UINT,  false)
-      IMG_ELEM_FMT(PIPE_FORMAT_R8G8B8A8_UINT,      4, 1, EK_UINT,  false)
-      IMG_ELEM_FMT(PIPE_FORMAT_R8_SINT,            1, 1, EK_SINT,  false)
-      IMG_ELEM_FMT(PIPE_FORMAT_R8G8_SINT,          2, 1, EK_SINT,  false)
-      IMG_ELEM_FMT(PIPE_FORMAT_R8G8B8A8_SINT,      4, 1, EK_SINT,  false)
-#undef IMG_ELEM_FMT
-      case PIPE_FORMAT_R32G32B32A32_FLOAT: bpp=16; nchan=4; cls=IMG_RAW32; is_float=true;  break;
-      case PIPE_FORMAT_R32G32B32A32_UINT:
-      case PIPE_FORMAT_R32G32B32A32_SINT:  bpp=16; nchan=4; cls=IMG_RAW32; is_float=false; break;
-      case PIPE_FORMAT_R32G32_FLOAT:       bpp=8;  nchan=2; cls=IMG_RAW32; is_float=true;  break;
-      case PIPE_FORMAT_R32G32_UINT:
-      case PIPE_FORMAT_R32G32_SINT:        bpp=8;  nchan=2; cls=IMG_RAW32; is_float=false; break;
-      case PIPE_FORMAT_R32_FLOAT:          bpp=4;  nchan=1; cls=IMG_RAW32; is_float=true;  break;
-      case PIPE_FORMAT_R32_UINT:
-      case PIPE_FORMAT_R32_SINT:           bpp=4;  nchan=1; cls=IMG_RAW32; is_float=false; break;
-      case PIPE_FORMAT_R8G8B8A8_UNORM:     bpp=4;  nchan=4; cls=IMG_UNORM8;        is_float=true;  break;
-      case PIPE_FORMAT_R16_FLOAT:          bpp=2;  nchan=1; cls=IMG_F16;           is_float=true;  break;
-      case PIPE_FORMAT_R10G10B10A2_UNORM:  bpp=4;  nchan=4; cls=IMG_RGB10A2_UNORM; is_float=true;  break;
-      case PIPE_FORMAT_R10G10B10A2_UINT:   bpp=4;  nchan=4; cls=IMG_RGB10A2_UINT;  is_float=false; break;
-      case PIPE_FORMAT_R11G11B10_FLOAT:    bpp=4;  nchan=3; cls=IMG_RG11B10F;      is_float=true;  break;
-      default:
-         mesa_logw("vortexpipe: image %s: unsupported format %d",
-                   store ? "store" : "load", fmt);
-         VP_FAIL(t);
-         break;
-      }
-      if (!t->ok) break;
-      /* Field bit-offset and (for the two non-RAW packed classes) the per-channel
-       * width, indexed by component. RGB10A2: R,G,B are 10-bit, A is 2-bit at
-       * bit 30. R11G11B10: R,G are 11-bit at 0/11, B is 10-bit at 22. */
-      const unsigned f_off[4]   = { 0, 10, 20, 30 };  /* RGB10A2 field offsets */
-      const unsigned f_ubits[4] = { 10, 10, 10, 2 };  /* RGB10A2 field widths  */
-      const unsigned uf_off[3]  = { 0, 11, 22 };      /* R11G11B10 field offsets */
-      const unsigned uf_mant[3] = { 6, 6, 5 };        /* R11G11B10 mantissa bits */
-      LLVMValueRef desc = intr_src(t, in, 0);
-      LLVMValueRef base = emit_desc_base(t, in, desc, store, "imgbase");
-      LLVMValueRef null = emit_image_null(t, in, base);
-      LLVMValueRef skip = emit_image_skip(t, in, desc, null);
-      LLVMValueRef resident = NULL;
-      LLVMValueRef addr = LLVMBuildAdd(t->b, base,
-         emit_image_texel_off(t, in, desc, bpp, NULL, sparse ? &resident : NULL, skip), "");
-      addr = emit_image_skip_addr(t, skip, addr, store);
-      if (sparse)
-         addr = emit_image_load_addr(t, addr, resident);
-      LLVMTypeRef i16 = LLVMInt16TypeInContext(t->ctx);
-      LLVMTypeRef half = LLVMHalfTypeInContext(t->ctx);
-      const bool sint = store &&
-         nir_alu_type_get_base_type(nir_intrinsic_src_type(in)) == nir_type_int;
-      if (store) {
-         addr = emit_store_addr(t, addr);
-         const unsigned sbits = nir_src_bit_size(in->src[3]);
-#define IMG_SRC(c) img_lane_in(t, ssa_get(t, in->src[3].ssa->index, c), sbits, is_float, sint)
-         if (cls == IMG_RAW32) {
-            for (unsigned c = 0; c < nchan; c++) {
-               if (!ssa_get(t, in->src[3].ssa->index, c)) continue;
-               LLVMValueRef v = IMG_SRC(c);
-               LLVMValueRef a = LLVMBuildAdd(t->b, addr,
-                  LLVMConstInt(t->i64, c * 4u, false), "");
-               LLVMBuildStore(t->b, v, LLVMBuildIntToPtr(t->b, a, t->ptr, ""));
-            }
-         } else if (cls == IMG_ELEM) {
-            LLVMTypeRef et = LLVMIntTypeInContext(t->ctx, esz * 8u);
-            for (unsigned c = 0; c < nchan; c++) {
-               if (!ssa_get(t, in->src[3].ssa->index, c)) continue;
-               LLVMValueRef v = IMG_SRC(c);
-               LLVMValueRef e;
-               switch (ek) {
-               case EK_F16:
-                  e = LLVMBuildBitCast(t->b,
-                     LLVMBuildFPTrunc(t->b, LLVMBuildBitCast(t->b, v, t->f32, ""), half, ""),
-                     i16, "");
-                  break;
-               case EK_UNORM:
-                  e = LLVMBuildTrunc(t->b, f32bits_to_unorm(t, v, esz * 8u), et, "");
-                  break;
-               case EK_SNORM:
-                  e = LLVMBuildTrunc(t->b, f32bits_to_snorm(t, v, esz * 8u), et, "");
-                  break;
-               default:
-                  /* an integer out of the field's range saturates */
-                  e = LLVMBuildTrunc(t->b, img_int_sat(t, v, esz * 8u, ek == EK_SINT), et, "");
-                  break;
-               }
-               LLVMValueRef a = LLVMBuildAdd(t->b, addr,
-                  LLVMConstInt(t->i64, c * esz, false), "");
-               LLVMBuildStore(t->b, e, LLVMBuildIntToPtr(t->b, a, t->ptr, ""));
-            }
-         } else if (cls == IMG_F16) {
-            /* one 16-bit half (relay through the same fptrunc as from_float) */
-            LLVMValueRef v = IMG_SRC(0);
-            LLVMValueRef h = LLVMBuildBitCast(t->b,
-               LLVMBuildFPTrunc(t->b, LLVMBuildBitCast(t->b, v, t->f32, ""), half, ""),
-               i16, "");
-            LLVMBuildStore(t->b, h, LLVMBuildIntToPtr(t->b, addr, t->ptr, ""));
-         } else {
-            /* single 32-bit packed word: UNORM8, R10G10B10A2 (UNORM/UINT), R11G11B10F */
-            LLVMValueRef packed = LLVMConstInt(t->i32, 0, false);
-            for (unsigned c = 0; c < nchan; c++) {
-               if (!ssa_get(t, in->src[3].ssa->index, c)) continue;
-               LLVMValueRef v = IMG_SRC(c);
-               LLVMValueRef fld;
-               unsigned off;
-               switch (cls) {
-               case IMG_UNORM8:
-                  fld = f32bits_to_unorm(t, v, 8);  off = c * 8u; break;
-               case IMG_RGB10A2_UNORM:
-                  fld = f32bits_to_unorm(t, v, f_ubits[c]); off = f_off[c]; break;
-               case IMG_RGB10A2_UINT:
-                  fld = img_int_sat(t, v, f_ubits[c], false);
-                  off = f_off[c]; break;
-               default: /* IMG_RG11B10F */
-                  fld = f32bits_to_ufloat(t, v, uf_mant[c]); off = uf_off[c]; break;
-               }
-               packed = LLVMBuildOr(t->b, packed,
-                  LLVMBuildShl(t->b, fld, LLVMConstInt(t->i32, off, false), ""), "");
-            }
-            LLVMBuildStore(t->b, packed, LLVMBuildIntToPtr(t->b, addr, t->ptr, ""));
-         }
-#undef IMG_SRC
-      } else {
-         /* Image loads always yield a vec4; channels the format lacks read back
-          * as 0 (G,B) and 1 (A) per Vulkan storage-image semantics. */
-         const unsigned ncomp = in->def.num_components - (sparse ? 1u : 0u);
-         LLVMValueRef word = NULL;
-         if (cls == IMG_UNORM8 || cls == IMG_RGB10A2_UNORM ||
-             cls == IMG_RGB10A2_UINT || cls == IMG_RG11B10F)
-            word = LLVMBuildLoad2(t->b, t->i32,
-               LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), "img");
-         LLVMTypeRef lt = t->i32;
-         unsigned one = is_float ? 0x3f800000u : 1u;
-         for (unsigned c = 0; c < ncomp; c++) {
-            LLVMValueRef val;
-            if (c >= nchan) {
-               val = LLVMConstInt(lt, (c == 3) ? one : 0u, false);
-               /* A null descriptor reads 0 in every channel, alpha included. */
-               if (c == 3 && null)
-                  val = LLVMBuildSelect(t->b, null, LLVMConstInt(lt, 0, false), val, "");
-            } else switch (cls) {
-            case IMG_RAW32: {
-               LLVMValueRef a = LLVMBuildAdd(t->b, addr,
-                  LLVMConstInt(t->i64, c * 4u, false), "");
-               val = LLVMBuildLoad2(t->b, lt,
-                  LLVMBuildIntToPtr(t->b, a, t->ptr, ""), "img");
-               break;
-            }
-            case IMG_ELEM: {
-               LLVMTypeRef et = LLVMIntTypeInContext(t->ctx, esz * 8u);
-               LLVMValueRef a = LLVMBuildAdd(t->b, addr,
-                  LLVMConstInt(t->i64, c * esz, false), "");
-               LLVMValueRef e = LLVMBuildLoad2(t->b, et,
-                  LLVMBuildIntToPtr(t->b, a, t->ptr, ""), "img");
-               switch (ek) {
-               case EK_F16:
-                  val = LLVMBuildBitCast(t->b,
-                     LLVMBuildFPExt(t->b, LLVMBuildBitCast(t->b, e, half, ""), t->f32, ""),
-                     t->i32, "");
-                  break;
-               case EK_UNORM:
-                  val = unorm_to_f32bits(t, LLVMBuildZExt(t->b, e, t->i32, ""), esz * 8u);
-                  break;
-               case EK_SNORM:
-                  val = snorm_to_f32bits(t, LLVMBuildZExt(t->b, e, t->i32, ""), esz * 8u);
-                  break;
-               case EK_SINT:
-                  val = LLVMBuildSExt(t->b, e, t->i32, "");
-                  break;
-               default:
-                  val = LLVMBuildZExt(t->b, e, t->i32, "");
-                  break;
-               }
-               break;
-            }
-            case IMG_F16: {
-               LLVMValueRef h = LLVMBuildLoad2(t->b, i16,
-                  LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), "img");
-               val = LLVMBuildBitCast(t->b,
-                  LLVMBuildFPExt(t->b, LLVMBuildBitCast(t->b, h, half, ""), t->f32, ""),
-                  t->i32, "");
-               break;
-            }
-            case IMG_UNORM8:
-               val = unorm_to_f32bits(t,
-                  LLVMBuildLShr(t->b, word, LLVMConstInt(t->i32, c * 8u, false), ""), 8);
-               break;
-            case IMG_RGB10A2_UNORM:
-               val = unorm_to_f32bits(t,
-                  LLVMBuildLShr(t->b, word, LLVMConstInt(t->i32, f_off[c], false), ""),
-                  f_ubits[c]);
-               break;
-            case IMG_RGB10A2_UINT:
-               val = LLVMBuildAnd(t->b,
-                  LLVMBuildLShr(t->b, word, LLVMConstInt(t->i32, f_off[c], false), ""),
-                  LLVMConstInt(t->i32, (1u << f_ubits[c]) - 1u, false), "");
-               break;
-            default: /* IMG_RG11B10F */
-               val = ufloat_to_f32bits(t,
-                  LLVMBuildLShr(t->b, word, LLVMConstInt(t->i32, uf_off[c], false), ""),
-                  uf_mant[c]);
-               break;
-            }
-            ssa_set(t, in->def.index, c, img_lane_out(t, val, in->def.bit_size, is_float));
-         }
-         if (sparse)
-            emit_image_residency(t, in, resident);
-      }
+      emit_image_access(t, in, store, sparse, fmt);
       break;
    }
    case nir_intrinsic_image_atomic:
@@ -14004,8 +13768,9 @@ vp_nir_indexed_image_cbufs(struct nir_shader *nir)
 }
 
 /* Does the shader call into the gfx_sw ABI: a texture sample, a load from or
- * store to an image whose format it does not know (gfx_image_load_sw,
- * gfx_image_store_sw), or early fragment tests (gfx_ds_early_sw)? */
+ * store to an image whose format it does not know, or whose view may have
+ * another format than it declares (gfx_image_load_sw, gfx_image_store_sw), or
+ * early fragment tests (gfx_ds_early_sw)? */
 bool
 vp_nir_uses_sw_abi(struct nir_shader *nir)
 {
@@ -14019,12 +13784,15 @@ vp_nir_uses_sw_abi(struct nir_shader *nir)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-            if ((in->intrinsic == nir_intrinsic_image_load ||
-                 in->intrinsic == nir_intrinsic_bindless_image_load ||
-                 img_is_sparse_load(in) ||
-                 in->intrinsic == nir_intrinsic_image_store ||
-                 in->intrinsic == nir_intrinsic_bindless_image_store) &&
-                nir_intrinsic_format(in) == PIPE_FORMAT_NONE)
+            const bool store = in->intrinsic == nir_intrinsic_image_store ||
+                               in->intrinsic == nir_intrinsic_bindless_image_store;
+            if (!(in->intrinsic == nir_intrinsic_image_load ||
+                  in->intrinsic == nir_intrinsic_bindless_image_load ||
+                  img_is_sparse_load(in) || store))
+               continue;
+            const enum pipe_format fmt = nir_intrinsic_format(in);
+            if (fmt == PIPE_FORMAT_NONE ||
+                img_may_take_view_format(in, store, img_is_sparse_load(in), fmt))
                return true;
          }
       }
@@ -14232,3 +14000,335 @@ vp_nir_to_llvm_tes(struct nir_shader *nir, char **out_ir, struct vp_tes_info *in
    return vp_nir_to_llvm_impl(nir, out_ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
                               0, NULL, false, NULL, NULL, info, NULL, 0);
 }
+
+
+/* A storage-image load or store through a format the shader declares: texels
+ * addressed and encoded at that format's size and layout. emit_image_access
+ * calls it when the view has the same format. */
+static void
+emit_image_typed(struct vp_tr *t, nir_intrinsic_instr *in, bool store, bool sparse,
+                 enum pipe_format fmt)
+{
+   /* Storage layouts by class: verbatim 32-bit lanes (RAW32: R/RG/RGBA x
+    * FLOAT/UINT/SINT, raw bits copied), one 16-bit half (F16), single 32-bit
+    * packed words (UNORM8; R10G10B10A2 UNORM/UINT; R11G11B10 float), and one
+    * 8- or 16-bit element per channel (ELEM). Only the format's own channels
+    * are touched. */
+   unsigned bpp, nchan;
+   enum { IMG_RAW32, IMG_UNORM8, IMG_F16, IMG_RGB10A2_UNORM,
+          IMG_RGB10A2_UINT, IMG_RG11B10F, IMG_ELEM } cls;
+   /* IMG_ELEM: one element per channel, `esz` bytes each, of kind `ek`. */
+   enum { EK_F16, EK_UNORM, EK_SNORM, EK_UINT, EK_SINT } ek = EK_UINT;
+   unsigned esz = 0;
+   bool is_float;
+#define IMG_ELEM_FMT(pf, n, sz, kind, flt) \
+   case pf: nchan = n; esz = sz; ek = kind; bpp = (n) * (sz); cls = IMG_ELEM; \
+            is_float = flt; break;
+   switch (fmt) {
+   IMG_ELEM_FMT(PIPE_FORMAT_R16G16_FLOAT,       2, 2, EK_F16,   true)
+   IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_FLOAT, 4, 2, EK_F16,   true)
+   IMG_ELEM_FMT(PIPE_FORMAT_R16_UNORM,          1, 2, EK_UNORM, true)
+   IMG_ELEM_FMT(PIPE_FORMAT_R16G16_UNORM,       2, 2, EK_UNORM, true)
+   IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_UNORM, 4, 2, EK_UNORM, true)
+   IMG_ELEM_FMT(PIPE_FORMAT_R16_SNORM,          1, 2, EK_SNORM, true)
+   IMG_ELEM_FMT(PIPE_FORMAT_R16G16_SNORM,       2, 2, EK_SNORM, true)
+   IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_SNORM, 4, 2, EK_SNORM, true)
+   IMG_ELEM_FMT(PIPE_FORMAT_R16_UINT,           1, 2, EK_UINT,  false)
+   IMG_ELEM_FMT(PIPE_FORMAT_R16G16_UINT,        2, 2, EK_UINT,  false)
+   IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_UINT,  4, 2, EK_UINT,  false)
+   IMG_ELEM_FMT(PIPE_FORMAT_R16_SINT,           1, 2, EK_SINT,  false)
+   IMG_ELEM_FMT(PIPE_FORMAT_R16G16_SINT,        2, 2, EK_SINT,  false)
+   IMG_ELEM_FMT(PIPE_FORMAT_R16G16B16A16_SINT,  4, 2, EK_SINT,  false)
+   IMG_ELEM_FMT(PIPE_FORMAT_R8_UNORM,           1, 1, EK_UNORM, true)
+   IMG_ELEM_FMT(PIPE_FORMAT_R8G8_UNORM,         2, 1, EK_UNORM, true)
+   IMG_ELEM_FMT(PIPE_FORMAT_R8_SNORM,           1, 1, EK_SNORM, true)
+   IMG_ELEM_FMT(PIPE_FORMAT_R8G8_SNORM,         2, 1, EK_SNORM, true)
+   IMG_ELEM_FMT(PIPE_FORMAT_R8G8B8A8_SNORM,     4, 1, EK_SNORM, true)
+   IMG_ELEM_FMT(PIPE_FORMAT_R8_UINT,            1, 1, EK_UINT,  false)
+   IMG_ELEM_FMT(PIPE_FORMAT_R8G8_UINT,          2, 1, EK_UINT,  false)
+   IMG_ELEM_FMT(PIPE_FORMAT_R8G8B8A8_UINT,      4, 1, EK_UINT,  false)
+   IMG_ELEM_FMT(PIPE_FORMAT_R8_SINT,            1, 1, EK_SINT,  false)
+   IMG_ELEM_FMT(PIPE_FORMAT_R8G8_SINT,          2, 1, EK_SINT,  false)
+   IMG_ELEM_FMT(PIPE_FORMAT_R8G8B8A8_SINT,      4, 1, EK_SINT,  false)
+#undef IMG_ELEM_FMT
+   case PIPE_FORMAT_R32G32B32A32_FLOAT: bpp=16; nchan=4; cls=IMG_RAW32; is_float=true;  break;
+   case PIPE_FORMAT_R32G32B32A32_UINT:
+   case PIPE_FORMAT_R32G32B32A32_SINT:  bpp=16; nchan=4; cls=IMG_RAW32; is_float=false; break;
+   case PIPE_FORMAT_R32G32_FLOAT:       bpp=8;  nchan=2; cls=IMG_RAW32; is_float=true;  break;
+   case PIPE_FORMAT_R32G32_UINT:
+   case PIPE_FORMAT_R32G32_SINT:        bpp=8;  nchan=2; cls=IMG_RAW32; is_float=false; break;
+   case PIPE_FORMAT_R32_FLOAT:          bpp=4;  nchan=1; cls=IMG_RAW32; is_float=true;  break;
+   case PIPE_FORMAT_R32_UINT:
+   case PIPE_FORMAT_R32_SINT:           bpp=4;  nchan=1; cls=IMG_RAW32; is_float=false; break;
+   case PIPE_FORMAT_R8G8B8A8_UNORM:     bpp=4;  nchan=4; cls=IMG_UNORM8;        is_float=true;  break;
+   case PIPE_FORMAT_R16_FLOAT:          bpp=2;  nchan=1; cls=IMG_F16;           is_float=true;  break;
+   case PIPE_FORMAT_R10G10B10A2_UNORM:  bpp=4;  nchan=4; cls=IMG_RGB10A2_UNORM; is_float=true;  break;
+   case PIPE_FORMAT_R10G10B10A2_UINT:   bpp=4;  nchan=4; cls=IMG_RGB10A2_UINT;  is_float=false; break;
+   case PIPE_FORMAT_R11G11B10_FLOAT:    bpp=4;  nchan=3; cls=IMG_RG11B10F;      is_float=true;  break;
+   default:
+      mesa_logw("vortexpipe: image %s: unsupported format %d",
+                store ? "store" : "load", fmt);
+      VP_FAIL(t);
+      break;
+   }
+   if (!t->ok) return;
+   /* Field bit-offset and (for the two non-RAW packed classes) the per-channel
+    * width, indexed by component. RGB10A2: R,G,B are 10-bit, A is 2-bit at
+    * bit 30. R11G11B10: R,G are 11-bit at 0/11, B is 10-bit at 22. */
+   const unsigned f_off[4]   = { 0, 10, 20, 30 };  /* RGB10A2 field offsets */
+   const unsigned f_ubits[4] = { 10, 10, 10, 2 };  /* RGB10A2 field widths  */
+   const unsigned uf_off[3]  = { 0, 11, 22 };      /* R11G11B10 field offsets */
+   const unsigned uf_mant[3] = { 6, 6, 5 };        /* R11G11B10 mantissa bits */
+   LLVMValueRef desc = intr_src(t, in, 0);
+   LLVMValueRef base = emit_desc_base(t, in, desc, store, "imgbase");
+   LLVMValueRef null = emit_image_null(t, in, base);
+   LLVMValueRef skip = emit_image_skip(t, in, desc, null);
+   LLVMValueRef resident = NULL;
+   LLVMValueRef addr = LLVMBuildAdd(t->b, base,
+      emit_image_texel_off(t, in, desc, bpp, NULL, sparse ? &resident : NULL, skip), "");
+   addr = emit_image_skip_addr(t, skip, addr, store);
+   if (sparse)
+      addr = emit_image_load_addr(t, addr, resident);
+   LLVMTypeRef i16 = LLVMInt16TypeInContext(t->ctx);
+   LLVMTypeRef half = LLVMHalfTypeInContext(t->ctx);
+   const bool sint = store &&
+      nir_alu_type_get_base_type(nir_intrinsic_src_type(in)) == nir_type_int;
+   if (store) {
+      addr = emit_store_addr(t, addr);
+      const unsigned sbits = nir_src_bit_size(in->src[3]);
+#define IMG_SRC(c) img_lane_in(t, ssa_get(t, in->src[3].ssa->index, c), sbits, is_float, sint)
+      if (cls == IMG_RAW32) {
+         for (unsigned c = 0; c < nchan; c++) {
+            if (!ssa_get(t, in->src[3].ssa->index, c)) continue;
+            LLVMValueRef v = IMG_SRC(c);
+            LLVMValueRef a = LLVMBuildAdd(t->b, addr,
+               LLVMConstInt(t->i64, c * 4u, false), "");
+            LLVMBuildStore(t->b, v, LLVMBuildIntToPtr(t->b, a, t->ptr, ""));
+         }
+      } else if (cls == IMG_ELEM) {
+         LLVMTypeRef et = LLVMIntTypeInContext(t->ctx, esz * 8u);
+         for (unsigned c = 0; c < nchan; c++) {
+            if (!ssa_get(t, in->src[3].ssa->index, c)) continue;
+            LLVMValueRef v = IMG_SRC(c);
+            LLVMValueRef e;
+            switch (ek) {
+            case EK_F16:
+               e = LLVMBuildBitCast(t->b,
+                  LLVMBuildFPTrunc(t->b, LLVMBuildBitCast(t->b, v, t->f32, ""), half, ""),
+                  i16, "");
+               break;
+            case EK_UNORM:
+               e = LLVMBuildTrunc(t->b, f32bits_to_unorm(t, v, esz * 8u), et, "");
+               break;
+            case EK_SNORM:
+               e = LLVMBuildTrunc(t->b, f32bits_to_snorm(t, v, esz * 8u), et, "");
+               break;
+            default:
+               /* an integer out of the field's range saturates */
+               e = LLVMBuildTrunc(t->b, img_int_sat(t, v, esz * 8u, ek == EK_SINT), et, "");
+               break;
+            }
+            LLVMValueRef a = LLVMBuildAdd(t->b, addr,
+               LLVMConstInt(t->i64, c * esz, false), "");
+            LLVMBuildStore(t->b, e, LLVMBuildIntToPtr(t->b, a, t->ptr, ""));
+         }
+      } else if (cls == IMG_F16) {
+         /* one 16-bit half (relay through the same fptrunc as from_float) */
+         LLVMValueRef v = IMG_SRC(0);
+         LLVMValueRef h = LLVMBuildBitCast(t->b,
+            LLVMBuildFPTrunc(t->b, LLVMBuildBitCast(t->b, v, t->f32, ""), half, ""),
+            i16, "");
+         LLVMBuildStore(t->b, h, LLVMBuildIntToPtr(t->b, addr, t->ptr, ""));
+      } else {
+         /* single 32-bit packed word: UNORM8, R10G10B10A2 (UNORM/UINT), R11G11B10F */
+         LLVMValueRef packed = LLVMConstInt(t->i32, 0, false);
+         for (unsigned c = 0; c < nchan; c++) {
+            if (!ssa_get(t, in->src[3].ssa->index, c)) continue;
+            LLVMValueRef v = IMG_SRC(c);
+            LLVMValueRef fld;
+            unsigned off;
+            switch (cls) {
+            case IMG_UNORM8:
+               fld = f32bits_to_unorm(t, v, 8);  off = c * 8u; break;
+            case IMG_RGB10A2_UNORM:
+               fld = f32bits_to_unorm(t, v, f_ubits[c]); off = f_off[c]; break;
+            case IMG_RGB10A2_UINT:
+               fld = img_int_sat(t, v, f_ubits[c], false);
+               off = f_off[c]; break;
+            default: /* IMG_RG11B10F */
+               fld = f32bits_to_ufloat(t, v, uf_mant[c]); off = uf_off[c]; break;
+            }
+            packed = LLVMBuildOr(t->b, packed,
+               LLVMBuildShl(t->b, fld, LLVMConstInt(t->i32, off, false), ""), "");
+         }
+         LLVMBuildStore(t->b, packed, LLVMBuildIntToPtr(t->b, addr, t->ptr, ""));
+      }
+#undef IMG_SRC
+   } else {
+      /* Image loads always yield a vec4; channels the format lacks read back
+       * as 0 (G,B) and 1 (A) per Vulkan storage-image semantics. */
+      const unsigned ncomp = in->def.num_components - (sparse ? 1u : 0u);
+      LLVMValueRef word = NULL;
+      if (cls == IMG_UNORM8 || cls == IMG_RGB10A2_UNORM ||
+          cls == IMG_RGB10A2_UINT || cls == IMG_RG11B10F)
+         word = LLVMBuildLoad2(t->b, t->i32,
+            LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), "img");
+      LLVMTypeRef lt = t->i32;
+      unsigned one = is_float ? 0x3f800000u : 1u;
+      for (unsigned c = 0; c < ncomp; c++) {
+         LLVMValueRef val;
+         if (c >= nchan) {
+            val = LLVMConstInt(lt, (c == 3) ? one : 0u, false);
+            /* A null descriptor reads 0 in every channel, alpha included. */
+            if (c == 3 && null)
+               val = LLVMBuildSelect(t->b, null, LLVMConstInt(lt, 0, false), val, "");
+         } else switch (cls) {
+         case IMG_RAW32: {
+            LLVMValueRef a = LLVMBuildAdd(t->b, addr,
+               LLVMConstInt(t->i64, c * 4u, false), "");
+            val = LLVMBuildLoad2(t->b, lt,
+               LLVMBuildIntToPtr(t->b, a, t->ptr, ""), "img");
+            break;
+         }
+         case IMG_ELEM: {
+            LLVMTypeRef et = LLVMIntTypeInContext(t->ctx, esz * 8u);
+            LLVMValueRef a = LLVMBuildAdd(t->b, addr,
+               LLVMConstInt(t->i64, c * esz, false), "");
+            LLVMValueRef e = LLVMBuildLoad2(t->b, et,
+               LLVMBuildIntToPtr(t->b, a, t->ptr, ""), "img");
+            switch (ek) {
+            case EK_F16:
+               val = LLVMBuildBitCast(t->b,
+                  LLVMBuildFPExt(t->b, LLVMBuildBitCast(t->b, e, half, ""), t->f32, ""),
+                  t->i32, "");
+               break;
+            case EK_UNORM:
+               val = unorm_to_f32bits(t, LLVMBuildZExt(t->b, e, t->i32, ""), esz * 8u);
+               break;
+            case EK_SNORM:
+               val = snorm_to_f32bits(t, LLVMBuildZExt(t->b, e, t->i32, ""), esz * 8u);
+               break;
+            case EK_SINT:
+               val = LLVMBuildSExt(t->b, e, t->i32, "");
+               break;
+            default:
+               val = LLVMBuildZExt(t->b, e, t->i32, "");
+               break;
+            }
+            break;
+         }
+         case IMG_F16: {
+            LLVMValueRef h = LLVMBuildLoad2(t->b, i16,
+               LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), "img");
+            val = LLVMBuildBitCast(t->b,
+               LLVMBuildFPExt(t->b, LLVMBuildBitCast(t->b, h, half, ""), t->f32, ""),
+               t->i32, "");
+            break;
+         }
+         case IMG_UNORM8:
+            val = unorm_to_f32bits(t,
+               LLVMBuildLShr(t->b, word, LLVMConstInt(t->i32, c * 8u, false), ""), 8);
+            break;
+         case IMG_RGB10A2_UNORM:
+            val = unorm_to_f32bits(t,
+               LLVMBuildLShr(t->b, word, LLVMConstInt(t->i32, f_off[c], false), ""),
+               f_ubits[c]);
+            break;
+         case IMG_RGB10A2_UINT:
+            val = LLVMBuildAnd(t->b,
+               LLVMBuildLShr(t->b, word, LLVMConstInt(t->i32, f_off[c], false), ""),
+               LLVMConstInt(t->i32, (1u << f_ubits[c]) - 1u, false), "");
+            break;
+         default: /* IMG_RG11B10F */
+            val = ufloat_to_f32bits(t,
+               LLVMBuildLShr(t->b, word, LLVMConstInt(t->i32, uf_off[c], false), ""),
+               uf_mant[c]);
+            break;
+         }
+         ssa_set(t, in->def.index, c, img_lane_out(t, val, in->def.bit_size, is_float));
+      }
+      if (sparse)
+         emit_image_residency(t, in, resident);
+   }
+}
+
+/* A storage-image load or store whose shader declares a format. Vulkan
+ * requires only the numeric type to match the view, so the view may have
+ * another format (Quake II RTX writes its R16_SFLOAT view depth through an
+ * r32f declaration). The texel is the view's: addressing it at the declared
+ * size would write outside the image. When the view's VX format (stamped in
+ * the descriptor) is not the declared one, the access takes the typeless path,
+ * which encodes or decodes by the view's format, as llvmpipe does. A null view
+ * (format 0) stays on the typed path, which drops it. Sparse loads, texel
+ * buffers, subpass inputs and 16-bit lanes keep the typed path. */
+static void
+emit_image_access(struct vp_tr *t, nir_intrinsic_instr *in, bool store, bool sparse,
+                  enum pipe_format fmt)
+{
+   const uint32_t want = vp_vx_image_format(fmt);
+   if (!img_may_take_view_format(in, store, sparse, fmt)) {
+      emit_image_typed(t, in, store, sparse, fmt);
+      return;
+   }
+   LLVMValueRef have = emit_image_typeless_format(t, in, intr_src(t, in, 0));
+   if (!have) {
+      emit_image_typed(t, in, store, sparse, fmt);
+      return;
+   }
+   LLVMValueRef other = LLVMBuildAnd(t->b,
+      LLVMBuildICmp(t->b, LLVMIntNE, have, LLVMConstInt(t->i32, want, false), ""),
+      LLVMBuildICmp(t->b, LLVMIntNE, have, LLVMConstInt(t->i32, 0, false), ""), "imgview_other");
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_view = LLVMAppendBasicBlockInContext(t->ctx, fn, "img_viewfmt");
+   LLVMBasicBlockRef bb_decl = LLVMAppendBasicBlockInContext(t->ctx, fn, "img_declfmt");
+   LLVMBasicBlockRef bb_join = LLVMAppendBasicBlockInContext(t->ctx, fn, "img_fmt_join");
+   LLVMBuildCondBr(t->b, other, bb_view, bb_decl);
+   const unsigned nc = store ? 0 : in->def.num_components;
+   LLVMValueRef v_view[VP_MAXC] = { 0 }, v_decl[VP_MAXC] = { 0 };
+   LLVMPositionBuilderAtEnd(t->b, bb_view);
+   if (store)
+      emit_image_store_typeless(t, in);
+   else
+      emit_image_load_typeless(t, in);
+   if (!t->ok)
+      return;
+   for (unsigned c = 0; c < nc; c++)
+      v_view[c] = ssa_get(t, in->def.index, c);
+   LLVMBasicBlockRef end_view = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_join);
+   LLVMPositionBuilderAtEnd(t->b, bb_decl);
+   emit_image_typed(t, in, store, sparse, fmt);
+   if (!t->ok)
+      return;
+   for (unsigned c = 0; c < nc; c++)
+      v_decl[c] = ssa_get(t, in->def.index, c);
+   LLVMBasicBlockRef end_decl = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_join);
+   LLVMPositionBuilderAtEnd(t->b, bb_join);
+   for (unsigned c = 0; c < nc; c++) {
+      if (!v_view[c] || !v_decl[c] || LLVMTypeOf(v_view[c]) != LLVMTypeOf(v_decl[c])) {
+         mesa_logw("vortexpipe: image load by the view's format: lane %u types differ", c);
+         VP_FAIL(t);
+         return;
+      }
+      LLVMValueRef phi = LLVMBuildPhi(t->b, LLVMTypeOf(v_view[c]), "img_lane");
+      LLVMValueRef iv[2] = { v_view[c], v_decl[c] };
+      LLVMBasicBlockRef ib[2] = { end_view, end_decl };
+      LLVMAddIncoming(phi, iv, ib, 2);
+      ssa_set(t, in->def.index, c, phi);
+   }
+}
+
+/* Whether emit_image_access may route a declared-format access through the
+ * view's format (and so call gfx_image_load_sw / gfx_image_store_sw). */
+static bool
+img_may_take_view_format(nir_intrinsic_instr *in, bool store, bool sparse,
+                         enum pipe_format fmt)
+{
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+   const unsigned lane_bits = store ? nir_src_bit_size(in->src[3]) : in->def.bit_size;
+   return !sparse && lane_bits == 32 && vp_vx_image_format(fmt) &&
+          dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_SUBPASS &&
+          dim != GLSL_SAMPLER_DIM_SUBPASS_MS;
+}
+
