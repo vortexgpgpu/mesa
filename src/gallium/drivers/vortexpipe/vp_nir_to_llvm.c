@@ -5656,9 +5656,10 @@ emit_image_null(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef base)
 
 /* Whether a storage image access goes nowhere: through a null descriptor
  * (`null`, from emit_image_null), or, unless lavapipe marks it ACCESS_IN_BOUNDS
- * (no robustness asked for), to a texel outside the view -- x past the width
- * (elements of a texel buffer), y past the height, the layer past the layer
- * count, the sample past the sample count. NULL when it cannot. A null
+ * (a load or atomic with no robustness asked for; never a store to an image,
+ * which Vulkan discards outside it regardless), to a texel outside the view --
+ * x past the width (elements of a texel buffer), y past the height, the layer
+ * past the layer count, the sample past the sample count. NULL when it cannot. A null
  * descriptor's extent is 0, so the bounds catch it as well. */
 static LLVMValueRef
 emit_image_skip(struct vp_tr *t, nir_intrinsic_instr *in, LLVMValueRef desc, LLVMValueRef null)
