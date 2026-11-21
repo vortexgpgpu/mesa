@@ -6269,6 +6269,48 @@ static void
 emit_tex_resolve_lambda(struct vp_tr *t, LLVMValueRef lam_q, LLVMValueRef *out_lod,
                         LLVMValueRef *out_filter);
 
+/* VORTEXPIPE_TEX_ANISO_FAULT: a deliberate anisotropic-filtering bug, for the
+ * negative controls of tests/vulkan/tex_aniso_ff and tex_aniso only (CI runs them
+ * as expect_fail cases); unset in any real use. The composition faults (offset,
+ * isolod, droplast, noscale) break only the TEX route, so the test's comparison
+ * against the software route must catch them; the footprint faults (n_minus,
+ * n_plus, axis, lod_plus, lod_minus) break both routes alike and only an absolute
+ * oracle can. */
+enum vp_aniso_fault {
+   VP_ANISO_FAULT_NONE,
+   VP_ANISO_FAULT_OFFSET,      /* probes at (2k - N) / 2N instead of (2k + 1 - N) / 2N */
+   VP_ANISO_FAULT_ISOLOD,      /* probes at the isotropic level, not Pmax / N's */
+   VP_ANISO_FAULT_DROPLAST,    /* the last probe left out of the sum */
+   VP_ANISO_FAULT_NOSCALE,     /* the sum not scaled by 1/N */
+   VP_ANISO_FAULT_N_MINUS,     /* N one less (at least 1) */
+   VP_ANISO_FAULT_N_PLUS,      /* N one more (at most 16) */
+   VP_ANISO_FAULT_AXIS,        /* probes along the minor axis */
+   VP_ANISO_FAULT_LOD_PLUS,    /* lambda one level up */
+   VP_ANISO_FAULT_LOD_MINUS,   /* lambda one level down */
+};
+
+static enum vp_aniso_fault
+vp_aniso_fault(void)
+{
+   static const char *const names[] = {
+      "none", "offset", "isolod", "droplast", "noscale", "n_minus", "n_plus", "axis",
+      "lod_plus", "lod_minus",
+   };
+   static int fault = -1;
+   if (fault < 0) {
+      const char *e = getenv("VORTEXPIPE_TEX_ANISO_FAULT");
+      int f = VP_ANISO_FAULT_NONE;
+      for (unsigned k = 1; e && k < ARRAY_SIZE(names); k++)
+         if (!strcmp(e, names[k]))
+            f = (int)k;
+      if (f != VP_ANISO_FAULT_NONE)
+         mesa_logw("vortexpipe: VORTEXPIPE_TEX_ANISO_FAULT=%s: anisotropic filtering is "
+                   "deliberately wrong (negative control)", e);
+      fault = f;
+   }
+   return (enum vp_aniso_fault)fault;
+}
+
 /* Bound of the anisotropic major axis in S.FXD_FRAC units: 64 normalized units, so
  * the probe offsets (under half the axis) stay far inside 32 bits and the probe
  * coordinate arithmetic of every route has one defined domain. */
@@ -6339,6 +6381,13 @@ emit_tex_aniso(struct vp_tr *t, LLVMValueRef uf, LLVMValueRef vf, LLVMValueRef b
          LLVMBuildICmp(t->b, LLVMIntUGT, amax, LLVMConstInt(t->i32, k, false), ""), "");
       n = LLVMBuildAdd(t->b, n, LLVMBuildZExt(t->b, more, t->i32, ""), "");
    }
+   const enum vp_aniso_fault fault = vp_aniso_fault();
+   if (fault == VP_ANISO_FAULT_N_MINUS || fault == VP_ANISO_FAULT_N_PLUS) {
+      const bool minus = fault == VP_ANISO_FAULT_N_MINUS;
+      LLVMValueRef edge = LLVMConstInt(t->i32, minus ? 1 : 16, false);
+      n = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, n, edge, ""), n,
+         LLVMBuildAdd(t->b, n, LLVMConstInt(t->i32, minus ? -1 : 1, true), ""), "n_fault");
+   }
    *n_out = n;
    LLVMValueRef lam = LLVMBuildFSub(t->b,
       LLVMBuildFMul(t->b, emit_log2_f(t, pmax2), LLVMConstReal(t->f32, 0.5), ""),
@@ -6347,7 +6396,13 @@ emit_tex_aniso(struct vp_tr *t, LLVMValueRef uf, LLVMValueRef vf, LLVMValueRef b
       LLVMConstReal(t->f32, (double)(1u << VX_TEX_LOD_FRAC_BITS)), ""), t->i32, "");
    if (bias_q8)
       lam_q = LLVMBuildAdd(t->b, lam_q, bias_q8, "");
+   if (fault == VP_ANISO_FAULT_LOD_PLUS || fault == VP_ANISO_FAULT_LOD_MINUS)
+      lam_q = LLVMBuildAdd(t->b, lam_q, LLVMConstInt(t->i32,
+         fault == VP_ANISO_FAULT_LOD_PLUS ? 1 << VX_TEX_LOD_FRAC_BITS
+                                          : -(1 << VX_TEX_LOD_FRAC_BITS), true), "lam_fault");
    emit_tex_resolve_lambda(t, lam_q, lod_out, filter_out);
+   if (fault == VP_ANISO_FAULT_AXIS)
+      xmaj = LLVMBuildNot(t->b, xmaj, "x_major_fault");
    *du_out = emit_tex_aniso_axis_fx(t, emit_fsel(t, xmaj, du[0], du[1], ""), "aniso_du");
    *dv_out = emit_tex_aniso_axis_fx(t, emit_fsel(t, xmaj, dv[0], dv[1], ""), "aniso_dv");
    return on;
@@ -6524,8 +6579,9 @@ emit_tex_aniso_compose(struct vp_tr *t, LLVMValueRef ux, LLVMValueRef vx, LLVMVa
    LLVMValueRef acc[4], nacc[4];
    for (unsigned s = 0; s < 4; s++)
       acc[s] = LLVMBuildPhi(t->b, t->f32, "acc");
-   LLVMValueRef m = LLVMBuildSub(t->b,
-      LLVMBuildAdd(t->b, LLVMBuildShl(t->b, k, one, ""), one, ""), n, "m");
+   const enum vp_aniso_fault fault = vp_aniso_fault();
+   LLVMValueRef m = LLVMBuildSub(t->b, LLVMBuildAdd(t->b, LLVMBuildShl(t->b, k, one, ""),
+      fault == VP_ANISO_FAULT_OFFSET ? LLVMConstInt(t->i32, 0, false) : one, ""), n, "m");
    LLVMValueRef f[4];
    emit_tex_probe_f32(t, emit_aniso_probe_coord(t, ux, qu, ru, m, recip2),
                       emit_aniso_probe_coord(t, vx, qv, rv, m, recip2), op, f);
@@ -6533,7 +6589,8 @@ emit_tex_aniso_compose(struct vp_tr *t, LLVMValueRef ux, LLVMValueRef vx, LLVMVa
       nacc[s] = LLVMBuildFAdd(t->b, acc[s], f[s], "acc_next");
    LLVMValueRef k1 = LLVMBuildAdd(t->b, k, one, "k_next");
    LLVMBasicBlockRef bb_end = LLVMGetInsertBlock(t->b);
-   LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntULT, k1, n, ""), bb_l, bb_x);
+   LLVMValueRef k_end = fault == VP_ANISO_FAULT_DROPLAST ? LLVMBuildSub(t->b, n, one, "") : n;
+   LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntULT, k1, k_end, ""), bb_l, bb_x);
    LLVMValueRef kin[2] = { LLVMConstInt(t->i32, 0, false), k1 };
    LLVMBasicBlockRef kbb[2] = { bb_pre, bb_end };
    LLVMAddIncoming(k, kin, kbb, 2);
@@ -6543,8 +6600,9 @@ emit_tex_aniso_compose(struct vp_tr *t, LLVMValueRef ux, LLVMValueRef vx, LLVMVa
    }
 
    LLVMPositionBuilderAtEnd(t->b, bb_x);
-   LLVMValueRef inv = LLVMBuildFDiv(t->b, LLVMConstReal(t->f32, 1.0),
-                                    LLVMBuildUIToFP(t->b, n, t->f32, ""), "inv_n");
+   LLVMValueRef inv = fault == VP_ANISO_FAULT_NOSCALE ? LLVMConstReal(t->f32, 1.0)
+      : LLVMBuildFDiv(t->b, LLVMConstReal(t->f32, 1.0), LLVMBuildUIToFP(t->b, n, t->f32, ""),
+                      "inv_n");
    LLVMValueRef out = tex_f32_scratch(t);
    for (unsigned s = 0; s < 4; s++) {
       LLVMValueRef idx[2] = { LLVMConstInt(t->i32, 0, false), LLVMConstInt(t->i32, s, false) };
@@ -7396,6 +7454,12 @@ emit_tex_2d_ff_aniso(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
    LLVMPositionBuilderAtEnd(t->b, bb_hwa);
    if (lazy)
       emit_tex_aniso(t, uf, vf, bias_an, &an_n, &an_du, &an_dv, &an_lod, &an_filter);
+   if (vp_aniso_fault() == VP_ANISO_FAULT_ISOLOD) {
+      if (lazy)
+         emit_tex_resolve_lod_for(t, tex, coord_ssa, lod_bits, bias_q8, &h_lod, &h_filter);
+      an_lod = h_lod;
+      an_filter = h_filter;
+   }
    emit_tex_aniso_compose(t, ux, vx, an_n, an_du, an_dv, an_lod, an_filter);
    LLVMBuildBr(t->b, bb_mg);
    LLVMPositionBuilderAtEnd(t->b, bb_hwi);
