@@ -6269,12 +6269,33 @@ static void
 emit_tex_resolve_lambda(struct vp_tr *t, LLVMValueRef lam_q, LLVMValueRef *out_lod,
                         LLVMValueRef *out_filter);
 
+/* Bound of the anisotropic major axis in S.FXD_FRAC units: 64 normalized units, so
+ * the probe offsets (under half the axis) stay far inside 32 bits and the probe
+ * coordinate arithmetic of every route has one defined domain. */
+#define VP_TEX_ANISO_AXIS_MAX (1 << 29)
+
+/* One component of the anisotropic major axis, a normalized-coordinate delta, as
+ * S.FXD_FRAC fixed point clamped to +/-VP_TEX_ANISO_AXIS_MAX (an unbounded
+ * conversion is poison from 256 normalized units up; NaN reads -MAX). */
+static LLVMValueRef
+emit_tex_aniso_axis_fx(struct vp_tr *t, LLVMValueRef d, const char *name)
+{
+   LLVMValueRef hi = LLVMConstReal(t->f32, (double)VP_TEX_ANISO_AXIS_MAX);
+   LLVMValueRef lo = LLVMConstReal(t->f32, -(double)VP_TEX_ANISO_AXIS_MAX);
+   LLVMValueRef x = LLVMBuildFMul(t->b, d,
+      LLVMConstReal(t->f32, (double)(1u << VP_TEX_FXD_FRAC)), "");
+   x = emit_fsel(t, LLVMBuildFCmp(t->b, LLVMRealOGT, x, lo, ""), x, lo, "");
+   x = emit_fsel(t, LLVMBuildFCmp(t->b, LLVMRealOLT, x, hi, ""), x, hi, "");
+   return LLVMBuildFPToSI(t->b, x, t->i32, name);
+}
+
 /* The anisotropic footprint of a 2D implicit-LOD sample, for a sampler whose
  * maxAnisotropy is above 1: the two screen directions' gradients in texels, Pmax
  * and Pmin their lengths, N = min(ceil(Pmax / Pmin), maxAnisotropy) probes along
  * the longer one, and the level of Pmax / N. Returns whether the descriptor asks
- * for it; the probes' axis comes back in S.23 normalized units. Computed before
- * any branch, as the gradients need the whole quad. */
+ * for it; the probes' axis comes back in S.23 normalized units, bounded by
+ * VP_TEX_ANISO_AXIS_MAX. Computed before any branch, as the gradients need the
+ * whole quad. */
 static LLVMValueRef
 emit_tex_aniso(struct vp_tr *t, LLVMValueRef uf, LLVMValueRef vf, LLVMValueRef bias_q8,
                LLVMValueRef *n_out, LLVMValueRef *du_out, LLVMValueRef *dv_out,
@@ -6327,11 +6348,8 @@ emit_tex_aniso(struct vp_tr *t, LLVMValueRef uf, LLVMValueRef vf, LLVMValueRef b
    if (bias_q8)
       lam_q = LLVMBuildAdd(t->b, lam_q, bias_q8, "");
    emit_tex_resolve_lambda(t, lam_q, lod_out, filter_out);
-   LLVMValueRef scale = LLVMConstReal(t->f32, (double)(1u << VP_TEX_FXD_FRAC));
-   *du_out = LLVMBuildFPToSI(t->b,
-      LLVMBuildFMul(t->b, emit_fsel(t, xmaj, du[0], du[1], ""), scale, ""), t->i32, "aniso_du");
-   *dv_out = LLVMBuildFPToSI(t->b,
-      LLVMBuildFMul(t->b, emit_fsel(t, xmaj, dv[0], dv[1], ""), scale, ""), t->i32, "aniso_dv");
+   *du_out = emit_tex_aniso_axis_fx(t, emit_fsel(t, xmaj, du[0], du[1], ""), "aniso_du");
+   *dv_out = emit_tex_aniso_axis_fx(t, emit_fsel(t, xmaj, dv[0], dv[1], ""), "aniso_dv");
    return on;
 }
 
