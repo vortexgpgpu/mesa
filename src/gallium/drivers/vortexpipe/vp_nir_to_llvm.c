@@ -8472,7 +8472,7 @@ emit_tex_desc_eligible(struct vp_tr *t, nir_tex_instr *tex)
  * the stage path's sample with `h` as its uniform descriptor, the HW arm naming
  * the descriptor (t->tex_desc_mode). The result lands in tex->def. */
 static void
-emit_tex_desc_take(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef h)
+emit_tex_desc_csrw(struct vp_tr *t, LLVMValueRef h)
 {
    char s[48];
    snprintf(s, sizeof s, "csrw %u, $0", (unsigned)VX_CSR_TEX_DESC);
@@ -8482,6 +8482,27 @@ emit_tex_desc_take(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef h)
                                       LLVMInlineAsmDialectATT, false);
    LLVMValueRef a[1] = { h };
    vp_convergent(t, LLVMBuildCall2(t->b, fty, ia, a, 1, ""));
+}
+
+/* VORTEXPIPE_TEX_DESC_BAD=1: a known-bad control for tests/vulkan/tex_desc --
+ * the warp's VX_CSR_TEX_DESC is written once, ahead of the handle loop, with
+ * its first active lane's handle, instead of on every trip. */
+static bool
+emit_tex_desc_bad_csrw(void)
+{
+   static int bad = -1;
+   if (bad < 0) {
+      const char *e = getenv("VORTEXPIPE_TEX_DESC_BAD");
+      bad = e && e[0] == '1';
+   }
+   return bad;
+}
+
+static void
+emit_tex_desc_take(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef h)
+{
+   if (!emit_tex_desc_bad_csrw())
+      emit_tex_desc_csrw(t, h);
    LLVMValueRef saved_ts = t->fs_texstate;
    const bool saved_sw = t->sw_tex, saved_wide = t->tex_wide;
    const unsigned saved_stage = t->tex_stage;
@@ -8534,6 +8555,10 @@ emit_tex_desc(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef ts_addr)
       for (unsigned c = 0; c < nc; c++)
          res[c] = LLVMBuildAlloca(t->b, t->i32, "desc_res");
       LLVMPositionBuilderAtEnd(t->b, cur);
+   }
+   if (emit_tex_desc_bad_csrw()) {
+      LLVMValueRef all = emit_ballot(t, LLVMConstInt(t->i32, 1, false));
+      emit_tex_desc_csrw(t, emit_shfl_idx(t, h32, emit_int_intrin(t, "cttz", all)));
    }
    LLVMBasicBlockRef bb_pre = LLVMGetInsertBlock(t->b);
    LLVMBasicBlockRef bb_loop = LLVMAppendBasicBlockInContext(t->ctx, fn, "desc_loop");
