@@ -1957,6 +1957,9 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 #else
          vps->has_tex_fmt = false;
 #endif
+#ifdef VX_ISA_EXT_TEX_BPTC
+         vp_tex_fmt_set_bptc((isa & VX_ISA_EXT_TEX_BPTC) != 0);
+#endif
          uint64_t depth = 1;
          vps->hw_rtu_trace_depth =
             (vx_device_query(vps->dev, VX_CAPS_RTU_TRACE_DEPTH, &depth) == VX_SUCCESS && depth)

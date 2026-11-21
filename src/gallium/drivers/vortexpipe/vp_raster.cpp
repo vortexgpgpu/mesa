@@ -140,9 +140,22 @@ vp_log2u(uint32_t n)
  * the SW sampler reads and compares raw depth; colour textures stay A8R8G8B8. */
 /* TEX format extension: the class the unit samples a VX format in
  * (gfx_tex::TEX_FMT_CLASS_*), 0 for a format it does not decode. */
+static bool vp_tex_bptc = true;
+
+/* Whether the unit decodes BC6H and BC7 too (VX_ISA_EXT_TEX_BPTC); without it
+ * those formats have no class and sample in software. */
+extern "C" void
+vp_tex_fmt_set_bptc(bool on)
+{
+   vp_tex_bptc = on;
+}
+
 extern "C" uint32_t
 vp_tex_fmt_class(uint32_t vx_format)
 {
+   if (!vp_tex_bptc && (vx_format == VX_TEX_FORMAT_BC6UF || vx_format == VX_TEX_FORMAT_BC6SF ||
+                        vx_format == VX_TEX_FORMAT_BC7 || vx_format == VX_TEX_FORMAT_BC7_SRGB))
+      return 0;
    return gfx_tex::TexFmtClass(vx_format);
 }
 
