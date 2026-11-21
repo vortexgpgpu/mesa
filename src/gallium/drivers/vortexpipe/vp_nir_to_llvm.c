@@ -6407,27 +6407,75 @@ emit_tex_aniso_on(struct vp_tr *t)
    return LLVMBuildICmp(t->b, LLVMIntUGT, amax, LLVMConstInt(t->i32, 1, false), "aniso_on");
 }
 
-/* d = q * 2n + r, both truncated toward zero (r takes d's sign). */
-static void
-emit_aniso_divmod(struct vp_tr *t, LLVMValueRef d, LLVMValueRef n, LLVMValueRef *q,
-                  LLVMValueRef *r)
+/* The reciprocals that replace the probes' divides: (uint32_t)ceil(2^32 / n) for
+ * n = 1..16 (n = 1 wraps to 0; its one probe has m = 0, so q and r never count).
+ * A private constant table, indexed by the lane's n. */
+static LLVMValueRef
+emit_aniso_recip(struct vp_tr *t, LLVMValueRef n)
 {
-   LLVMValueRef two_n = LLVMBuildShl(t->b, n, LLVMConstInt(t->i32, 1, false), "two_n");
-   *q = LLVMBuildSDiv(t->b, d, two_n, "aniso_q");
-   *r = LLVMBuildSRem(t->b, d, two_n, "aniso_r");
+   LLVMTypeRef ty = LLVMArrayType(t->i32, 17);
+   LLVMValueRef g = LLVMGetNamedGlobal(t->mod, "vp_aniso_recip");
+   if (!g) {
+      LLVMValueRef v[17];
+      for (unsigned k = 0; k < 17; k++)
+         v[k] = LLVMConstInt(t->i32, k ? (uint32_t)((((uint64_t)1 << 32) + k - 1) / k) : 0u,
+                             false);
+      g = LLVMAddGlobal(t->mod, ty, "vp_aniso_recip");
+      LLVMSetInitializer(g, LLVMConstArray2(t->i32, v, 17));
+      LLVMSetGlobalConstant(g, true);
+      LLVMSetLinkage(g, LLVMPrivateLinkage);
+   }
+   LLVMValueRef gi[2] = { LLVMConstInt(t->i32, 0, false), n };
+   return LLVMBuildLoad2(t->b, t->i32, LLVMBuildGEP2(t->b, ty, g, gi, 2, ""), "aniso_recip");
+}
+
+/* The high word of a 32x32-bit product, signed or unsigned (one mulh/mulhu). */
+static LLVMValueRef
+emit_mul_hi(struct vp_tr *t, LLVMValueRef a, LLVMValueRef b, bool is_signed)
+{
+   LLVMValueRef a64 = is_signed ? LLVMBuildSExt(t->b, a, t->i64, "") : LLVMBuildZExt(t->b, a, t->i64, "");
+   LLVMValueRef b64 = is_signed ? LLVMBuildSExt(t->b, b, t->i64, "") : LLVMBuildZExt(t->b, b, t->i64, "");
+   LLVMValueRef p = LLVMBuildMul(t->b, a64, b64, "");
+   p = is_signed ? LLVMBuildAShr(t->b, p, LLVMConstInt(t->i64, 32, false), "")
+                 : LLVMBuildLShr(t->b, p, LLVMConstInt(t->i64, 32, false), "");
+   return LLVMBuildTrunc(t->b, p, t->i32, "mulhi");
+}
+
+/* d = q * 2n + r, both truncated toward zero (r takes d's sign), with no divide:
+ * q = sign(d) * floor((|d| >> 1) * recip(n) / 2^32), since floor(|d| / 2n) =
+ * floor(floor(|d| / 2) / n) and a multiply by ceil(2^32 / n) is exact for
+ * (|d| >> 1) * (error < n) < 2^32 -- every |d| <= VP_TEX_ANISO_AXIS_MAX. Both
+ * steps, and every probe offset they give, were checked against the 64-bit
+ * expression exhaustively on the host: all such d, all n <= 16, all k. */
+static void
+emit_aniso_divmod(struct vp_tr *t, LLVMValueRef d, LLVMValueRef n, LLVMValueRef recip,
+                  LLVMValueRef *q, LLVMValueRef *r)
+{
+   LLVMValueRef s = LLVMBuildAShr(t->b, d, LLVMConstInt(t->i32, 31, false), "");
+   LLVMValueRef a = LLVMBuildSub(t->b, LLVMBuildXor(t->b, d, s, ""), s, "");
+   LLVMValueRef y = LLVMBuildLShr(t->b, a, LLVMConstInt(t->i32, 1, false), "");
+   LLVMValueRef qa = emit_mul_hi(t, y, recip, false);
+   *q = LLVMBuildSub(t->b, LLVMBuildXor(t->b, qa, s, ""), s, "aniso_q");
+   *r = LLVMBuildSub(t->b, d,
+      LLVMBuildMul(t->b, *q, LLVMBuildShl(t->b, n, LLVMConstInt(t->i32, 1, false), ""), ""),
+      "aniso_r");
 }
 
 /* Probe coordinate c + trunc(d * m / 2n), m = 2k + 1 - n, which is the software
  * sampler's 64-bit expression, in 32-bit operations: with d = q * 2n + r,
  * d * m / 2n = q * m + r * m / 2n exactly, and q * m * 2n and r * m share a sign,
- * so truncating the second term truncates the sum. */
+ * so truncating the second term truncates the sum. That term, x = r * m with
+ * |x| <= 31 * 15, divides by 2n as mulh(x, recip2) + (x < 0), recip2 =
+ * (recip(n) >> 1) + 1 > 2^31 / n: the signed form is exact when recip2 * 2n
+ * exceeds 2^32 by an error e > 0 with |x| * e < 2^32 (here e <= 4n). */
 static LLVMValueRef
 emit_aniso_probe_coord(struct vp_tr *t, LLVMValueRef c, LLVMValueRef q, LLVMValueRef r,
-                       LLVMValueRef n, LLVMValueRef m)
+                       LLVMValueRef m, LLVMValueRef recip2)
 {
-   LLVMValueRef two_n = LLVMBuildShl(t->b, n, LLVMConstInt(t->i32, 1, false), "");
+   LLVMValueRef x = LLVMBuildMul(t->b, r, m, "");
+   LLVMValueRef b = LLVMBuildAdd(t->b, emit_mul_hi(t, x, recip2, true),
+      LLVMBuildLShr(t->b, x, LLVMConstInt(t->i32, 31, false), ""), "");
    LLVMValueRef a = LLVMBuildMul(t->b, q, m, "");
-   LLVMValueRef b = LLVMBuildSDiv(t->b, LLVMBuildMul(t->b, r, m, ""), two_n, "");
    return LLVMBuildAdd(t->b, c, LLVMBuildAdd(t->b, a, b, ""), "probe");
 }
 
@@ -6458,9 +6506,11 @@ emit_tex_aniso_compose(struct vp_tr *t, LLVMValueRef ux, LLVMValueRef vx, LLVMVa
 {
    LLVMValueRef one = LLVMConstInt(t->i32, 1, false);
    LLVMValueRef op = emit_tex_hw_op(t, lod, filter, NULL);
+   LLVMValueRef recip = emit_aniso_recip(t, n);
+   LLVMValueRef recip2 = LLVMBuildAdd(t->b, LLVMBuildLShr(t->b, recip, one, ""), one, "recip2");
    LLVMValueRef qu, ru, qv, rv;
-   emit_aniso_divmod(t, du, n, &qu, &ru);
-   emit_aniso_divmod(t, dv, n, &qv, &rv);
+   emit_aniso_divmod(t, du, n, recip, &qu, &ru);
+   emit_aniso_divmod(t, dv, n, recip, &qv, &rv);
    LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
    LLVMValueRef zf = LLVMConstReal(t->f32, 0.0);
 
@@ -6477,8 +6527,8 @@ emit_tex_aniso_compose(struct vp_tr *t, LLVMValueRef ux, LLVMValueRef vx, LLVMVa
    LLVMValueRef m = LLVMBuildSub(t->b,
       LLVMBuildAdd(t->b, LLVMBuildShl(t->b, k, one, ""), one, ""), n, "m");
    LLVMValueRef f[4];
-   emit_tex_probe_f32(t, emit_aniso_probe_coord(t, ux, qu, ru, n, m),
-                      emit_aniso_probe_coord(t, vx, qv, rv, n, m), op, f);
+   emit_tex_probe_f32(t, emit_aniso_probe_coord(t, ux, qu, ru, m, recip2),
+                      emit_aniso_probe_coord(t, vx, qv, rv, m, recip2), op, f);
    for (unsigned s = 0; s < 4; s++)
       nacc[s] = LLVMBuildFAdd(t->b, acc[s], f[s], "acc_next");
    LLVMValueRef k1 = LLVMBuildAdd(t->b, k, one, "k_next");
