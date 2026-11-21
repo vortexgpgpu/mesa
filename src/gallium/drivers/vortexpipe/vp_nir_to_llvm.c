@@ -6353,6 +6353,156 @@ emit_tex_aniso(struct vp_tr *t, LLVMValueRef uf, LLVMValueRef vf, LLVMValueRef b
    return on;
 }
 
+/* ---- Anisotropic filtering on the TEX unit: composition ---------------------
+ *
+ * When the TEX unit reads the texture (emit_tex_use_sw false -- the capability
+ * check every TEX route takes, so a format the unit learns to decode is composed
+ * with no change here), an anisotropic sampler's footprint (emit_tex_aniso) is
+ * walked one of these ways:
+ *
+ *   sw      the software sampler walks it (gfx_tex_sample_aniso_f32)
+ *   a       composition: N ordinary vx_tex probes along the major axis at the
+ *           probe level, averaged in the shader operation for operation as the
+ *           software sampler averages its probes, so both give the same bits
+ *   a_lazy  a, resolving the isotropic level only on the isotropic arms and the
+ *           footprint only on the anisotropic one; a TEX stage's descriptor is
+ *           draw-uniform, so each arm holds the whole quad its shuffles need
+ *
+ * VORTEXPIPE_TEX_ANISO=sw|a|a_lazy chooses (default sw). A texture the unit
+ * cannot read, a texel offset, and every non-2D, explicit-LOD or bindless sample
+ * keep today's route. */
+static LLVMValueRef emit_tex_argb_to_f32_scratch(struct vp_tr *t, LLVMValueRef texel);
+
+enum vp_aniso_mode {
+   VP_ANISO_SW,
+   VP_ANISO_A,
+   VP_ANISO_A_LAZY,
+};
+
+static enum vp_aniso_mode
+vp_aniso_mode(void)
+{
+   static int mode = -1;
+   if (mode < 0) {
+      const char *e = getenv("VORTEXPIPE_TEX_ANISO");
+      int m = VP_ANISO_SW;
+      if (e && !strcmp(e, "a"))
+         m = VP_ANISO_A;
+      else if (e && !strcmp(e, "a_lazy"))
+         m = VP_ANISO_A_LAZY;
+      else if (e && strcmp(e, "sw"))
+         mesa_logw("vortexpipe: VORTEXPIPE_TEX_ANISO=%s is not sw, a or a_lazy; using sw", e);
+      mode = m;
+   }
+   return (enum vp_aniso_mode)mode;
+}
+
+/* The descriptor's maxAnisotropy is above 1 (emit_tex_aniso's flag, alone). */
+static LLVMValueRef
+emit_tex_aniso_on(struct vp_tr *t)
+{
+   LLVMValueRef oa = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, aniso), false);
+   LLVMValueRef amax = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &oa, 1, ""), "aniso_max");
+   return LLVMBuildICmp(t->b, LLVMIntUGT, amax, LLVMConstInt(t->i32, 1, false), "aniso_on");
+}
+
+/* d = q * 2n + r, both truncated toward zero (r takes d's sign). */
+static void
+emit_aniso_divmod(struct vp_tr *t, LLVMValueRef d, LLVMValueRef n, LLVMValueRef *q,
+                  LLVMValueRef *r)
+{
+   LLVMValueRef two_n = LLVMBuildShl(t->b, n, LLVMConstInt(t->i32, 1, false), "two_n");
+   *q = LLVMBuildSDiv(t->b, d, two_n, "aniso_q");
+   *r = LLVMBuildSRem(t->b, d, two_n, "aniso_r");
+}
+
+/* Probe coordinate c + trunc(d * m / 2n), m = 2k + 1 - n, which is the software
+ * sampler's 64-bit expression, in 32-bit operations: with d = q * 2n + r,
+ * d * m / 2n = q * m + r * m / 2n exactly, and q * m * 2n and r * m share a sign,
+ * so truncating the second term truncates the sum. */
+static LLVMValueRef
+emit_aniso_probe_coord(struct vp_tr *t, LLVMValueRef c, LLVMValueRef q, LLVMValueRef r,
+                       LLVMValueRef n, LLVMValueRef m)
+{
+   LLVMValueRef two_n = LLVMBuildShl(t->b, n, LLVMConstInt(t->i32, 1, false), "");
+   LLVMValueRef a = LLVMBuildMul(t->b, q, m, "");
+   LLVMValueRef b = LLVMBuildSDiv(t->b, LLVMBuildMul(t->b, r, m, ""), two_n, "");
+   return LLVMBuildAdd(t->b, c, LLVMBuildAdd(t->b, a, b, ""), "probe");
+}
+
+/* One composed probe as four floats: the HW sampling arm's own float[4] read,
+ * so a probe takes whatever result class the unit returns for the format.
+ * MERGE HOOK (ff_tex): this becomes emit_tex_hw_f32(t, u, v, op), which adds the
+ * wide (two-halves-per-op, PAIR) formats; the A8R8G8B8 class reads exactly as
+ * here (byte * 1/255), so composition stays bit-identical to the SW sampler. */
+static void
+emit_tex_probe_f32(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op,
+                   LLVMValueRef f[4])
+{
+   LLVMValueRef slot = emit_tex_argb_to_f32_scratch(t, emit_tex_hw(t, u, v, op));
+   for (unsigned s = 0; s < 4; s++) {
+      LLVMValueRef idx[2] = { LLVMConstInt(t->i32, 0, false), LLVMConstInt(t->i32, s, false) };
+      f[s] = LLVMBuildLoad2(t->b, t->f32,
+         LLVMBuildGEP2(t->b, LLVMArrayType(t->f32, 4), slot, idx, 2, ""), "probe");
+   }
+}
+
+/* Composition: emit_tex_aniso's n probes at (ux, vx) + (2k + 1 - n) / 2n * (du, dv),
+ * k = 0..n-1, each a vx_tex at the footprint's level and filter, summed in probe
+ * order and scaled by 1/n into the float[4] scratch slot: tex_sample_aniso_f32
+ * (gfx_sw.h) operation for operation. n differs per lane, so the loop diverges. */
+static void
+emit_tex_aniso_compose(struct vp_tr *t, LLVMValueRef ux, LLVMValueRef vx, LLVMValueRef n,
+                       LLVMValueRef du, LLVMValueRef dv, LLVMValueRef lod, LLVMValueRef filter)
+{
+   LLVMValueRef one = LLVMConstInt(t->i32, 1, false);
+   LLVMValueRef op = emit_tex_hw_op(t, lod, filter, NULL);
+   LLVMValueRef qu, ru, qv, rv;
+   emit_aniso_divmod(t, du, n, &qu, &ru);
+   emit_aniso_divmod(t, dv, n, &qv, &rv);
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMValueRef zf = LLVMConstReal(t->f32, 0.0);
+
+   /* for (k = 0; k < n; k++): n >= 1, so the body runs first */
+   LLVMBasicBlockRef bb_pre = LLVMGetInsertBlock(t->b);
+   LLVMBasicBlockRef bb_l = LLVMAppendBasicBlockInContext(t->ctx, fn, "aniso_probe");
+   LLVMBasicBlockRef bb_x = LLVMAppendBasicBlockInContext(t->ctx, fn, "aniso_done");
+   LLVMBuildBr(t->b, bb_l);
+   LLVMPositionBuilderAtEnd(t->b, bb_l);
+   LLVMValueRef k = LLVMBuildPhi(t->b, t->i32, "k");
+   LLVMValueRef acc[4], nacc[4];
+   for (unsigned s = 0; s < 4; s++)
+      acc[s] = LLVMBuildPhi(t->b, t->f32, "acc");
+   LLVMValueRef m = LLVMBuildSub(t->b,
+      LLVMBuildAdd(t->b, LLVMBuildShl(t->b, k, one, ""), one, ""), n, "m");
+   LLVMValueRef f[4];
+   emit_tex_probe_f32(t, emit_aniso_probe_coord(t, ux, qu, ru, n, m),
+                      emit_aniso_probe_coord(t, vx, qv, rv, n, m), op, f);
+   for (unsigned s = 0; s < 4; s++)
+      nacc[s] = LLVMBuildFAdd(t->b, acc[s], f[s], "acc_next");
+   LLVMValueRef k1 = LLVMBuildAdd(t->b, k, one, "k_next");
+   LLVMBasicBlockRef bb_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntULT, k1, n, ""), bb_l, bb_x);
+   LLVMValueRef kin[2] = { LLVMConstInt(t->i32, 0, false), k1 };
+   LLVMBasicBlockRef kbb[2] = { bb_pre, bb_end };
+   LLVMAddIncoming(k, kin, kbb, 2);
+   for (unsigned s = 0; s < 4; s++) {
+      LLVMValueRef ain[2] = { zf, nacc[s] };
+      LLVMAddIncoming(acc[s], ain, kbb, 2);
+   }
+
+   LLVMPositionBuilderAtEnd(t->b, bb_x);
+   LLVMValueRef inv = LLVMBuildFDiv(t->b, LLVMConstReal(t->f32, 1.0),
+                                    LLVMBuildUIToFP(t->b, n, t->f32, ""), "inv_n");
+   LLVMValueRef out = tex_f32_scratch(t);
+   for (unsigned s = 0; s < 4; s++) {
+      LLVMValueRef idx[2] = { LLVMConstInt(t->i32, 0, false), LLVMConstInt(t->i32, s, false) };
+      LLVMBuildStore(t->b, LLVMBuildFMul(t->b, nacc[s], inv, ""),
+                     LLVMBuildGEP2(t->b, LLVMArrayType(t->f32, 4), out, idx, 2, ""));
+   }
+}
+
 /* The level and tap for a Q(VX_TEX_LOD_FRAC_BITS) λ, implicit or explicit. The
  * Vulkan LOD pipeline adds the sampler's mipLodBias and clamps to [minLod, maxLod];
  * min-vs-mag follows the CLAMPED λ (so minLod > 0 forces minification), and a
@@ -7134,6 +7284,81 @@ emit_tex_offset_uv(struct vp_tr *t, LLVMValueRef off_x, LLVMValueRef off_y,
                        LLVMBuildUIToFP(t->b, h0, t->f32, ""), ""), "voff");
 }
 
+/* emit_tex_sample's 2D implicit-LOD tail when the anisotropic mode is not sw. The
+ * format check (emit_tex_use_sw) picks the software sampler or the TEX unit
+ * exactly as for an isotropic sample, and the software arm is today's; on the
+ * unit an anisotropic descriptor composes its footprint from vx_tex probes. Under
+ * a_lazy the shader resolves the level and the footprint only on the arms that
+ * use them; the branches test descriptor bits, which a TEX stage's (draw-bound)
+ * descriptor holds uniform, so every arm keeps the whole quad. */
+static void
+emit_tex_2d_ff_aniso(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
+                     enum vp_aniso_mode mode, LLVMValueRef uf, LLVMValueRef vf,
+                     LLVMValueRef ux, LLVMValueRef vx, LLVMValueRef ux_hw, LLVMValueRef vx_hw,
+                     LLVMValueRef lod_bits, LLVMValueRef bias_q8)
+{
+   const bool lazy = mode == VP_ANISO_A_LAZY;
+   LLVMValueRef bias_an = tex->op == nir_texop_txb ? bias_q8 : NULL;
+   LLVMValueRef h_lod = NULL, h_filter = NULL;
+   LLVMValueRef an_n = NULL, an_du = NULL, an_dv = NULL, an_lod = NULL, an_filter = NULL;
+   LLVMValueRef use_sw = emit_tex_use_sw(t);
+   LLVMValueRef an_on;
+   if (!lazy) {
+      emit_tex_resolve_lod_for(t, tex, coord_ssa, lod_bits, bias_q8, &h_lod, &h_filter);
+      an_on = emit_tex_aniso(t, uf, vf, bias_an, &an_n, &an_du, &an_dv, &an_lod, &an_filter);
+   } else {
+      an_on = emit_tex_aniso_on(t);
+   }
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_sw  = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_sw");
+   LLVMBasicBlockRef bb_swa = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_sw_aniso");
+   LLVMBasicBlockRef bb_swi = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_sw_iso");
+   LLVMBasicBlockRef bb_hw  = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_hw");
+   LLVMBasicBlockRef bb_hwa = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_hw_aniso");
+   LLVMBasicBlockRef bb_hwi = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_hw_iso");
+   LLVMBasicBlockRef bb_mg  = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_merge");
+   LLVMBuildCondBr(t->b, use_sw, bb_sw, bb_hw);
+
+   /* software sampler: the format is beyond the unit */
+   LLVMPositionBuilderAtEnd(t->b, bb_sw);
+   LLVMValueRef texel = tex_f32_scratch(t);
+   if (lazy) {
+      emit_tex_resolve_lod_for(t, tex, coord_ssa, lod_bits, bias_q8, &h_lod, &h_filter);
+      emit_tex_aniso(t, uf, vf, bias_an, &an_n, &an_du, &an_dv, &an_lod, &an_filter);
+   }
+   LLVMBuildCondBr(t->b, an_on, bb_swa, bb_swi);
+   LLVMPositionBuilderAtEnd(t->b, bb_swa);
+   LLVMTypeRef params[10] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->i32,
+                              t->i32, t->i32, t->ptr };
+   LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 10, false);
+   LLVMValueRef afn = tex_sampler_decl(t, "gfx_tex_sample_aniso_f32", fty);
+   LLVMValueRef a[10] = { t->fs_texstate, ux, vx, an_du, an_dv, an_n,
+                          LLVMConstInt(t->i32, 0, false), an_lod, an_filter, texel };
+   LLVMBuildCall2(t->b, fty, afn, a, 10, "");
+   LLVMBuildBr(t->b, bb_mg);
+   LLVMPositionBuilderAtEnd(t->b, bb_swi);
+   emit_tex_sw_f32(t, ux, vx, h_lod, h_filter);
+   LLVMBuildBr(t->b, bb_mg);
+
+   /* TEX unit: composed footprint, or one isotropic sample */
+   LLVMPositionBuilderAtEnd(t->b, bb_hw);
+   LLVMBuildCondBr(t->b, an_on, bb_hwa, bb_hwi);
+   LLVMPositionBuilderAtEnd(t->b, bb_hwa);
+   if (lazy)
+      emit_tex_aniso(t, uf, vf, bias_an, &an_n, &an_du, &an_dv, &an_lod, &an_filter);
+   emit_tex_aniso_compose(t, ux, vx, an_n, an_du, an_dv, an_lod, an_filter);
+   LLVMBuildBr(t->b, bb_mg);
+   LLVMPositionBuilderAtEnd(t->b, bb_hwi);
+   if (lazy)
+      emit_tex_resolve_lod_for(t, tex, coord_ssa, lod_bits, bias_q8, &h_lod, &h_filter);
+   emit_tex_argb_to_f32_scratch(t, emit_tex_hw(t, ux_hw, vx_hw,
+      emit_tex_hw_op(t, h_lod, h_filter, NULL)));
+   LLVMBuildBr(t->b, bb_mg);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_mg);
+   emit_tex_unpack_f32(t, tex, texel);
+}
+
 /* A NIR texture op on the op's TEX stage (t->tex_stage) and its descriptor
  * (t->fs_texstate). The implicit λ comes from the quad's coordinate gradients, an
  * explicit one from the op, and both take the sampler's bias and LOD clamp. The
@@ -7652,6 +7877,16 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
     * and substitutes the taps that leave the texture. A mipmapped border sampler
     * still lands in software, on the mip bit -- which is the one border combination
     * the unit has no test for. */
+   /* An implicit-LOD 2D sample without a texel offset may walk an anisotropic
+    * footprint on the TEX unit (VORTEXPIPE_TEX_ANISO, emit_tex_2d_ff_aniso). */
+   const enum vp_aniso_mode amode =
+      (t->derivs && !t->tex_off_bits && (tex->op == nir_texop_tex || tex->op == nir_texop_txb))
+      ? vp_aniso_mode() : VP_ANISO_SW;
+   if (amode != VP_ANISO_SW) {
+      emit_tex_2d_ff_aniso(t, tex, coord_ssa, amode, uf, vf, ux, vx, ux_hw, vx_hw, lod_bits,
+                           bias_q8);
+      return;
+   }
    /* The level and tap are resolved once, before the branch (the derivatives
     * need the whole quad), and both arms sample with them: the TEX unit takes
     * them in its lod operand. */
