@@ -7711,6 +7711,30 @@ emit_tex_residency(struct vp_tr *t, nir_tex_instr *tex)
    ssa_set(t, tex->def.index, rc, LLVMBuildCall2(t->b, fty, fn, a, 8, "resident"));
 }
 
+/* Round a float texture result to the 16-bit destination NIR may have narrowed it
+ * to. lavapipe runs nir_opt_16bit_tex_image, which turns a float tex/txb/txd/txl/
+ * txf/txf_ms/tg4 whose every use is an f2f16 or pack_half_2x16 into one with a
+ * 16-bit def (Quake II RTX's TAA packs texelFetch(motion).xy so). Every sample path
+ * above leaves each component as its f32 bit pattern, but a 16-bit float lane holds
+ * the half's bits (as_float), so a consumer would read the f32's low mantissa half.
+ * Convert once here, after the op, for every path including the swizzle's 0.0/1.0.
+ * An integer def needs nothing: a 16-bit integer consumer reads the low half
+ * (norm_int_src), which is what the folded i2i16/u2u16 kept. */
+static void
+emit_tex_narrow_dest(struct vp_tr *t, nir_tex_instr *tex)
+{
+   if (tex->def.bit_size != 16 ||
+       nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
+      return;
+   for (unsigned c = 0; c < tex->def.num_components && c < VP_MAXC; c++) {
+      LLVMValueRef v = ssa_get(t, tex->def.index, c);
+      if (!v)
+         continue;
+      LLVMValueRef f = LLVMTypeOf(v) == t->f32 ? v : LLVMBuildBitCast(t->b, v, t->f32, "");
+      ssa_set(t, tex->def.index, c, from_float(t, f, 16));
+   }
+}
+
 /* A texture op. The fragment entry is handed its resident texture descriptor as a
  * kernel argument. Every other stage (compute, and the ray-tracing megashader built
  * on it) samples bindlessly: the texture handle is the device address of the
@@ -7873,6 +7897,7 @@ emit_instr(struct vp_tr *t, nir_instr *instr)
       break;
    case nir_instr_type_tex:
       emit_tex(t, nir_instr_as_tex(instr));
+      emit_tex_narrow_dest(t, nir_instr_as_tex(instr));
       break;
    case nir_instr_type_phi:
       emit_phi(t, nir_instr_as_phi(instr));
