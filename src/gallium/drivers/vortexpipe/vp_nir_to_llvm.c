@@ -4704,29 +4704,6 @@ emit_tex_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef lod)
    return LLVMBuildCall2(t->b, fnty, ia, a, 3, "texel");
 }
 
-/* vx_tex_pair (TEX format extension): vx_tex's operands, custom-1
- * funct3=VX_TEX_PAIR_FUNCT3; a wide format's B,A halves return in rd. */
-static LLVMValueRef
-emit_tex_hw_pair(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef lod)
-{
-   static_assert(VX_TEX_STAGE_COUNT == 2, "one encoding per TEX stage");
-   static_assert(VX_TEX_PAIR_FUNCT3 == 2, "the vx_tex_pair encoding below");
-   static const char *const insn[VX_TEX_STAGE_COUNT] = {
-      ".insn r4 43, 2, 0, $0, $1, $2, $3",
-      ".insn r4 43, 2, 1, $0, $1, $2, $3",
-   };
-   const char *s = insn[t->tex_stage];
-   LLVMTypeRef args[3] = { t->i32, t->i32, t->i32 };
-   LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 3, false);
-   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), "=r,r,r,r", 8,
-                                      /*HasSideEffects*/ true,
-                                      /*IsAlignStack*/ false,
-                                      LLVMInlineAsmDialectATT,
-                                      /*CanThrow*/ false);
-   LLVMValueRef a[3] = { u, v, lod };
-   return LLVMBuildCall2(t->b, fnty, ia, a, 3, "texel_ba");
-}
-
 /* vx_tex_cmp: a depth-compare sample on the op's TEX stage (custom-1 funct3=1,
  * R4-type, the stage in funct2). rs1/rs2 carry the S.23 coordinates with the
  * layer, level and lane filter above them, rs3 the f32 reference; rd returns the
@@ -6995,8 +6972,8 @@ emit_tex_reads_ba(struct vp_tr *t, unsigned read)
 /* A TEX-unit sample into the float[4] scratch slot. An A8R8G8B8 texel -- the FF
  * formats and the format extension's narrow ones -- expands as it always has. A
  * wide format (GFX_SW_TEX_FILTER_HW_WIDE) returns two IEEE halves per op: R,G,
- * then B,A from vx_tex_pair when the format has them (HW_WIDE4) and the shader
- * reads them through the view's swizzle, else (0, 1). The branches are on
+ * then B,A from a second op with VX_TEX_ARG_PAIR when the format has them
+ * (HW_WIDE4) and the shader reads them through the view's swizzle, else (0, 1). The branches are on
  * uniform descriptor bits. A draw that binds no wide-format texture
  * (routing.tex_wide clear) gets the A8R8G8B8 arm alone. Every HW sampling arm
  * goes through here, so a composition of HW probes (an anisotropic footprint)
@@ -7037,7 +7014,8 @@ emit_tex_hw_f32(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op
    LLVMBuildCondBr(t->b, wide4, bb_w4, bb_w2);
 
    LLVMPositionBuilderAtEnd(t->b, bb_w4);
-   emit_tex_halves_to_scratch(t, out, emit_tex_hw_pair(t, u, v, op), 2);
+   emit_tex_halves_to_scratch(t, out, emit_tex_hw(t, u, v, LLVMBuildOr(t->b, op,
+      LLVMConstInt(t->i32, 1u << VX_TEX_ARG_PAIR, false), "")), 2);
    LLVMBuildBr(t->b, bb_m);
 
    LLVMPositionBuilderAtEnd(t->b, bb_w2);
