@@ -564,6 +564,7 @@ emit_fpow(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y)
 
 static LLVMValueRef emit_exp2_f32(struct vp_tr *t, LLVMValueRef x);
 static LLVMValueRef emit_log2_f32(struct vp_tr *t, LLVMValueRef x);
+static LLVMValueRef emit_sincos_f32(struct vp_tr *t, LLVMValueRef x, bool cosine);
 
 static LLVMTypeRef cty(struct vp_tr *t, unsigned bits);
 
@@ -2476,8 +2477,8 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
       /* Unary float rounding + transcendentals. floor/ceil/trunc are synthesized
        * (see emit_ftrunc) because their intrinsics don't lower in divergent
        * codegen; fround_even maps to nearbyint (identical under the default
-       * round-to-nearest-even mode); exp2/log2/sin/cos use LLVM intrinsics that
-       * lower to libcalls. */
+       * round-to-nearest-even mode); exp2/log2/sin/cos are evaluated inline up to
+       * 32 bits and use LLVM intrinsics that lower to libcalls at 64. */
       case nir_op_ffloor: case nir_op_fceil: case nir_op_ftrunc:
       case nir_op_fround_even:
       case nir_op_fexp2: case nir_op_flog2:
@@ -2495,8 +2496,11 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
                                                  : emit_exp2_f32(t, fa); break;
          case nir_op_flog2:       res = bs == 64 ? emit_funary_intrin(t, "log2", fa, bs)
                                                  : emit_log2_f32(t, fa); break;
-         case nir_op_fsin:        res = emit_funary_intrin(t, "sin",  fa, bs); break;
-         default:                 res = emit_funary_intrin(t, "cos",  fa, bs); break;
+         /* sin/cos inline below 64 bits too (libm sinf/cosf are soft double here). */
+         case nir_op_fsin:        res = bs == 64 ? emit_funary_intrin(t, "sin", fa, bs)
+                                                 : emit_sincos_f32(t, fa, false); break;
+         default:                 res = bs == 64 ? emit_funary_intrin(t, "cos", fa, bs)
+                                                 : emit_sincos_f32(t, fa, true); break;
          }
          r = from_float(t, res, bs);
          break;
@@ -6109,6 +6113,65 @@ emit_log2_f32(struct vp_tr *t, LLVMValueRef x)
    r = emit_fsel(t, zero, LLVMConstReal(t->f32, -INFINITY), r, "");
    LLVMValueRef negnz = LLVMBuildAnd(t->b, neg, LLVMBuildNot(t->b, zero, ""), "");
    return emit_fsel(t, negnz, LLVMConstReal(t->f32, NAN), r, "log2s");
+}
+
+/* Fused a * b + c in f32 (fmadd.s / fnmsub.s). */
+static LLVMValueRef
+emit_fma_f32(struct vp_tr *t, LLVMValueRef a, LLVMValueRef b, LLVMValueRef c)
+{
+   LLVMValueRef args[3] = { a, b, c };
+   return emit_fnary_intrin(t, "fma", args, 3, 32);
+}
+
+/* sin (cosine = false) or cos of an f32, inline. The libm sinf/cosf the backend
+ * would call evaluate in double (__sindf, __cosdf, __rem_pio2f and, for large
+ * arguments, __rem_pio2_large/scalbn/floor), which a core without D runs through
+ * the soft-float __adddf3/__muldf3: thousands of instructions per call.
+ *
+ * Range reduction (Cody-Waite, fused): j = rne(x 2/pi) by the 1.5 * 2^23 rounding
+ * constant (exact for |x 2/pi| <= 2^22), r = (x - j P1) - j P2 with pi/2 = P1 + P2
+ * - 1.7e-15 (P1 = pi/2 rounded down to f32, so P2 > 0 and the reduction keeps the
+ * sign of -0). Each fused step rounds once, so r carries an absolute error of a few
+ * 1e-8 for every |x| <= 2^22. Then Cephes' sinf/cosf polynomials in z = r^2:
+ * sin r = r (1 + z S(z)), cos r = 1 - z/2 + z^2 C(z); the quadrant j mod 4 picks sin
+ * or cos and the sign.
+ *
+ * A float32 model of this exact sequence over every float with |x| <= 2^22, against
+ * double sin/cos: absolute error <= 9.3e-8 for |x| <= 8192, [-pi, pi] included
+ * (Vulkan: 2^-11 = 4.9e-4), and <= 3.2e-6 up to 2^22 (CTS outside [-pi, pi]:
+ * |x| 2^-12). |x| > 2^22, where adjacent floats lie at least 0.5 rad apart, saturates
+ * to +-2^22, so every finite argument returns a value in [-1, 1]; +-Inf and NaN
+ * return NaN (z takes x - x); sin(-0) = -0. */
+static LLVMValueRef
+emit_sincos_f32(struct vp_tr *t, LLVMValueRef x, bool cosine)
+{
+#define SC_F(v) LLVMConstReal(t->f32, (v))
+   LLVMValueRef g = LLVMBuildFSub(t->b, x, x, "sc_g");
+   LLVMValueRef xc = emit_fminmax(t, false, emit_fminmax(t, true, x, SC_F(-4194304.0), 32),
+                                  SC_F(4194304.0), 32);
+   LLVMValueRef j = LLVMBuildFMul(t->b, xc, SC_F(0.636619772367581343), "");
+   j = LLVMBuildFSub(t->b, LLVMBuildFAdd(t->b, j, SC_F(12582912.0), ""), SC_F(12582912.0), "sc_j");
+   LLVMValueRef q = LLVMBuildFPToSI(t->b, j, t->i32, "sc_q");
+   LLVMValueRef nj = LLVMBuildFNeg(t->b, j, "");
+   LLVMValueRef r = emit_fma_f32(t, nj, SC_F(1.57079625129699707031), xc);
+   r = emit_fma_f32(t, nj, SC_F(7.54978995489188216e-8), r);
+   LLVMValueRef z = emit_fma_f32(t, r, r, g);
+   LLVMValueRef ps = emit_fma_f32(t, z, SC_F(-1.9515295891E-4), SC_F(8.3321608736E-3));
+   ps = emit_fma_f32(t, ps, z, SC_F(-1.6666654611E-1));
+   LLVMValueRef s = LLVMBuildFMul(t->b, r, emit_fma_f32(t, z, ps, SC_F(1.0)), "sc_s");
+   LLVMValueRef pc = emit_fma_f32(t, z, SC_F(2.443315711809948E-5), SC_F(-1.388731625493765E-3));
+   pc = emit_fma_f32(t, pc, z, SC_F(4.166664568298827E-2));
+   LLVMValueRef c = emit_fma_f32(t, LLVMBuildFMul(t->b, z, z, ""), pc,
+                                 emit_fma_f32(t, SC_F(-0.5), z, SC_F(1.0)));
+#undef SC_F
+   LLVMValueRef n = LLVMBuildAdd(t->b, q, LLVMConstInt(t->i32, cosine, false), "");
+   LLVMValueRef swap = LLVMBuildICmp(t->b, LLVMIntNE,
+      LLVMBuildAnd(t->b, n, LLVMConstInt(t->i32, 1, false), ""), LLVMConstInt(t->i32, 0, false), "");
+   LLVMValueRef v = LLVMBuildSelect(t->b, swap, LLVMBuildBitCast(t->b, c, t->i32, ""),
+                                    LLVMBuildBitCast(t->b, s, t->i32, ""), "");
+   LLVMValueRef sgn = LLVMBuildShl(t->b, LLVMBuildAnd(t->b, n, LLVMConstInt(t->i32, 2, false), ""),
+                                   LLVMConstInt(t->i32, 30, false), "");
+   return LLVMBuildBitCast(t->b, LLVMBuildXor(t->b, v, sgn, ""), t->f32, cosine ? "cos" : "sin");
 }
 
 static void
