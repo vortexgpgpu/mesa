@@ -294,7 +294,14 @@ struct vp_raster_pool {
    vx_buffer_h ms_buf;
    uint64_t    ms_dev;
    uint64_t    ms_bytes;
+   /* The rasterizer's geometry front end reads each front-end pass's pipe_arg_t
+    * from here (VX_DCR_GEOM_ARG): a draw's pass i takes slot i, in chunks of
+    * VP_GEOM_ARG_CHUNK slots allocated as a draw first needs them and kept for
+    * later draws. */
+   std::vector<vx_buffer_h> geom_chunks;
+   std::vector<uint64_t>    geom_chunk_dev;
 };
+#define VP_GEOM_ARG_CHUNK 64u
 
 extern "C" struct vp_raster_pool *
 vp_raster_pool_create(void)
@@ -317,6 +324,8 @@ vp_raster_pool_destroy(struct vp_raster_pool *pool)
    if (pool->xfb_buf)      vx_buffer_release(pool->xfb_buf);
    if (pool->ia_buf)       vx_buffer_release(pool->ia_buf);
    if (pool->ms_buf)       vx_buffer_release(pool->ms_buf);
+   for (vx_buffer_h b : pool->geom_chunks)
+      vx_buffer_release(b);
    delete pool;
 }
 
@@ -2152,9 +2161,8 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
    vx_buffer_h vsbuf = NULL, tbuf = NULL, fabuf = NULL, ia_user_buf = NULL;
    /* The geometry stage's records and primitive list. */
    vx_buffer_h gsbuf = NULL, plbuf = NULL, scanbuf = NULL, gxbuf = NULL;
-   /* Each front-end pass's pipe_arg_t, where the rasterizer's geometry front
-    * end reads it (VX_DCR_GEOM_ARG). */
-   std::vector<vx_buffer_h> geom_bufs;
+   /* Front-end passes of the draw staged for the geometry front end. */
+   uint32_t geom_passes = 0;
    /* Read by the queue, so they live until it drains. */
    gfx_ia_t ia_rec;
    ia_arg_t ia_args[3];
@@ -3571,17 +3579,28 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
             ka.prim_base = base;
             ka.num_tris = n;
             ka.num_tris_addr = count_addr;
-            vx_buffer_h gb = NULL;
-            uint64_t gd = 0;
-            if (vx_buffer_create(dev, sizeof(pipe_arg_t), VX_MEM_READ, &gb) != VX_SUCCESS ||
-                vx_buffer_address(gb, &gd) != VX_SUCCESS ||
-                stage_write(gb, 0, &ka, sizeof(ka)) != VX_SUCCESS) {
-               if (gb)
-                  vx_buffer_release(gb);
+            const uint32_t gi = geom_passes++;
+            const uint32_t chunk = gi / VP_GEOM_ARG_CHUNK;
+            if (chunk >= pool->geom_chunks.size()) {
+               vx_buffer_h gb = NULL;
+               uint64_t gdev = 0;
+               if (vx_buffer_create(dev, VP_GEOM_ARG_CHUNK * sizeof(pipe_arg_t), VX_MEM_READ,
+                                    &gb) != VX_SUCCESS ||
+                   vx_buffer_address(gb, &gdev) != VX_SUCCESS) {
+                  if (gb)
+                     vx_buffer_release(gb);
+                  geom_err = true;
+                  return;
+               }
+               pool->geom_chunks.push_back(gb);
+               pool->geom_chunk_dev.push_back(gdev);
+            }
+            const uint64_t goff = (uint64_t)(gi % VP_GEOM_ARG_CHUNK) * sizeof(pipe_arg_t);
+            const uint64_t gd = pool->geom_chunk_dev[chunk] + goff;
+            if (stage_write(pool->geom_chunks[chunk], goff, &ka, sizeof(ka)) != VX_SUCCESS) {
                geom_err = true;
                return;
             }
-            geom_bufs.push_back(gb);
             if (!unit_state) {
                UNIT_STATE();
                unit_state = true;
@@ -4464,8 +4483,6 @@ done:
    if (scanbuf) vx_buffer_release(scanbuf);
    if (gxbuf) vx_buffer_release(gxbuf);
    if (fabuf) vx_buffer_release(fabuf);
-   for (vx_buffer_h b : geom_bufs)
-      vx_buffer_release(b);
    if (ia_user_buf) vx_buffer_release(ia_user_buf);
    if (fs_desc_buf) vx_buffer_release(fs_desc_buf);
    for (vx_buffer_h b : fs_cbuf_bufs)
