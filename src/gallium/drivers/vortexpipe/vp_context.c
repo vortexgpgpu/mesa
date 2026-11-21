@@ -4844,6 +4844,43 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
    return true;
 }
 
+/* Descriptor-mode TEX: mark a bindless texture's resident descriptor as one the
+ * TEX unit may read (GFX_SW_TEX_FILTER_HW_DESC, gfx_tex_desc.h), with its result
+ * class (HW_WIDE/HW_WIDE4), when the unit decodes its format and addresses it:
+ * a 1D/2D/array/cube colour view, single-sample, not sparse, its base and level
+ * offsets 16-byte aligned (whole blocks and wide texels), and a half-float
+ * format only with an averaging, borderless sampler (as for in-place sampling,
+ * vp_tex_ensure). The software sampler ignores the bits, so a texture that does
+ * not qualify, or a device without the capability, keeps it. */
+static void
+vp_texstate_desc_mark(struct pipe_context *pipe, gfx_sw_texstate_t *ts,
+                      const struct vp_tex_params *tp, enum pipe_texture_target target)
+{
+   const struct vp_screen *vps = vp_reg_get(pipe->screen);
+   if (!vps || !vps->has_tex_desc || ts->levels == 0)
+      return;
+   if (target == PIPE_BUFFER || target == PIPE_TEXTURE_3D || tp->is_3d ||
+       tp->samples > 1 || tp->sparse.bitmap)
+      return;
+   const uint32_t fmt = ts->format;
+   const uint32_t cls = vp_tex_fmt_class(fmt);
+   const bool ff = fmt <= (uint32_t)VX_TEX_FORMAT_FF_MAX;
+   if (!cls && !ff)
+      return;
+   const bool wide = cls >= 2u;
+   if (wide && (tp->reduction != VX_TEX_REDUCTION_AVG ||
+                tp->wrap_u == VX_TEX_WRAP_BORDER || tp->wrap_v == VX_TEX_WRAP_BORDER))
+      return;
+   if ((ts->base & 15u) || (ts->base >> 6) > 0xffffffffull)
+      return;
+   for (uint32_t l = 0; l < ts->levels && l <= (uint32_t)VX_TEX_LOD_MAX; l++)
+      if (ts->mip_off[l] & 15u)
+         return;
+   ts->filter |= GFX_SW_TEX_FILTER_HW_DESC
+              |  (wide ? GFX_SW_TEX_FILTER_HW_WIDE : 0u)
+              |  (cls == 3u ? GFX_SW_TEX_FILTER_HW_WIDE4 : 0u);
+}
+
 /* The SW-sampler descriptor of texture descriptor `d` sampled with sampler
  * descriptor `sd` (the same one for a combined image sampler): the texture made
  * resident from its recorded view, the sampler its descriptor names by
@@ -4908,6 +4945,7 @@ vp_texstate_from_descs(struct pipe_context *pipe, struct vp_context *vp,
    }
 
    vp_texstate_fill(out, tex_dev, &tp);
+   vp_texstate_desc_mark(pipe, out, &tp, v->target);
    return 1;
 }
 

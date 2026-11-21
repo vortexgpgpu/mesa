@@ -331,6 +331,9 @@ struct vp_tr {
    bool           sw_om;
    bool           sw_raster;  /* FS is the one-warp-per-tile SW-raster kernel */
    bool           tex_wide;   /* routing.tex_wide: HW samples carry the wide arm */
+   /* Descriptor-mode TEX (emit_tex_desc): the HW arm names the warp's
+    * VX_CSR_TEX_DESC descriptor instead of a DCR stage. */
+   bool           tex_desc_mode;
    /* The channels of the sample being emitted the shader reads (bit c), for
     * emit_tex_hw_f32 to skip a wide format's B,A op nobody reads; 0xf when
     * unknown. */
@@ -4745,7 +4748,12 @@ emit_tex_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef lod)
       ".insn r4 43, 5, 0, $0, $1, $2, $3",
       ".insn r4 43, 5, 1, $0, $1, $2, $3",
    };
-   const char *s = insn[t->tex_stage];
+   /* Descriptor-mode TEX: funct2 bit VX_TEX_FUNCT2_DESC names the warp's
+    * VX_CSR_TEX_DESC descriptor (emit_tex_desc). */
+   static_assert(VX_TEX_FUNCT2_DESC == 2, "descriptor-mode funct2");
+   const char *s = t->tex_desc_mode ? ".insn r4 43, 5, 2, $0, $1, $2, $3"
+                                    : insn[t->tex_stage];
+   const bool desc = t->tex_desc_mode;
    LLVMTypeRef args[3] = { t->i32, t->i32, t->i32 };
    LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 3, false);
    LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), "=r,r,r,r", 8,
@@ -4754,7 +4762,10 @@ emit_tex_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef lod)
                                       LLVMInlineAsmDialectATT,
                                       /*CanThrow*/ false);
    LLVMValueRef a[3] = { u, v, lod };
-   return LLVMBuildCall2(t->b, fnty, ia, a, 3, "texel");
+   LLVMValueRef c = LLVMBuildCall2(t->b, fnty, ia, a, 3, "texel");
+   /* A descriptor-mode request reads the warp's VX_CSR_TEX_DESC: keep it in the
+    * trip of the handle loop whose lanes set it (emit_tex_desc). */
+   return desc ? vp_convergent(t, c) : c;
 }
 
 /* vx_tex_cmp: a depth-compare sample on the op's TEX stage (custom-1 funct3=1,
@@ -5008,6 +5019,19 @@ emit_cube_face_fx(struct vp_tr *t, LLVMValueRef sc, LLVMValueRef tc, LLVMValueRe
 static LLVMValueRef
 emit_tex_use_sw(struct vp_tr *t)
 {
+   if (t->tex_desc_mode) {
+      /* Descriptor mode: the unit reads the descriptors the driver marked
+       * (GFX_SW_TEX_FILTER_HW_DESC); a texel offset into a mipmapped texture
+       * stays software, as on the stage path. */
+      LLVMValueRef fw = emit_tex_filter_word(t);
+      LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+      LLVMValueRef no_desc = LLVMBuildICmp(t->b, LLVMIntEQ, LLVMBuildAnd(t->b, fw,
+         LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_DESC, false), ""), zero, "no_hw_desc");
+      if (!t->tex_off_bits)
+         return no_desc;
+      return LLVMBuildOr(t->b, no_desc, LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, fw,
+         LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_MIP_ENABLE, false), ""), zero, ""), "tex_use_sw");
+   }
    const uint32_t bits = GFX_SW_TEX_FILTER_EXT_FORMAT | GFX_SW_TEX_FILTER_TILED |
                          (t->tex_off_bits ? GFX_SW_TEX_FILTER_MIP_ENABLE : 0u);
    return LLVMBuildICmp(t->b, LLVMIntNE,
@@ -8408,6 +8432,156 @@ emit_tex_narrow_dest(struct vp_tr *t, nir_tex_instr *tex)
    }
 }
 
+/* Descriptor-mode TEX (VX_ISA_EXT_TEX_DESC): which bindless ops of a non-fragment
+ * stage go through emit_tex_desc. An explicit-LOD float sample (textureLod, and
+ * textureGrad, which lavapipe lowers to it) of a 1D/2D, array or cube view,
+ * without a comparison, texel offset or residency code: the ops the stage path
+ * samples on the unit with the LOD resolved in the shader. Everything else (and
+ * a fragment shader, whose quads need the derivatives the per-handle loop would
+ * split) keeps the software sampler. VORTEXPIPE_TEX_DESC=0 turns it off. */
+static bool
+emit_tex_desc_eligible(struct vp_tr *t, nir_tex_instr *tex)
+{
+   static int env = -1;
+   if (env < 0) {
+      const char *e = getenv("VORTEXPIPE_TEX_DESC");
+      env = !(e && e[0] == '0');
+   }
+   if (!env || !vp_compile_tex_desc() || t->is_fs)
+      return false;
+   if (tex->op != nir_texop_txl || tex->is_shadow || tex->is_sparse || tex->def.bit_size != 32)
+      return false;
+   if (nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
+      return false;
+   if (nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_comparator) >= 0)
+      return false;
+   switch (tex->sampler_dim) {
+   case GLSL_SAMPLER_DIM_1D:
+   case GLSL_SAMPLER_DIM_2D:
+      return true;
+   case GLSL_SAMPLER_DIM_CUBE:
+      return !tex->is_array;
+   default:
+      return false;
+   }
+}
+
+/* Descriptor-mode TEX: one request for the active lanes, which all hold the
+ * handle `h` (the descriptor's address): set the warp's VX_CSR_TEX_DESC and emit
+ * the stage path's sample with `h` as its uniform descriptor, the HW arm naming
+ * the descriptor (t->tex_desc_mode). The result lands in tex->def. */
+static void
+emit_tex_desc_take(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef h)
+{
+   char s[48];
+   snprintf(s, sizeof s, "csrw %u, $0", (unsigned)VX_CSR_TEX_DESC);
+   LLVMTypeRef at[1] = { t->i32 };
+   LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), at, 1, false);
+   LLVMValueRef ia = LLVMGetInlineAsm(fty, s, strlen(s), "r", 1, true, false,
+                                      LLVMInlineAsmDialectATT, false);
+   LLVMValueRef a[1] = { h };
+   vp_convergent(t, LLVMBuildCall2(t->b, fty, ia, a, 1, ""));
+   LLVMValueRef saved_ts = t->fs_texstate;
+   const bool saved_sw = t->sw_tex, saved_wide = t->tex_wide;
+   const unsigned saved_stage = t->tex_stage;
+   t->fs_texstate = LLVMBuildIntToPtr(t->b, LLVMBuildZExt(t->b, h, t->i64, ""), t->ptr,
+                                      "desc_texstate");
+   t->sw_tex = false;
+   t->tex_wide = true;
+   t->tex_stage = 0;
+   t->tex_desc_mode = true;
+   emit_tex_sample(t, tex);
+   t->tex_desc_mode = false;
+   t->fs_texstate = saved_ts;
+   t->sw_tex = saved_sw;
+   t->tex_wide = saved_wide;
+   t->tex_stage = saved_stage;
+}
+
+/* Descriptor-mode TEX: a bindless sample of a non-fragment stage. The handle --
+ * the address of the texture's resident descriptor, `ts_addr` -- may differ per
+ * lane, while the unit reads one descriptor per request (VX_CSR_TEX_DESC is
+ * warp-uniform). So the warp walks its distinct handles: each trip takes the
+ * handle of the lowest lane still to sample, and the lanes holding it sample
+ * with that descriptor as a uniform one -- the stage path's TEX/software routing
+ * on its bits (emit_tex_use_sw, descriptor mode), its wide-format arms on its
+ * class -- writing their result to a private slot. A dynamically uniform handle
+ * takes one trip. */
+static void
+emit_tex_desc(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef ts_addr)
+{
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   const unsigned nc = tex->def.num_components;
+   LLVMTypeRef i1 = LLVMInt1TypeInContext(t->ctx);
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef h32 = LLVMBuildTrunc(t->b, ts_addr, t->i32, "desc_h");
+   /* Every op takes the loop, a dynamically uniform handle one trip: NIR's own
+    * non-uniform lowering (nir_lower_non_uniform_access, which clears
+    * texture_non_uniform) wraps the op in a readfirstlane loop whose body the
+    * device compiler runs once for all lanes after predication -- each with its
+    * own handle, which is right for a per-lane access and wrong for a
+    * warp-uniform VX_CSR_TEX_DESC. Only this loop's trips make it uniform. */
+   /* The per-lane result slots, allocated in the entry block (tex_f32_scratch). */
+   LLVMValueRef res[4];
+   {
+      LLVMBasicBlockRef cur = LLVMGetInsertBlock(t->b);
+      LLVMValueRef first = LLVMGetFirstInstruction(t->entry);
+      if (first)
+         LLVMPositionBuilderBefore(t->b, first);
+      else
+         LLVMPositionBuilderAtEnd(t->b, t->entry);
+      for (unsigned c = 0; c < nc; c++)
+         res[c] = LLVMBuildAlloca(t->b, t->i32, "desc_res");
+      LLVMPositionBuilderAtEnd(t->b, cur);
+   }
+   LLVMBasicBlockRef bb_pre = LLVMGetInsertBlock(t->b);
+   LLVMBasicBlockRef bb_loop = LLVMAppendBasicBlockInContext(t->ctx, fn, "desc_loop");
+   LLVMBasicBlockRef bb_take = LLVMAppendBasicBlockInContext(t->ctx, fn, "desc_take");
+   LLVMBasicBlockRef bb_next = LLVMAppendBasicBlockInContext(t->ctx, fn, "desc_next");
+   LLVMBasicBlockRef bb_exit = LLVMAppendBasicBlockInContext(t->ctx, fn, "desc_exit");
+   LLVMBuildBr(t->b, bb_loop);
+
+   /* done: this lane has sampled. The loop runs while any lane has not. */
+   LLVMPositionBuilderAtEnd(t->b, bb_loop);
+   LLVMValueRef done = LLVMBuildPhi(t->b, i1, "desc_done");
+   LLVMValueRef todo = emit_ballot(t, LLVMBuildZExt(t->b, LLVMBuildNot(t->b, done, ""),
+                                                   t->i32, ""));
+   LLVMValueRef low = emit_int_intrin(t, "cttz", todo);
+   LLVMValueRef h0 = emit_shfl_idx(t, h32, low);
+   LLVMValueRef take = LLVMBuildAnd(t->b, LLVMBuildNot(t->b, done, ""),
+                                    LLVMBuildICmp(t->b, LLVMIntEQ, h32, h0, ""), "desc_take");
+   LLVMBuildCondBr(t->b, take, bb_take, bb_next);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_take);
+   emit_tex_desc_take(t, tex, h0);
+   for (unsigned c = 0; c < nc; c++) {
+      LLVMValueRef v = ssa_get(t, tex->def.index, c);
+      if (LLVMTypeOf(v) != t->i32)
+         v = LLVMBuildBitCast(t->b, v, t->i32, "");
+      LLVMBuildStore(t->b, v, res[c]);
+   }
+   LLVMBasicBlockRef bb_take_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_next);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_next);
+   LLVMValueRef done2 = LLVMBuildPhi(t->b, i1, "desc_done2");
+   LLVMValueRef in2[2] = { LLVMConstInt(i1, 1, false), done };
+   LLVMBasicBlockRef bb2[2] = { bb_take_end, bb_loop };
+   LLVMAddIncoming(done2, in2, bb2, 2);
+   LLVMValueRef left = emit_ballot(t, LLVMBuildZExt(t->b, LLVMBuildNot(t->b, done2, ""),
+                                                   t->i32, ""));
+   LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntNE, left, zero, ""), bb_loop, bb_exit);
+
+   LLVMValueRef in1[2] = { LLVMConstInt(i1, 0, false), done2 };
+   LLVMBasicBlockRef bb1[2] = { bb_pre, bb_next };
+   LLVMAddIncoming(done, in1, bb1, 2);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_exit);
+   for (unsigned c = 0; c < nc; c++)
+      ssa_set(t, tex->def.index, c, LLVMBuildLoad2(t->b, t->i32, res[c], "desc_r"));
+}
+
 /* A texture op. The fragment entry is handed its resident texture descriptor as a
  * kernel argument. Every other stage (compute, and the ray-tracing megashader built
  * on it) samples bindlessly: the texture handle is the device address of the
@@ -8527,6 +8701,10 @@ emit_tex(struct vp_tr *t, nir_tex_instr *tex)
          return;
       ts_addr = LLVMBuildLoad2(t->b, t->i64,
          LLVMBuildIntToPtr(t->b, ent, t->ptr, ""), "texstate_addr");
+   }
+   if (emit_tex_desc_eligible(t, tex)) {
+      emit_tex_desc(t, tex, ts_addr);
+      return;
    }
    LLVMValueRef saved_ts = t->fs_texstate;
    bool saved_sw = t->sw_tex;

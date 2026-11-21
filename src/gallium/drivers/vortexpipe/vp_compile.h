@@ -78,6 +78,10 @@ void vp_compile_set_zacas(bool zacas);
  * shader emits the wide-format sampling arm. */
 void vp_compile_set_tex_fmt(bool on);
 bool vp_compile_tex_fmt(void);
+/* Descriptor-mode TEX (VX_ISA_EXT_TEX_DESC): compute and ray-tracing samples of a
+ * unit-readable descriptor go to the TEX unit by descriptor address. */
+void vp_compile_set_tex_desc(bool on);
+bool vp_compile_tex_desc(void);
 
 /* The device runs every 64-bit integer atomic as one AMO: native .D on a
  * 64-bit device, register-pair .D (AMO64) on a 32-bit one. The int64-atomic

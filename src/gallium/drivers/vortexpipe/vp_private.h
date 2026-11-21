@@ -98,6 +98,8 @@ struct vp_screen {
    bool     has_tex_fmt;   /* VX_ISA_EXT_TEX_FMT: the TEX unit decodes BC1-7,
                             * half/packed float, sRGB, snorm and packed 16-bit
                             * formats in the canonical layout (in place). */
+   bool     has_tex_desc;  /* VX_ISA_EXT_TEX_DESC: a vx_tex may name its texture
+                            * by descriptor address (any stage, bindless). */
    bool     has_zacas;     /* VX_ISA_EXT_ZACAS: compare-and-swap is one AMO. */
    bool     has_geom;      /* VX_ISA_EXT_GEOM: the rasterizer sets up a pass's
                             * primitives itself from its pipe_arg_t

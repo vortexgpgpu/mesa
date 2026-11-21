@@ -450,6 +450,23 @@ vp_compile_tex_fmt(void)
 {
    return vp_tex_fmt;
 }
+
+/* Descriptor-mode TEX (VX_ISA_EXT_TEX_DESC): a non-fragment stage samples a
+ * texture whose descriptor the unit can read on the TEX unit, naming it by
+ * descriptor address (vp_nir_to_llvm.c emit_tex_desc). */
+static bool vp_tex_desc;
+
+void
+vp_compile_set_tex_desc(bool on)
+{
+   vp_tex_desc = on;
+}
+
+bool
+vp_compile_tex_desc(void)
+{
+   return vp_tex_desc;
+}
 static bool vp_int64_atomics;
 
 void
