@@ -37,6 +37,7 @@
 #include "vp_raster.h"
 #include "gfx_frontend_abi.h" /* SETUP_CULL_* device face-cull modes */
 #include "gfx_tess.h"         /* GFX_TESS_MODE_* */
+#include "gfx_tex_desc.h"     /* descriptor-mode TEX: HW_LAYOUT index, canonical layouts */
 
 #include "pipe/p_state.h"     /* full struct pipe_compute_state */
 #include "util/u_dual_blend.h"
@@ -4846,15 +4847,22 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
 
 /* Descriptor-mode TEX: mark a bindless texture's resident descriptor as one the
  * TEX unit may read (GFX_SW_TEX_FILTER_HW_DESC, gfx_tex_desc.h), with its result
- * class (HW_WIDE/HW_WIDE4), when the unit decodes its format and addresses it:
- * a 1D/2D/array/cube colour view, single-sample, not sparse, its base and level
- * offsets 16-byte aligned (whole blocks and wide texels), and a half-float
- * format only with an averaging, borderless sampler (as for in-place sampling,
- * vp_tex_ensure). The software sampler ignores the bits, so a texture that does
- * not qualify, or a device without the capability, keeps it. */
+ * class (HW_WIDE/HW_WIDE4) and the canonical layout the unit addresses it with
+ * (the HW_LAYOUT index), when the unit decodes its format and addresses it: a
+ * 1D/2D/array/cube colour view, single-sample, not sparse, its base and level
+ * offsets 16-byte aligned (whole blocks and wide texels), a half-float format
+ * only with an averaging, borderless sampler (as for in-place sampling,
+ * vp_tex_ensure), and one of the format extension's canonical layouts
+ * reproducing every level's pitches (vp_tex_fmt_layout: the in-place layout,
+ * or that of the A8R8G8B8 pack). The software sampler ignores the bits, so a
+ * texture that does not qualify, or a device without the capability, keeps
+ * it. VORTEXPIPE_TEX_DESC_EXPLICIT=1 also marks the textures no canonical
+ * layout reproduces (layout index 0: the explicit-pitch form, a SimX
+ * comparison model the RTL does not build), =2 marks every one so. */
 static void
 vp_texstate_desc_mark(struct pipe_context *pipe, gfx_sw_texstate_t *ts,
-                      const struct vp_tex_params *tp, enum pipe_texture_target target)
+                      const struct vp_tex_params *tp, enum pipe_texture_target target,
+                      enum pipe_format vfmt)
 {
    const struct vp_screen *vps = vp_reg_get(pipe->screen);
    if (!vps || !vps->has_tex_desc || ts->levels == 0)
@@ -4873,10 +4881,35 @@ vp_texstate_desc_mark(struct pipe_context *pipe, gfx_sw_texstate_t *ts,
       return;
    if ((ts->base & 15u) || (ts->base >> 6) > 0xffffffffull)
       return;
-   for (uint32_t l = 0; l < ts->levels && l <= (uint32_t)VX_TEX_LOD_MAX; l++)
+   const uint32_t levels = MIN2(ts->levels, (uint32_t)VX_TEX_LOD_MAX + 1u);
+   for (uint32_t l = 0; l < levels; l++)
       if (ts->mip_off[l] & 15u)
          return;
+   /* The canonical layout that reproduces every level's pitches: of the
+    * texture's own storage (bytes per texel or block of the view's format), or
+    * of the A8R8G8B8 pack's tight rows. */
+   uint32_t layout = 0;
+   if (tp->hw_class)
+      layout = tp->hw_layout;
+   else if (fmt == VX_TEX_FORMAT_A8R8G8B8 ? !vp_tex_fmt_layout(tp, levels, 4u, false, &layout)
+            : !vp_tex_fmt_layout(tp, levels, util_format_get_blocksize(vfmt),
+                                 util_format_is_compressed(vfmt), &layout))
+      layout = 0;
+   uint32_t index = 0;
+   for (uint32_t i = 1; layout && i < GFX_TEX_DESC_NUM_LAYOUTS; i++)
+      if (gfx_tex_desc_layout(i) == layout)
+         index = i;
+   static int explicit_env = -1;
+   if (explicit_env < 0) {
+      const char *e = getenv("VORTEXPIPE_TEX_DESC_EXPLICIT");
+      explicit_env = e ? atoi(e) : 0;
+   }
+   if (explicit_env >= 2)
+      index = 0;
+   if (!index && !explicit_env)
+      return;
    ts->filter |= GFX_SW_TEX_FILTER_HW_DESC
+              |  (index << GFX_SW_TEX_FILTER_HW_LAYOUT_SHIFT)
               |  (wide ? GFX_SW_TEX_FILTER_HW_WIDE : 0u)
               |  (cls == 3u ? GFX_SW_TEX_FILTER_HW_WIDE4 : 0u);
 }
@@ -4945,7 +4978,7 @@ vp_texstate_from_descs(struct pipe_context *pipe, struct vp_context *vp,
    }
 
    vp_texstate_fill(out, tex_dev, &tp);
-   vp_texstate_desc_mark(pipe, out, &tp, v->target);
+   vp_texstate_desc_mark(pipe, out, &tp, v->target, vfmt);
    return 1;
 }
 

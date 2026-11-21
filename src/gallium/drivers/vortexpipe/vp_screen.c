@@ -2113,9 +2113,11 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vp_tex_fmt_set_bptc((isa & VX_ISA_EXT_TEX_BPTC) != 0 || getenv("VORTEXPIPE_IGNORE_TEX_BPTC"));
 #endif
 #ifdef VX_ISA_EXT_TEX_DESC
-         /* Descriptor-mode TEX uses the format extension's formats and layout. */
+         /* Descriptor-mode TEX uses the format extension's formats and layout;
+          * its handle is a 32-bit device address (the unit exists at XLEN=32
+          * only, where its misa bit is set). */
          vps->has_tex_desc = vps->has_tex_fmt && (isa & VX_ISA_EXT_TEX_DESC) != 0 &&
-                             !getenv("VORTEXPIPE_NO_TEX_DESC");
+                             !vp_xlen_is_64() && !getenv("VORTEXPIPE_NO_TEX_DESC");
 #else
          vps->has_tex_desc = false;
 #endif
