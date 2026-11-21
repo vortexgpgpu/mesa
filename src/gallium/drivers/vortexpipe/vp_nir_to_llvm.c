@@ -101,32 +101,37 @@
 #define VP_TEX_IN_SLOT          22
 #define VP_TEX_OUT_SLOT         24
 
-/* vortex::graphics::rast_prim_t layout (sw/common/vx_gfx_abi.h, FIXEDPOINT):
+/* The words of a primitive record the fragment shader reads are the read set
+ * sw/common/gfx_frontend_abi.h defines (GFX_FS_PRIM_*): the fixed-function
+ * geometry front end writes exactly those, so the offsets here are that set and
+ * a word read outside it would read nothing the unit wrote.
+ *
+ * vortex::graphics::rast_prim_t layout (sw/common/vx_gfx_abi.h, FIXEDPOINT):
  * the scissor rectangle (8B), vec3e_t edges[3] (36B), then the depth plane
  * rast_attribs_t.z {x,y,z} of fixed24.
  * The varying planes after it belong to the native path; a vortexpipe draw leaves
  * them unset and interpolates the VS records through rast_vary_t instead. The
  * record pitch itself is VP_RAST_PRIM_STRIDE (vp_nir_to_llvm.h), shared with the
  * DCR writer in vp_raster.cpp. */
-#define VP_RAST_ATTR_Z       44
+#define VP_RAST_ATTR_Z       GFX_FS_PRIM_ZPLANE
 /* The depth bias the plane includes (SETUP_PRIM_DEPTH_BIAS): rast_attribs_t.r.x,
  * a plane a coverage-only record leaves unused. */
-#define VP_RAST_ATTR_BIAS    56
+#define VP_RAST_ATTR_BIAS    GFX_FS_PRIM_BIAS
 /* A point's window centre and size (SETUP_PRIM_POINT_PLANE): rast_attribs_t.g,
  * three floats. */
-#define VP_RAST_ATTR_POINT   68
+#define VP_RAST_ATTR_POINT   GFX_FS_PRIM_POINT
 /* A line's stipple-counter plane (SETUP_PRIM_STIPPLE_PLANE): rast_attribs_t.b. */
-#define VP_RAST_ATTR_STIPPLE 80
+#define VP_RAST_ATTR_STIPPLE GFX_FS_PRIM_STIPPLE
 /* A smooth line's coverage terms (SETUP_PRIM_SMOOTH_*): rast_attribs_t.a, u, v. */
-#define VP_RAST_ATTR_ACROSS  92
-#define VP_RAST_ATTR_ALONG   104
-#define VP_RAST_ATTR_SMOOTH  116
+#define VP_RAST_ATTR_ACROSS  GFX_FS_PRIM_ACROSS
+#define VP_RAST_ATTR_ALONG   GFX_FS_PRIM_ALONG
+#define VP_RAST_ATTR_SMOOTH  GFX_FS_PRIM_SMOOTH
 /* The depth plane in float (SETUP_PRIM_ZFLOAT_PLANE, _ORIGIN): rast_attribs_t.w0
  * holds the gradients and the depth at the origin w1 holds. */
-#define VP_RAST_ATTR_ZFLOAT  140
-#define VP_RAST_ATTR_ZORIGIN 152
+#define VP_RAST_ATTR_ZFLOAT  GFX_FS_PRIM_ZFLOAT
+#define VP_RAST_ATTR_ZORIGIN GFX_FS_PRIM_ZORIGIN
 /* The per-primitive winding EdgeEquation flipped away, which is gl_FrontFacing. */
-#define VP_RAST_PRIM_FACING    212
+#define VP_RAST_PRIM_FACING    GFX_FS_PRIM_FACING
 
 /* VS output record slots, keyed by location so the fragment stage finds an input
  * without knowing the vertex shader: slot 0 is gl_Position, slot 1+k is
