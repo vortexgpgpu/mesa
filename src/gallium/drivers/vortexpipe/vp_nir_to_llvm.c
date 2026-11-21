@@ -325,6 +325,11 @@ struct vp_tr {
    bool           sw_tex;
    bool           sw_om;
    bool           sw_raster;  /* FS is the one-warp-per-tile SW-raster kernel */
+   bool           tex_wide;   /* routing.tex_wide: HW samples carry the wide arm */
+   /* The channels of the sample being emitted the shader reads (bit c), for
+    * emit_tex_hw_f32 to skip a wide format's B,A op nobody reads; 0xf when
+    * unknown. */
+   unsigned       tex_read_mask;
    /* FS samples more textures than the TEX unit has stages: each op reaches its
     * own SW-sampler descriptor through its bindless handle. */
    bool           fs_bindless_tex;
@@ -6967,18 +6972,41 @@ emit_tex_halves_to_scratch(struct vp_tr *t, LLVMValueRef out, LLVMValueRef pair,
    }
 }
 
+/* Whether the view's swizzle (uniform) maps any channel of `read` to the
+ * source's B or A, i.e. the B,A op of a wide format is needed. */
+static LLVMValueRef
+emit_tex_reads_ba(struct vp_tr *t, unsigned read)
+{
+   LLVMValueRef swz = emit_tex_swizzle_word(t);
+   LLVMValueRef need = LLVMConstInt(LLVMInt1TypeInContext(t->ctx), 0, false);
+   for (unsigned c = 0; c < 4; c++) {
+      if (!((read >> c) & 1u))
+         continue;
+      LLVMValueRef map = LLVMBuildAnd(t->b,
+         LLVMBuildLShr(t->b, swz, LLVMConstInt(t->i32, c * 3, false), ""),
+         LLVMConstInt(t->i32, 0x6, false), "");
+      /* PIPE_SWIZZLE_Z (2) or W (3): bits 2:1 = 01 */
+      need = LLVMBuildOr(t->b, need, LLVMBuildICmp(t->b, LLVMIntEQ, map,
+                         LLVMConstInt(t->i32, 0x2, false), ""), "reads_ba");
+   }
+   return need;
+}
+
 /* A TEX-unit sample into the float[4] scratch slot. An A8R8G8B8 texel -- the FF
  * formats and the format extension's narrow ones -- expands as it always has. A
  * wide format (GFX_SW_TEX_FILTER_HW_WIDE) returns two IEEE halves per op: R,G,
- * then B,A from vx_tex_pair when the format has them
- * (HW_WIDE4), else (0, 1). The branches are on uniform descriptor bits. Every
- * HW sampling arm goes through here, so a composition of HW probes (an
- * anisotropic footprint) inherits every format the unit decodes. */
+ * then B,A from vx_tex_pair when the format has them (HW_WIDE4) and the shader
+ * reads them through the view's swizzle, else (0, 1). The branches are on
+ * uniform descriptor bits. A draw that binds no wide-format texture
+ * (routing.tex_wide clear) gets the A8R8G8B8 arm alone. Every HW sampling arm
+ * goes through here, so a composition of HW probes (an anisotropic footprint)
+ * inherits every format the unit decodes. */
 static LLVMValueRef
 emit_tex_hw_f32(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op)
 {
-   /* A unit without the format extension never sees a wide format. */
-   if (!vp_compile_tex_fmt())
+   /* A unit without the format extension, or a draw with no wide texture
+    * bound, never sees a wide format. */
+   if (!vp_compile_tex_fmt() || !t->tex_wide)
       return emit_tex_argb_to_f32_scratch(t, emit_tex_hw(t, u, v, op));
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
    LLVMValueRef fw = emit_tex_filter_word(t);
@@ -7001,6 +7029,11 @@ emit_tex_hw_f32(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op
    emit_tex_halves_to_scratch(t, out, emit_tex_hw(t, u, v, op), 0);
    LLVMValueRef wide4 = LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, fw,
       LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE4, false), ""), zero, "hw_wide4");
+   /* A shader that reads every channel needs B,A unless the swizzle repeats
+    * R or G; one that reads fewer skips the op when the swizzle maps none of
+    * them to B or A. */
+   if ((t->tex_read_mask & 0xfu) != 0xfu)
+      wide4 = LLVMBuildAnd(t->b, wide4, emit_tex_reads_ba(t, t->tex_read_mask), "");
    LLVMBuildCondBr(t->b, wide4, bb_w4, bb_w2);
 
    LLVMPositionBuilderAtEnd(t->b, bb_w4);
@@ -7442,6 +7475,7 @@ static void
 emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMValueRef tc,
                    LLVMValueRef rc, LLVMValueRef idx, LLVMValueRef lod, LLVMValueRef filter)
 {
+   t->tex_read_mask = nir_def_components_read(&tex->def) & 0xfu;
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
    LLVMValueRef cube = zero;
    if (idx) {
@@ -7594,6 +7628,8 @@ emit_tex_2d_ff_aniso(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
 static void
 emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
 {
+   /* The channels the shader reads of this sample (emit_tex_hw_f32). */
+   t->tex_read_mask = nir_def_components_read(&tex->def) & 0xfu;
    /* Every texture route -- the SW sampler and the HW TEX path alike -- reads the
     * resident descriptor for the filter word and the log2 dimensions. */
    if (!t->fs_texstate) {
@@ -12821,6 +12857,8 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    t.sw_tex    = (t.is_fs && routing && routing->sw_tex);
    t.sw_om     = (t.is_fs && routing && routing->sw_om);
    t.sw_raster = (t.is_fs && routing && routing->sw_raster);
+   t.tex_wide  = (t.is_fs && routing && routing->tex_wide);
+   t.tex_read_mask = 0xfu;
    if (t.is_fs) {
       const int stages = vp_nir_fs_tex_stages(nir, t.tex_stage_cbuf, t.tex_stage_off,
                                               t.tex_stage_smp_cbuf, t.tex_stage_smp_off);

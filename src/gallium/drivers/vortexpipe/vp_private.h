@@ -534,7 +534,10 @@ struct vp_fs_variant {
  * by the render pass the pipeline was created against, so the only live
  * dimension is the sample count, and Vulkan offers few of those. A small fixed
  * array needs no recency bookkeeping. */
-#define VP_MAX_FS_VARIANTS 4
+/* The table holds 8; a device without the TEX format extension uses 4 of them
+ * (vp_fs_variant_cap): with it, a shader drawn with both narrow and wide-format
+ * textures takes a tex_wide variant per key. */
+#define VP_MAX_FS_VARIANTS 8
 
 /* One compiled vertex shader, for one set of vertex-buffer formats. */
 struct vp_vs_variant {

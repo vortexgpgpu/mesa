@@ -1952,7 +1952,8 @@ vp_fs_key_equal(const struct vp_fs_variant_key *a,
        && !memcmp(a->om_fmt, b->om_fmt, sizeof a->om_fmt)
        && a->routing.sw_tex == b->routing.sw_tex
        && a->routing.sw_om == b->routing.sw_om
-       && a->routing.sw_raster == b->routing.sw_raster;
+       && a->routing.sw_raster == b->routing.sw_raster
+       && a->routing.tex_wide == b->routing.tex_wide;
 }
 
 /* Translate + compile one fragment-shader variant from the cloned NIR. Returns
@@ -2009,6 +2010,14 @@ vp_fs_variant_find(const struct vp_cso *cso, const struct vp_fs_variant_key *key
    return NULL;
 }
 
+/* How many variants a shader may hold: 4, or with the TEX format extension 8
+ * (the routing.tex_wide dimension doubles a shader drawn with both kinds). */
+static unsigned
+vp_fs_variant_cap(void)
+{
+   return vp_compile_tex_fmt() ? VP_MAX_FS_VARIANTS : 4u;
+}
+
 /* Resolve the variant for `key`, compiling it on first use. Returns NULL when
  * the shader has no device path for this key. */
 static struct vp_fs_variant *
@@ -2022,7 +2031,7 @@ vp_fs_variant_get(struct vp_cso *cso, const struct vp_fs_variant_key *key)
     * has no variants and must not consume a slot. */
    if (!cso->fs_nir)
       return NULL;
-   if (cso->num_fs_variants >= VP_MAX_FS_VARIANTS) {
+   if (cso->num_fs_variants >= vp_fs_variant_cap()) {
       mesa_logw("vortexpipe: fragment-shader variant table full; "
                 "this draw runs on llvmpipe");
       return NULL;
@@ -4784,7 +4793,10 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
       /* A sampler every sample of which takes the software sampler anyway --
        * seamless linear cube filtering, anisotropy -- reads an 8-bit format
        * faster from the A8R8G8B8 pack (the 8-bit software path) than in place
-       * (the float path), so a narrow format keeps the pack there. */
+       * (the float path), so a narrow format keeps the pack there. A border
+       * wrap stays on the unit (it substitutes the border colour itself). A
+       * sample the shader sends to software (a texel offset into a mipmapped
+       * texture) is not known here and reads in place. */
       const bool cube_view = vp->cur_tex_target == PIPE_TEXTURE_CUBE ||
                              vp->cur_tex_target == PIPE_TEXTURE_CUBE_ARRAY;
       const bool sw_bound = (cube_view && src.seamless &&
@@ -7331,6 +7343,7 @@ vp_draw(struct pipe_context *pipe,
           * being read at draw time from a kernel already compiled for the
           * other one. */
          struct vp_sw_routing routing = fs->fs_routing;
+         const struct vp_screen *vps_tf = vp_reg_get(pipe->screen);
          /* The fixed-function merger has no second-source factors, and
           * addresses rows only, not a sparse attachment's tiles. */
          if ((vp->cur_blend && vp->cur_blend->uses_src1) || vp_fb_tiled(vp))
@@ -7417,6 +7430,22 @@ vp_draw(struct pipe_context *pipe,
             if (vp->fb_cbufs[i])
                om_fmt[i] = (uint8_t)(eff_fmt[i] + 1u);
          }
+         /* TEX format extension: the variant carries the wide-format arm of a
+          * HW sample only when the draw binds a texture of a wide class, so a
+          * draw of FF and narrow formats runs the A8R8G8B8 arm alone. The
+          * stages resolve again when the textures are gathered below. */
+         routing.tex_wide = false;
+         if (vps_tf && vps_tf->has_tex_fmt && fs->fs_uses_tex && !fs->fs_bindless_tex &&
+             !routing.sw_tex) {
+            const unsigned ns = fs->num_tex_stages ? fs->num_tex_stages : 1u;
+            for (unsigned s = 0; s < ns && !routing.tex_wide; s++) {
+               if (vp_resolve_tex_from_desc(pipe, vp, fs, s) == VP_TEX_MISS && ns > 1)
+                  continue;
+               if (vp->cur_tex && vp->cur_tex_target != PIPE_BUFFER &&
+                   vp_tex_fmt_class(vp_vx_image_format(vp_cur_tex_format(vp))) >= 2u)
+                  routing.tex_wide = true;
+            }
+         }
          const unsigned ms_flags =
             (vp->cur_blend ? vp->cur_blend->ms_flags : 0u) |
             (fb_layers > 1u ? VP_FS_LAYERED : 0u) |
@@ -7433,7 +7462,7 @@ vp_draw(struct pipe_context *pipe,
          static const uint8_t no_fmt[GFX_OM_MAX_RT];
          if (memcmp(key.om_fmt, no_fmt, sizeof no_fmt) &&
              !vp_fs_variant_find(fs, &key) &&
-             fs->num_fs_variants + 1 >= VP_MAX_FS_VARIANTS)
+             fs->num_fs_variants + 1 >= vp_fs_variant_cap())
             memset(key.om_fmt, 0, sizeof key.om_fmt);
          fsv = vp_fs_variant_get(fs, &key);
       }

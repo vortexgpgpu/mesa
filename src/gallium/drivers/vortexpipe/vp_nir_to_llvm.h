@@ -58,6 +58,11 @@ struct vp_sw_routing {
    bool sw_tex;      /* sample via gfx_tex_sample_sw instead of vx_tex4 */
    bool sw_om;       /* merge via gfx_om_fragment_sw instead of vx_om4 */
    bool sw_raster;   /* (vp_raster_draw selects the iterate-bin-buffer kernel) */
+   /* TEX format extension: a texture the draw binds may sample on the unit in
+    * a half-float (wide) format, so each HW sample carries the wide arm and
+    * tests the descriptor at run time. Clear, a HW sample takes the A8R8G8B8
+    * arm alone, as on a unit without the extension. */
+   bool tex_wide;
 };
 
 /* Translate a NIR shader (compute or vertex) to LLVM IR. On success
