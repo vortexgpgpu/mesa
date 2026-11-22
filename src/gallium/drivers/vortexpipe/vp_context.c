@@ -7490,6 +7490,21 @@ vp_draw(struct pipe_context *pipe,
                    "compiled for SW texturing — skipping hardware RASTER+OM path");
          gfx_hw = false;
       }
+      /* OM_SRGB (misa ext bit 18): an sRGB attachment the fragment variant left
+       * linear is the merger's to encode, which only a merger with the sRGB
+       * conversion does. vp_om_ff_routes has the shader encode every such
+       * attachment the merger takes, so none reaches it today; a merger without
+       * the conversion must never be handed one. */
+      if (gfx_hw && fsv && !fs_sw_om && !vps->has_om_srgb) {
+         for (unsigned i = 0; i < vp->fb_nr_cbufs && i < GFX_OM_MAX_RT; i++) {
+            if (vp->fb_color_format[i] == VX_OM_COLOR_FORMAT_SRGB8A8 &&
+                !((fsv->key.srgb_mask >> i) & 1u)) {
+               mesa_logw("vortexpipe: draw_vbo: attachment %u needs the merger's sRGB "
+                         "conversion, which the device lacks", i);
+               gfx_hw = false;
+            }
+         }
+      }
       /* A pass with no attachment at all still rasterizes for the shader's side
        * effects; its writes are discarded. */
       bool hw_path = vin_ok && !sw_raster && gfx_hw && fsv && vp->fb_color_ok &&
@@ -7526,7 +7541,7 @@ vp_draw(struct pipe_context *pipe,
          om.color_bpp    = vp->fb_color_bpp[0];
          /* An sRGB attachment the shader left linear is the merger's to
           * convert: its fragment variant was keyed for exactly that. */
-         if (!fs_sw_om) {
+         if (!fs_sw_om && vps->has_om_srgb) {
             for (unsigned i = 0; i < vp->fb_nr_cbufs && i < GFX_OM_MAX_RT; i++) {
                if (vp->fb_color_format[i] == VX_OM_COLOR_FORMAT_SRGB8A8 &&
                    !((fsv->key.srgb_mask >> i) & 1u))
