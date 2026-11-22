@@ -1951,14 +1951,18 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 #else
          vps->has_om_srgb = false;
 #endif
+         /* VORTEXPIPE_IGNORE_TEX_FMT / VORTEXPIPE_IGNORE_TEX_BPTC: negative controls
+          * for the capability gates (CI) -- take the extension as present
+          * whatever misa says, so a device without it renders wrong. */
 #ifdef VX_ISA_EXT_TEX_FMT
-         vps->has_tex_fmt = vps->has_tex && (isa & VX_ISA_EXT_TEX_FMT) != 0 &&
+         vps->has_tex_fmt = vps->has_tex &&
+                            ((isa & VX_ISA_EXT_TEX_FMT) != 0 || getenv("VORTEXPIPE_IGNORE_TEX_FMT")) &&
                             !getenv("VORTEXPIPE_NO_TEX_FMT");
 #else
          vps->has_tex_fmt = false;
 #endif
 #ifdef VX_ISA_EXT_TEX_BPTC
-         vp_tex_fmt_set_bptc((isa & VX_ISA_EXT_TEX_BPTC) != 0);
+         vp_tex_fmt_set_bptc((isa & VX_ISA_EXT_TEX_BPTC) != 0 || getenv("VORTEXPIPE_IGNORE_TEX_BPTC"));
 #endif
          uint64_t depth = 1;
          vps->hw_rtu_trace_depth =
