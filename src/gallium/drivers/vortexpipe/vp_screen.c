@@ -13,6 +13,7 @@
  * See docs/proposals/vulkan_support_proposal.md in the Vortex tree.
  */
 
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -163,6 +164,58 @@ static uint32_t
 vp_accel_struct_driver_size(struct pipe_screen *screen, unsigned geometry, uint32_t leaf_count)
 {
    return pipe_as_region_bytes(geometry, leaf_count);
+}
+
+/* Debug overrides of the device's stage bits, each a comma-separated list of
+ * tex, raster, om, rtu, zacas, amo64, om_srgb, cp_indirect:
+ *   VORTEXPIPE_CAPS_MASK  hides a unit the device has, so its software path runs
+ *                         on hardware that could do the work (a positive test of
+ *                         the fallback on a full build).
+ *   VORTEXPIPE_CAPS_FORCE claims a unit the device lacks, so vortexpipe emits that
+ *                         unit's instructions, registers and commands anyway: the
+ *                         known-bad control of a build without the unit, which
+ *                         must fail (illegal instruction, mismatch or error).
+ * Neither has any use outside testing. */
+static const struct {
+   const char *name;
+   uint64_t    bit;   /* VX_CAPS_ISA_FLAGS bit; 0 = VX_CAPS_CP_INDIRECT */
+} vp_caps_names[] = {
+   { "tex",         VX_ISA_EXT_TEX },      /* misa ext bit 6 */
+   { "raster",      VX_ISA_EXT_RASTER },   /* misa ext bit 7 */
+   { "om",          VX_ISA_EXT_OM },       /* misa ext bit 8 */
+   { "rtu",         VX_ISA_EXT_RTU },      /* misa ext bit 11 */
+   { "zacas",       VX_ISA_EXT_ZACAS },    /* misa ext bit 16 */
+   { "amo64",       VX_ISA_EXT_AMO64 },    /* misa ext bit 17 */
+#ifdef VX_ISA_EXT_OM_SRGB
+   { "om_srgb",     VX_ISA_EXT_OM_SRGB },  /* misa ext bit 18 */
+#endif
+   { "cp_indirect", 0 },
+};
+
+static uint64_t
+vp_caps_env(const char *var, bool *cp_indirect)
+{
+   uint64_t bits = 0;
+   const char *v = getenv(var);
+   *cp_indirect = false;
+   while (v && *v) {
+      size_t n = strcspn(v, ",: ");
+      bool known = false;
+      for (unsigned i = 0; i < ARRAY_SIZE(vp_caps_names); i++) {
+         if (n == strlen(vp_caps_names[i].name) && !strncmp(v, vp_caps_names[i].name, n)) {
+            if (vp_caps_names[i].bit)
+               bits |= vp_caps_names[i].bit;
+            else
+               *cp_indirect = true;
+            known = true;
+         }
+      }
+      if (n && !known)
+         mesa_logw("vortexpipe: %s: unknown unit '%.*s'", var, (int)n, v);
+      v += n;
+      v += strspn(v, ",: ");
+   }
+   return bits;
 }
 
 bool
@@ -1908,6 +1961,16 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
       if (vx_device_query(vps->dev, VX_CAPS_NUM_THREADS, &nt) == VX_SUCCESS &&
           vx_device_query(vps->dev, VX_CAPS_NUM_WARPS,   &nw) == VX_SUCCESS &&
           vx_device_query(vps->dev, VX_CAPS_ISA_FLAGS,   &isa) == VX_SUCCESS) {
+         bool force_cpi, mask_cpi;
+         const uint64_t force = vp_caps_env("VORTEXPIPE_CAPS_FORCE", &force_cpi);
+         const uint64_t mask  = vp_caps_env("VORTEXPIPE_CAPS_MASK", &mask_cpi);
+         if (force || mask || force_cpi || mask_cpi) {
+            mesa_logw("vortexpipe: debug caps override: ISA flags 0x%" PRIx64 " -> 0x%" PRIx64
+                      "%s%s", isa, (isa | force) & ~mask,
+                      force_cpi ? ", cp_indirect forced" : "",
+                      mask_cpi ? ", cp_indirect masked" : "");
+            isa = (isa | force) & ~mask;
+         }
          vps->hw_num_threads    = (uint32_t)nt;
          vps->hw_num_warps      = (uint32_t)nw;
          vps->hw_max_block_size = (uint32_t)(nt * nw);
@@ -1971,8 +2034,8 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          const bool zacas = (isa & VX_ISA_EXT_ZACAS) != 0;
          vps->has_zacas = zacas;
          uint64_t cpi = 0;
-         vps->cp_indirect = vx_device_query(vps->dev, VX_CAPS_CP_INDIRECT, &cpi) == VX_SUCCESS
-                         && cpi != 0;
+         vps->cp_indirect = ((vx_device_query(vps->dev, VX_CAPS_CP_INDIRECT, &cpi) == VX_SUCCESS
+                              && cpi != 0) || force_cpi) && !mask_cpi;
          vp_compile_set_zacas(zacas);
          vp_compile_set_tex_fmt(vps->has_tex_fmt);
          /* 64-bit integer atomics: the .D atomics, native on a 64-bit device and
