@@ -1344,7 +1344,13 @@ glsl_bytes(const struct glsl_type *gt)
          n += glsl_bytes(glsl_get_struct_field(gt, i));
       return n;
    }
-   return glsl_get_components(gt) * (glsl_get_bit_size(gt) / 8u);
+   /* A bool takes a word, as in the GLSL layouts, so what follows it stays
+    * aligned: at 1/8 byte it took none, and every element of a bool array (a
+    * ray-query array's committed front face, in lavapipe's software walk,
+    * which a device without the RTU -- misa ext bit 11 -- runs) shared one
+    * address. */
+   return glsl_get_components(gt) *
+          (glsl_get_bit_size(gt) == 1 ? 4u : glsl_get_bit_size(gt) / 8u);
 }
 
 /* Bytes a varying of type `gt` takes in a vertex record or a fragment input
@@ -4301,7 +4307,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          ssa_set(t, in->def.index, 0, emit_atomic64_access(t, addr, NULL));
          break;
       }
-      unsigned    esz = in->def.bit_size / 8u;
+      /* A bool component takes a word (glsl_bytes). */
+      unsigned    esz = in->def.bit_size == 1 ? 4u : in->def.bit_size / 8u;
       for (unsigned c = 0; c < in->def.num_components; c++) {
          LLVMValueRef a = LLVMBuildAdd(t->b, addr,
             vp_iptr_const(t, c * esz), "");
@@ -4395,7 +4402,8 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       }
       unsigned mask = nir_intrinsic_write_mask(in);
       unsigned nc   = nir_src_num_components(in->src[1]);
-      unsigned esz  = nir_src_bit_size(in->src[1]) / 8u;
+      /* A bool component takes a word (glsl_bytes). */
+      unsigned esz  = nir_src_bit_size(in->src[1]) == 1 ? 4u : nir_src_bit_size(in->src[1]) / 8u;
       /* A mesh primitive's vertex indices and cull flag are list-entry words. */
       const nir_variable *ov = t->is_ms ? nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]))
                                         : NULL;
