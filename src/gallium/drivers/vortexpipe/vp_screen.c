@@ -2081,12 +2081,26 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vps->hw_rtu_trace_depth =
             (vx_device_query(vps->dev, VX_CAPS_RTU_TRACE_DEPTH, &depth) == VX_SUCCESS && depth)
             ? (uint32_t)depth : 1u;
+         /* The geometry front end (VX_ISA_EXT_GEOM) lives inside the rasterizer:
+          * without RASTER it is absent whatever the bit says. Each stage is a
+          * build option, so the path is chosen from the caps and logged once.
+          * VORTEXPIPE_NO_GEOM keeps the SIMT setup on a GEOM device;
+          * VORTEXPIPE_DBG_IGNORE_GEOM_CAP is a known-bad control that takes the
+          * hardware path from RASTER alone (it must fail on a build without
+          * the unit). */
 #ifdef VX_ISA_EXT_GEOM
-         vps->has_geom = vps->has_raster && (isa & VX_ISA_EXT_GEOM) != 0 &&
-                         !getenv("VORTEXPIPE_NO_GEOM");
+         const bool geom_bit = (isa & VX_ISA_EXT_GEOM) != 0;
 #else
-         vps->has_geom = false;
+         const bool geom_bit = false;
 #endif
+         const bool geom_ctl = getenv("VORTEXPIPE_DBG_IGNORE_GEOM_CAP") != NULL;
+         vps->has_geom = vps->has_raster && (geom_bit || geom_ctl) &&
+                         !getenv("VORTEXPIPE_NO_GEOM");
+         fprintf(stderr, "vortexpipe: front end: %s (raster=%d geom_bit=%d%s%s)\n",
+                 vps->has_geom ? "geometry unit" : "SIMT setup",
+                 vps->has_raster, geom_bit,
+                 getenv("VORTEXPIPE_NO_GEOM") ? " VORTEXPIPE_NO_GEOM" : "",
+                 geom_ctl ? " VORTEXPIPE_DBG_IGNORE_GEOM_CAP" : "");
          const bool zacas = (isa & VX_ISA_EXT_ZACAS) != 0;
          vps->has_zacas = zacas;
          uint64_t cpi = 0;
