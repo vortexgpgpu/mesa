@@ -735,6 +735,10 @@ bool vp_nir_ray_query_in_candidate_loop(struct nir_shader *nir);
 #define VP_RTU_TRACES_UNBOUNDED 0xffu
 unsigned vp_nir_rtu_traces_open(struct nir_shader *nir, bool lazy);
 
+/* Whether 2D anisotropic samples take the shader sampler loop
+ * (VORTEXPIPE_TEX_ANISO=sw); otherwise the TEX unit composes them. */
+bool vp_tex_aniso_sw(void);
+
 #ifdef __cplusplus
 }
 #endif

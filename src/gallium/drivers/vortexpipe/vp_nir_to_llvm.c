@@ -6437,6 +6437,7 @@ emit_tex_aniso(struct vp_tr *t, LLVMValueRef uf, LLVMValueRef vf, LLVMValueRef b
  * cannot read, a texel offset, and every non-2D, explicit-LOD or bindless sample
  * keep today's route. */
 static LLVMValueRef emit_tex_argb_to_f32_scratch(struct vp_tr *t, LLVMValueRef texel);
+static LLVMValueRef emit_tex_hw_f32(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op);
 
 enum vp_aniso_mode {
    VP_ANISO_SW,
@@ -6460,6 +6461,12 @@ vp_aniso_mode(void)
       mode = m;
    }
    return (enum vp_aniso_mode)mode;
+}
+
+bool
+vp_tex_aniso_sw(void)
+{
+   return vp_aniso_mode() == VP_ANISO_SW;
 }
 
 /* The descriptor's maxAnisotropy is above 1 (emit_tex_aniso's flag, alone). */
@@ -6544,16 +6551,17 @@ emit_aniso_probe_coord(struct vp_tr *t, LLVMValueRef c, LLVMValueRef q, LLVMValu
    return LLVMBuildAdd(t->b, c, LLVMBuildAdd(t->b, a, b, ""), "probe");
 }
 
-/* One composed probe as four floats: the HW sampling arm's own float[4] read,
- * so a probe takes whatever result class the unit returns for the format.
- * MERGE HOOK (ff_tex): this becomes emit_tex_hw_f32(t, u, v, op), which adds the
- * wide (two-halves-per-op, PAIR) formats; the A8R8G8B8 class reads exactly as
- * here (byte * 1/255), so composition stays bit-identical to the SW sampler. */
+/* One composed probe as four floats: the HW sampling arm's own float[4] read
+ * (emit_tex_hw_f32), so a probe takes whatever result class the unit returns for
+ * the format. The A8R8G8B8 class reads as byte * 1/255, so composition stays
+ * bit-identical to the SW sampler; a wide format (two halves per op, B,A with
+ * VX_TEX_ARG_PAIR) composes the wide filter's results and so carries the wide
+ * filter's precision class, not the SW sampler's bits. */
 static void
 emit_tex_probe_f32(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op,
                    LLVMValueRef f[4])
 {
-   LLVMValueRef slot = emit_tex_argb_to_f32_scratch(t, emit_tex_hw(t, u, v, op));
+   LLVMValueRef slot = emit_tex_hw_f32(t, u, v, op);
    for (unsigned s = 0; s < 4; s++) {
       LLVMValueRef idx[2] = { LLVMConstInt(t->i32, 0, false), LLVMConstInt(t->i32, s, false) };
       f[s] = LLVMBuildLoad2(t->b, t->f32,
@@ -7590,8 +7598,7 @@ emit_tex_2d_ff_aniso(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
    LLVMPositionBuilderAtEnd(t->b, bb_hwi);
    if (lazy)
       emit_tex_resolve_lod_for(t, tex, coord_ssa, lod_bits, bias_q8, &h_lod, &h_filter);
-   emit_tex_argb_to_f32_scratch(t, emit_tex_hw(t, ux_hw, vx_hw,
-      emit_tex_hw_op(t, h_lod, h_filter, NULL)));
+   emit_tex_hw_f32(t, ux_hw, vx_hw, emit_tex_hw_op(t, h_lod, h_filter, NULL));
    LLVMBuildBr(t->b, bb_mg);
 
    LLVMPositionBuilderAtEnd(t->b, bb_mg);

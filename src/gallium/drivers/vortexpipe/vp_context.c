@@ -4791,9 +4791,12 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
       for (uint32_t l = 0; aligned && l <= last; l++)
          aligned = (src.mip_off[l] & 15u) == 0;
       /* A sampler every sample of which takes the software sampler anyway --
-       * seamless linear cube filtering, anisotropy -- reads an 8-bit format
-       * faster from the A8R8G8B8 pack (the 8-bit software path) than in place
-       * (the float path), so a narrow format keeps the pack there. A border
+       * seamless linear cube filtering, anisotropy under VORTEXPIPE_TEX_ANISO=sw
+       * -- reads an 8-bit format faster from the A8R8G8B8 pack (the 8-bit
+       * software path) than in place (the float path), so a narrow format keeps
+       * the pack there. In the composed anisotropic modes (a, a_lazy, the
+       * default) the TEX unit samples the footprint, so anisotropy alone keeps
+       * no pack. A border
        * wrap stays on the unit (it substitutes the border colour itself). A
        * sample the shader sends to software (a texel offset into a mipmapped
        * texture) is not known here and reads in place. */
@@ -4802,7 +4805,7 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
       const bool sw_bound = (cube_view && src.seamless &&
                              (src.filter == VX_TEX_FILTER_BILINEAR ||
                               src.min_filter == VX_TEX_FILTER_BILINEAR)) ||
-                            src.aniso > 1u;
+                            (src.aniso > 1u && vp_tex_aniso_sw());
       if (cls && aligned && !(sw_bound && cls == 1u) &&
           !(wide && (src.reduction != VX_TEX_REDUCTION_AVG ||
                      src.wrap_u == VX_TEX_WRAP_BORDER || src.wrap_v == VX_TEX_WRAP_BORDER)) &&
