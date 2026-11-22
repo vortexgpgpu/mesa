@@ -2053,6 +2053,24 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
                 vps->has_tex, vps->has_tex_fmt, vps->has_raster, vps->has_om, vps->has_om_srgb,
                 vps->has_rtu, zacas,
                 vps->has_int64_atomics);
+         /* Name the path each absent unit's work takes, once per device, so a
+          * run on a reduced build says which route it chose. A full build
+          * prints nothing. */
+         const bool full = vps->has_tex && vps->has_raster && vps->has_om &&
+                           vps->has_om_srgb && vps->has_rtu && zacas &&
+                           vps->has_int64_atomics && vps->cp_indirect;
+         if (!full)
+            mesa_logi("vortexpipe: reduced device: tex=%s raster=%s om=%s om_srgb=%s "
+                      "rtu=%s cas=%s atomic64=%s indirect=%s",
+                      vps->has_tex ? "hw" : "sw-sampler",
+                      vps->has_raster ? "hw" : "sw-raster",
+                      vps->has_om ? (vps->has_raster ? "hw" : "sw-om (no rasterizer)")
+                                  : "sw-om",
+                      vps->has_om_srgb ? "hw" : "sw-om",
+                      vps->has_rtu ? "hw" : "sw-walk",
+                      zacas ? "amocas" : "lr/sc",
+                      vps->has_int64_atomics ? "amo" : "not offered",
+                      vps->cp_indirect ? "device" : "host");
       } else {
          mesa_logw("vortexpipe: failed to query device caps; treating as bare");
          /* Leave caps fields zero — every cap-gated path then refuses. */
