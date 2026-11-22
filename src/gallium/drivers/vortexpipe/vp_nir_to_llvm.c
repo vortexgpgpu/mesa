@@ -8132,7 +8132,35 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
     * bits -- so the HW arm expands its packed word into the same lanes. */
    if (t->sw_tex) {
       /* TEX-less device: software always. The SW arm resolves min/mag + mip itself
-       * (a non-mipmapped sampler falls out as magnified -> base level). */
+       * (a non-mipmapped sampler falls out as magnified -> base level). An
+       * anisotropic sampler walks its footprint in software (the sw route's
+       * gfx_tex_sample_aniso_f32), as on a TEX device. */
+      if (t->derivs && (tex->op == nir_texop_tex || tex->op == nir_texop_txb)) {
+         LLVMValueRef an_n, an_du, an_dv, an_lod, an_filter;
+         LLVMValueRef an_on = emit_tex_aniso(t, uf, vf, tex->op == nir_texop_txb ? bias_q8 : NULL,
+                                             &an_n, &an_du, &an_dv, &an_lod, &an_filter);
+         LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+         LLVMBasicBlockRef bb_an  = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_sw_aniso");
+         LLVMBasicBlockRef bb_iso = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_sw_iso");
+         LLVMBasicBlockRef bb_mg  = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_sw_merge");
+         LLVMValueRef texel = tex_f32_scratch(t);
+         LLVMBuildCondBr(t->b, an_on, bb_an, bb_iso);
+         LLVMPositionBuilderAtEnd(t->b, bb_an);
+         LLVMTypeRef params[10] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->i32,
+                                    t->i32, t->i32, t->ptr };
+         LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 10, false);
+         LLVMValueRef afn = tex_sampler_decl(t, "gfx_tex_sample_aniso_f32", fty);
+         LLVMValueRef a[10] = { t->fs_texstate, ux, vx, an_du, an_dv, an_n,
+                                LLVMConstInt(t->i32, 0, false), an_lod, an_filter, texel };
+         LLVMBuildCall2(t->b, fty, afn, a, 10, "");
+         LLVMBuildBr(t->b, bb_mg);
+         LLVMPositionBuilderAtEnd(t->b, bb_iso);
+         emit_tex_sw_arm(t, tex, coord_ssa, ux, vx, lod_bits, bias_q8);
+         LLVMBuildBr(t->b, bb_mg);
+         LLVMPositionBuilderAtEnd(t->b, bb_mg);
+         emit_tex_unpack_f32(t, tex, texel);
+         return;
+      }
       emit_tex_unpack_f32(t, tex,
                           emit_tex_sw_arm(t, tex, coord_ssa, ux, vx, lod_bits, bias_q8));
       return;
