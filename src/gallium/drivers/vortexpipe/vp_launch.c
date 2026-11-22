@@ -959,7 +959,18 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
    }
 
    /* Upload each constant buffer and its slot sideband, and the table of their
-    * addresses. */
+    * addresses.
+    *
+    * Descriptor-mode TEX depends on this staging. The texstates a launch
+    * samples (sideband, pairs, partners) are written into new buffers for
+    * every launch, through the command processor (vx_enqueue_write), and never
+    * in place. The TEX unit caches them by device address and drops the cache
+    * only on the tcache flush that the runtime inserts between launches
+    * (Device::cp_ring_append_). A freed address may be reused, but only by a
+    * later launch, after that flush. Writing texstates in place in a heap that
+    * persists across launches (descriptor-buffer style), or with a CPU or
+    * shader store not followed by a launch boundary, would leave stale slots:
+    * such a path must invalidate the cache itself, or not use descriptor mode. */
    uint64_t cbuf_table[VP_DESC_TABLE_SLOTS] = { 0 };
    for (uint32_t i = 0; i < GFX_FS_DESC_SLOTS; i++) {
       if (!stages[i])
