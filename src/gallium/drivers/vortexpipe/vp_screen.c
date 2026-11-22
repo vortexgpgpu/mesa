@@ -1444,6 +1444,42 @@ vp_screen_get_name(struct pipe_screen *screen)
    return vps->name_str;
 }
 
+/* Does the shader's call graph hold a cycle? Depth-first from the entrypoint;
+ * `state` is 1 while a function is on the walk, 2 once it is done. */
+static bool
+vp_nir_call_cycle_from(nir_function *f, struct hash_table *state)
+{
+   struct hash_entry *e = _mesa_hash_table_search(state, f);
+   if (e)
+      return (uintptr_t)e->data == 1;
+   _mesa_hash_table_insert(state, f, (void *)(uintptr_t)1);
+   bool cycle = false;
+   if (f->impl) {
+      nir_foreach_block(block, f->impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_call &&
+                vp_nir_call_cycle_from(nir_instr_as_call(instr)->callee, state))
+               cycle = true;
+         }
+      }
+   }
+   _mesa_hash_table_insert(state, f, (void *)(uintptr_t)2);
+   return cycle;
+}
+
+static bool
+vp_nir_call_cycle(struct nir_shader *nir)
+{
+   struct hash_table *state = _mesa_pointer_hash_table_create(NULL);
+   bool cycle = false;
+   nir_foreach_function(func, nir) {
+      if (func->is_entrypoint && vp_nir_call_cycle_from(func, state))
+         cycle = true;
+   }
+   _mesa_hash_table_destroy(state, NULL);
+   return cycle;
+}
+
 /* NIR finalize hook. lavapipe leaves Vulkan ray queries intact in the stages
  * of driver_ray_query_stages (RTU present); lower them here for the device.
  * llvmpipe never runs this form of such a shader: it gets the shader state's
@@ -1458,6 +1494,20 @@ vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
     * nir_function called once from the entry shader's dispatch loop; inline
     * them into the entrypoint. The calls are direct and acyclic: recursion is
     * the dispatch loop, not a nested call. */
+   if (exec_list_length(&nir->functions) > 1 && vp_nir_call_cycle(nir)) {
+      /* Without the RTU (misa ext bit 11) lavapipe compiles a ray-tracing
+       * pipeline itself, and a stage that traces again calls back into the
+       * traversal: inlining that never ends (it recursed until the stack ran
+       * out). Such a shader is llvmpipe's -- refused for the device, with no
+       * device copy. */
+      if (vps->rtu_refused_nir) {
+         simple_mtx_lock(&vps->dev_nir_lock);
+         _mesa_hash_table_insert(vps->rtu_refused_nir, nir,
+                                 (void *)(uintptr_t)VP_CPU_RECURSION);
+         simple_mtx_unlock(&vps->dev_nir_lock);
+      }
+      return vps->lp_finalize_nir(screen, nir);
+   }
    if (exec_list_length(&nir->functions) > 1) {
       /* nir_inline_functions with driver_functions set only inlines functions
        * flagged should_inline (or small ones); the RT stage functions are

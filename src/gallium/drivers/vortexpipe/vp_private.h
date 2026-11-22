@@ -882,6 +882,7 @@ enum vp_cpu_reason {
    VP_CPU_FORCED,          /* $VORTEXPIPE_FORCE_LLVMPIPE */
    VP_CPU_GS,              /* geometry shader the device cannot run, or a batch too large */
    VP_CPU_TESS,            /* tessellation shaders the device cannot run, or a patch too large */
+   VP_CPU_RECURSION,       /* a recursive call graph, which one flat kernel cannot hold */
    VP_CPU_REASON_COUNT
 };
 

@@ -347,6 +347,7 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT] = {
    [VP_CPU_FORCED]        = "forced",
    [VP_CPU_GS]            = "geometry-shader",
    [VP_CPU_TESS]          = "tessellation",
+   [VP_CPU_RECURSION]     = "recursive-call",
 };
 
 /* Counts one llvmpipe execution of `op` under `why`. Under STRICT each reason
