@@ -6423,7 +6423,7 @@ emit_tex_aniso(struct vp_tr *t, LLVMValueRef uf, LLVMValueRef vf, LLVMValueRef b
  *           footprint only on the anisotropic one; a TEX stage's descriptor is
  *           draw-uniform, so each arm holds the whole quad its shuffles need
  *
- * VORTEXPIPE_TEX_ANISO=sw|a|a_lazy chooses (default sw). A texture the unit
+ * VORTEXPIPE_TEX_ANISO=sw|a|a_lazy chooses (default a_lazy). A texture the unit
  * cannot read, a texel offset, and every non-2D, explicit-LOD or bindless sample
  * keep today's route. */
 static LLVMValueRef emit_tex_argb_to_f32_scratch(struct vp_tr *t, LLVMValueRef texel);
@@ -6440,13 +6440,13 @@ vp_aniso_mode(void)
    static int mode = -1;
    if (mode < 0) {
       const char *e = getenv("VORTEXPIPE_TEX_ANISO");
-      int m = VP_ANISO_SW;
-      if (e && !strcmp(e, "a"))
+      int m = VP_ANISO_A_LAZY;
+      if (e && !strcmp(e, "sw"))
+         m = VP_ANISO_SW;
+      else if (e && !strcmp(e, "a"))
          m = VP_ANISO_A;
-      else if (e && !strcmp(e, "a_lazy"))
-         m = VP_ANISO_A_LAZY;
-      else if (e && strcmp(e, "sw"))
-         mesa_logw("vortexpipe: VORTEXPIPE_TEX_ANISO=%s is not sw, a or a_lazy; using sw", e);
+      else if (e && strcmp(e, "a_lazy"))
+         mesa_logw("vortexpipe: VORTEXPIPE_TEX_ANISO=%s is not sw, a or a_lazy; using a_lazy", e);
       mode = m;
    }
    return (enum vp_aniso_mode)mode;
