@@ -525,6 +525,21 @@ alu_src(struct vp_tr *t, nir_alu_instr *alu, unsigned s, unsigned comp)
    return ssa_get(t, alu->src[s].src.ssa->index, alu->src[s].swizzle[comp]);
 }
 
+/* An operand of a bitwise op: a 1-bit op's operand may come from a producer
+ * that carries its boolean as an i32 (bcsel tolerates the same), so it is
+ * narrowed to the i1 the op works in. Seen in lavapipe's software ray-query
+ * walk, which a device without the RTU (misa ext bit 11) compiles: iand of an
+ * i1 phi and an i32 boolean failed the module verifier. */
+static LLVMValueRef
+alu_src_bits(struct vp_tr *t, nir_alu_instr *alu, unsigned s, unsigned comp)
+{
+   LLVMValueRef v = alu_src(t, alu, s, comp);
+   LLVMTypeRef i1 = LLVMInt1TypeInContext(t->ctx);
+   if (alu->def.bit_size == 1 && LLVMTypeOf(v) != i1)
+      v = LLVMBuildICmp(t->b, LLVMIntNE, v, LLVMConstInt(LLVMTypeOf(v), 0, false), "");
+   return v;
+}
+
 static LLVMValueRef
 intr_src(struct vp_tr *t, nir_intrinsic_instr *in, unsigned s)
 {
@@ -2074,19 +2089,19 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
                                 alu_src(t, alu, 1, c), "isub");
          break;
       case nir_op_iand:
-         r = LLVMBuildAnd(t->b, alu_src(t, alu, 0, c),
-                                alu_src(t, alu, 1, c), "iand");
+         r = LLVMBuildAnd(t->b, alu_src_bits(t, alu, 0, c),
+                                alu_src_bits(t, alu, 1, c), "iand");
          break;
       case nir_op_ior:
-         r = LLVMBuildOr(t->b, alu_src(t, alu, 0, c),
-                               alu_src(t, alu, 1, c), "ior");
+         r = LLVMBuildOr(t->b, alu_src_bits(t, alu, 0, c),
+                               alu_src_bits(t, alu, 1, c), "ior");
          break;
       case nir_op_ixor:
-         r = LLVMBuildXor(t->b, alu_src(t, alu, 0, c),
-                                alu_src(t, alu, 1, c), "ixor");
+         r = LLVMBuildXor(t->b, alu_src_bits(t, alu, 0, c),
+                                alu_src_bits(t, alu, 1, c), "ixor");
          break;
       case nir_op_inot:
-         r = LLVMBuildNot(t->b, alu_src(t, alu, 0, c), "inot");
+         r = LLVMBuildNot(t->b, alu_src_bits(t, alu, 0, c), "inot");
          break;
       case nir_op_ishr: {
          LLVMValueRef v = alu_src_int(t, alu, 0, c, true);
