@@ -674,6 +674,25 @@ emit_ftrunc(struct vp_tr *t, LLVMValueRef fa, unsigned bits)
    return emit_fcopysign(t, LLVMBuildSelect(t->b, small, rv, fa, "ftrunc"),
                          fa, bits);
 }
+/* roundEven, inline: once |x| < 2^p (p = 52 for f64, 23 for f32) the sum
+ * |x| + 2^p has a unit ulp, so (|x| + 2^p) - 2^p is |x| rounded to an integer,
+ * ties to even, in the default rounding mode; larger magnitudes, infinities and
+ * NaN are integral already and pass through. The sign goes back last, so +0
+ * stays +0 and -0 or -0.4 give -0. It replaces llvm.nearbyint, which lowers to
+ * a libm call: the prebuilt RV64 libc's rint (musl, which nearbyint wraps) was
+ * compiled with its `s ? -0.0 : 0` test inverted by operand swap (sgtz on the
+ * bits), so rint(+0.0) returned -0.0 there. */
+static LLVMValueRef
+emit_fround_even(struct vp_tr *t, LLVMValueRef fa, unsigned bits)
+{
+   LLVMTypeRef  ft = cty(t, bits);
+   LLVMValueRef c  = LLVMConstReal(ft, bits == 64 ? 4503599627370496.0 : 8388608.0);
+   LLVMValueRef ax = emit_funary_intrin(t, "fabs", fa, bits);
+   LLVMValueRef rn = LLVMBuildFSub(t->b, LLVMBuildFAdd(t->b, ax, c, ""), c, "");
+   LLVMValueRef small = LLVMBuildFCmp(t->b, LLVMRealOLT, ax, c, "");
+   return emit_fcopysign(t, LLVMBuildSelect(t->b, small, rn, fa, "fround_even"),
+                         fa, bits);
+}
 static LLVMValueRef
 emit_ffloor(struct vp_tr *t, LLVMValueRef fa, unsigned bits)
 {
@@ -2512,8 +2531,7 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
       }
       /* Unary float rounding + transcendentals. floor/ceil/trunc are synthesized
        * (see emit_ftrunc) because their intrinsics don't lower in divergent
-       * codegen; fround_even maps to nearbyint (identical under the default
-       * round-to-nearest-even mode); exp2/log2/sin/cos are evaluated inline up to
+       * codegen; so is fround_even (emit_fround_even: no libm call); exp2/log2/sin/cos are evaluated inline up to
        * 32 bits and use LLVM intrinsics that lower to libcalls at 64. */
       case nir_op_ffloor: case nir_op_fceil: case nir_op_ftrunc:
       case nir_op_fround_even:
@@ -2526,7 +2544,7 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
          case nir_op_ffloor:      res = emit_ffloor(t, fa, bs); break;
          case nir_op_fceil:       res = emit_fceil(t, fa, bs);  break;
          case nir_op_ftrunc:      res = emit_ftrunc(t, fa, bs); break;
-         case nir_op_fround_even: res = emit_funary_intrin(t, "nearbyint", fa, bs); break;
+         case nir_op_fround_even: res = emit_fround_even(t, fa, bs); break;
          /* exp2/log2 inline below 64 bits (libm exp2f/log2f are soft double here). */
          case nir_op_fexp2:       res = bs == 64 ? emit_funary_intrin(t, "exp2", fa, bs)
                                                  : emit_exp2_f32(t, fa); break;
