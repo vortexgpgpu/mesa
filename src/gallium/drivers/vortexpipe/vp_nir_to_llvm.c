@@ -1565,11 +1565,16 @@ mem_ty(struct vp_tr *t, unsigned bits) {
 }
 
 /* Load a bit_size-wide integer from p, widened (zero-extended) to the lane ABI
- * type so downstream ops see a normal i32/i64 SSA value. */
+ * type so downstream ops see a normal i32/i64 SSA value. A bool stays i1, the
+ * type of every other 1-bit SSA value (constants, compares, phis, undefs): an
+ * i32 bool met an i1 phi wherever a loaded bool crossed a branch (a ray-query
+ * array's committed front face in lavapipe's software walk, which a device
+ * without the RTU -- misa ext bit 11 -- runs), the module failed to verify and
+ * the launch fell back to llvmpipe. */
 static LLVMValueRef
 vp_load_mem(struct vp_tr *t, unsigned bits, LLVMValueRef p, const char *nm) {
    LLVMValueRef raw = LLVMBuildLoad2(t->b, mem_ty(t, bits), p, nm);
-   if (bits < 32)
+   if (bits > 1 && bits < 32)
       return LLVMBuildZExt(t->b, raw, ity(t, bits), "");
    return raw;
 }
