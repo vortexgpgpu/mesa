@@ -341,6 +341,21 @@ lvp_vortex_mesh_capable(struct pipe_screen *pscreen)
           pscreen->caps.max_mesh_shared_memory_size >= 28672;
 }
 
+/* Whether a vortexpipe screen can run a ray-tracing pipeline: only on the RTU,
+ * whose screen takes the ray-tracing stages (driver_ray_query_stages has
+ * RAYGEN; lvp_compile_ray_tracing_pipeline_rtu). Without it lavapipe's own
+ * pipeline is a recursive call graph, which the device does not run
+ * (VP_CPU_RECURSION: llvmpipe, or refused under MESA_VORTEX_STRICT), so there
+ * is no device route. VORTEXPIPE_DBG_IGNORE_RTU_CAP is a known-bad control
+ * that offers the pipeline anyway; tests/vulkan/rtpipe NO_RTU=1 must fail
+ * with it. */
+static bool
+lvp_vortex_rt_pipeline_capable(struct pipe_screen *pscreen)
+{
+   return lvp_driver_ray_queries(pscreen, MESA_SHADER_RAYGEN) ||
+          debug_get_bool_option("VORTEXPIPE_DBG_IGNORE_RTU_CAP", false);
+}
+
 static void
 lvp_get_features(const struct lvp_physical_device *pdevice,
                  struct vk_features *features)
@@ -848,6 +863,17 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
          if (pdevice->pscreen->compute_caps.max_threads_per_block < 32) {
             features->tessellationShader          = false;
             features->multiviewTessellationShader = false;
+         }
+         /* Ray-tracing pipelines run only on the RTU (lvp_vortex_rt_pipeline_capable);
+          * ray queries keep their software walk. */
+         if (!lvp_vortex_rt_pipeline_capable(pdevice->pscreen)) {
+            features->rayTracingPipeline                                    = false;
+            features->rayTracingPipelineShaderGroupHandleCaptureReplay      = false;
+            features->rayTracingPipelineShaderGroupHandleCaptureReplayMixed = false;
+            features->rayTracingPipelineTraceRaysIndirect                   = false;
+            features->rayTraversalPrimitiveCulling                          = false;
+            features->rayTracingPipelineTraceRaysIndirect2                  = false;
+            features->pipelineLibraryGroupHandles                           = false;
          }
       }
    }
@@ -1448,6 +1474,16 @@ lvp_physical_device_init(struct lvp_physical_device *device,
           * which the screen withholds without a single-AMO compare-and-swap. */
          if (!device->pscreen->caps.atomic_float_minmax)
             device->vk.supported_extensions.EXT_shader_atomic_float2 = false;
+         /* A ray-tracing pipeline has no device route without the RTU; the
+          * extensions that exist only for it go with it. Ray queries,
+          * acceleration structures and ray_tracing_maintenance1 (its cull mask
+          * and queries serve ray queries) stay. */
+         if (!lvp_vortex_rt_pipeline_capable(device->pscreen)) {
+            mesa_logi("lavapipe: VK_KHR_ray_tracing_pipeline withdrawn: the device has no "
+                      "ray-tracing unit, and lavapipe's recursive pipeline does not run on it");
+            device->vk.supported_extensions.KHR_ray_tracing_pipeline = false;
+            device->vk.supported_extensions.EXT_pipeline_library_group_handles = false;
+         }
       }
    }
 
