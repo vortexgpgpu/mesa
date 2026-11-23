@@ -767,8 +767,12 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorSetLayoutSupport(VkDevice device,
       variable_count->maxVariableDescriptorCount = 0;
       if (variable_flags) {
          for (unsigned i = 0; i < variable_flags->bindingCount; i++) {
-            if (variable_flags->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
-               variable_count->maxVariableDescriptorCount = MAX_DESCRIPTORS;
+            if (!(variable_flags->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT))
+               continue;
+            /* An inline uniform block counts bytes, bounded by maxInlineUniformBlockSize. */
+            variable_count->maxVariableDescriptorCount =
+               pCreateInfo->pBindings[i].descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ?
+               MAX_DESCRIPTOR_UNIFORM_BLOCK_SIZE : MAX_DESCRIPTORS;
          }
       }
    }
