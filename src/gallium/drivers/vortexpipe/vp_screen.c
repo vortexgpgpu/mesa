@@ -1353,6 +1353,49 @@ vp_screen_mem_ranges(struct pipe_screen *screen, struct vp_mem_range *out, unsig
    return (int)n;
 }
 
+/* One Vortex device per process, shared by every screen (one per VkInstance):
+ * each backend holds a single device model per process, so a second
+ * vx_device_open would build a second simulator into the same platform.
+ */
+static simple_mtx_t vp_shared_dev_lock = SIMPLE_MTX_INITIALIZER;
+static vx_device_h vp_shared_dev;
+static unsigned vp_shared_dev_refs;
+
+static bool
+vp_device_get(vx_device_h *out)
+{
+   bool ok = true;
+   simple_mtx_lock(&vp_shared_dev_lock);
+   if (vp_shared_dev_refs == 0) {
+      uint32_t ndev = 0;
+      ok = vx_device_count(&ndev) == VX_SUCCESS && ndev > 0 &&
+           vx_device_open(0, &vp_shared_dev) == VX_SUCCESS;
+   }
+   if (ok) {
+      vp_shared_dev_refs++;
+      *out = vp_shared_dev;
+   }
+   simple_mtx_unlock(&vp_shared_dev_lock);
+   return ok;
+}
+
+static void
+vp_device_put(vx_device_h dev)
+{
+   simple_mtx_lock(&vp_shared_dev_lock);
+   assert(dev == vp_shared_dev && vp_shared_dev_refs > 0);
+   if (--vp_shared_dev_refs == 0) {
+      /* Dump GPU perf counters at device teardown, matching pocl_vortex's
+       * pocl-vortex.c:373 pattern. Output is gated by $VORTEX_PROFILING
+       * inside the runtime; a no-op when unset. */
+      vx_device_dump_perf(dev, stdout);
+      vp_raster_frontend_release(dev);
+      vx_device_release(dev);
+      vp_shared_dev = NULL;
+   }
+   simple_mtx_unlock(&vp_shared_dev_lock);
+}
+
 static void
 vp_screen_destroy(struct pipe_screen *screen)
 {
@@ -1403,14 +1446,8 @@ vp_screen_destroy(struct pipe_screen *screen)
       vx_buffer_release(vps->zero_cbuf);
    simple_mtx_destroy(&vps->zero_cbuf_lock);
 
-   if (vps->dev) {
-      /* Dump GPU perf counters at device teardown, matching pocl_vortex's
-       * pocl-vortex.c:373 pattern. Output is gated by $VORTEX_PROFILING
-       * inside the runtime; a no-op when unset. */
-      vx_device_dump_perf(vps->dev, stdout);
-      vp_raster_frontend_release(vps->dev);
-      vx_device_release(vps->dev);
-   }
+   if (vps->dev)
+      vp_device_put(vps->dev);
    if (vps->dev_nir) {
       hash_table_foreach(vps->dev_nir, e)
          ralloc_free((struct nir_shader *)e->data);
@@ -1998,11 +2035,9 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
    simple_mtx_init(&vps->resident_lock, mtx_plain);
    simple_mtx_init(&vps->zero_cbuf_lock, mtx_plain);
 
-   /* Open the Vortex device once, held for the screen's lifetime. */
-   uint32_t ndev = 0;
-   if (vx_device_count(&ndev) == VX_SUCCESS && ndev > 0 &&
-       vx_device_open(0, &vps->dev) == VX_SUCCESS) {
-      vp_dbg("vortexpipe: opened Vortex device 0 of %u", ndev);
+   /* The process's Vortex device, held for the screen's lifetime. */
+   if (vp_device_get(&vps->dev)) {
+      vp_dbg("vortexpipe: holding Vortex device 0");
 
       /* Cache the per-device caps the launch + draw paths need. Query
        * up-front so every vp_launch_grid / vp_raster_draw can refuse
@@ -2038,7 +2073,7 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
                       "compiled to use (%s); refusing the device -- rebuild "
                       "the hardware with the A extension enabled",
                       vp_xlen_is_64() ? "rv64imafd" : "rv32imaf");
-            vx_device_release(vps->dev);
+            vp_device_put(vps->dev);
             vps->dev = NULL;
             _mesa_hash_table_destroy(vps->dev_nir, NULL);
             _mesa_hash_table_destroy(vps->rtu_refused_nir, NULL);
