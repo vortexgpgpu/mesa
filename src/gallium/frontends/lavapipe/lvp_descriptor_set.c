@@ -173,9 +173,15 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreateDescriptorSetLayout(
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
          break;
       case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+         /* Each block starts 16-byte aligned (std140's block base alignment)
+          * in the set's storage, not right after the previous one's bytes:
+          * a block of 4n bytes would otherwise put the next block's 64-bit
+          * members at 4 mod 8, which a device that loads them whole (RV64
+          * vortexpipe: one 8-byte access) faults on. The padding is counted
+          * in the block's size, which only sizes the set. */
          set_layout->binding[b].uniform_block_offset = uniform_block_size;
-         set_layout->binding[b].uniform_block_size = binding->descriptorCount;
-         uniform_block_size += binding->descriptorCount;
+         set_layout->binding[b].uniform_block_size = align(binding->descriptorCount, 16);
+         uniform_block_size += set_layout->binding[b].uniform_block_size;
          break;
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
@@ -198,6 +204,8 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreateDescriptorSetLayout(
       set_layout->shader_stages |= binding->stageFlags & LVP_STAGE_MASK;
    }
 
+   /* the inline blocks follow the descriptors and keep their 16-byte alignment */
+   STATIC_ASSERT(sizeof(struct lp_descriptor) % 16 == 0);
    for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
       set_layout->binding[i].uniform_block_offset += set_layout->size * sizeof(struct lp_descriptor);
 
