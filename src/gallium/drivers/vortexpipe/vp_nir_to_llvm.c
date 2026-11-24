@@ -10735,6 +10735,63 @@ emit_ff_om_exports(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef pxc, LLVMValue
    LLVMBuildBr(t->b, bb_done);
 }
 
+/* vx_tmc (custom-0, funct3=0): the warp's thread mask becomes `mask`. */
+static void
+emit_vx_tmc(struct vp_tr *t, LLVMValueRef mask)
+{
+   char s[40];
+   int n = snprintf(s, sizeof s, ".insn r %u, 0, 0, x0, $0, x0", VP_RISCV_CUSTOM0);
+   LLVMTypeRef args[1] = { t->i32 };
+   LLVMTypeRef fnty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), args, 1, false);
+   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, (size_t)n, "r,~{memory}", 11,
+                                      /*HasSideEffects*/ true, false,
+                                      LLVMInlineAsmDialectATT, false);
+   vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, &mask, 1, ""));
+}
+
+/* A fragment export made by the lanes where `cond` (i1) holds. An `if (cond)`
+ * would diverge: a warp whose lanes disagree splits, and its second half runs
+ * the branch and the join again, so a warp's instruction count would depend on
+ * which quads the rasterizer packed into it -- a timing decision, which the RTL
+ * and SimX make differently. Here the branch is warp-uniform (any lane holds
+ * `cond`) and the thread mask selects the lanes, so every warp with such a lane
+ * retires the same instructions. Positions the builder inside the masked block
+ * and returns the mask emit_export_lanes_end restores.
+ * VORTEXPIPE_DBG_DIVERGENT_EXPORT is a known-bad control that keeps the
+ * divergent branch (returns NULL); model parity must fail under it. */
+static LLVMValueRef
+emit_export_lanes_begin(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef cond,
+                        LLVMBasicBlockRef bb_skip)
+{
+   LLVMBasicBlockRef bb_do = LLVMAppendBasicBlockInContext(t->ctx, fn, "om_lanes");
+   if (getenv("VORTEXPIPE_DBG_DIVERGENT_EXPORT")) {
+      LLVMBuildCondBr(t->b, cond, bb_do, bb_skip);
+      LLVMPositionBuilderAtEnd(t->b, bb_do);
+      return NULL;
+   }
+   LLVMValueRef active = emit_ballot(t, LLVMConstInt(t->i32, 1, false));
+   LLVMValueRef lanes = emit_vx_uniform(t,
+      emit_ballot(t, LLVMBuildZExt(t->b, cond, t->i32, "")));
+   LLVMBuildCondBr(t->b,
+      LLVMBuildICmp(t->b, LLVMIntNE, lanes, LLVMConstInt(t->i32, 0, false), "any_lane"),
+      bb_do, bb_skip);
+   LLVMPositionBuilderAtEnd(t->b, bb_do);
+   emit_vx_tmc(t, lanes);
+   return active;
+}
+
+/* Closes emit_export_lanes_begin's block at `bb_end`: restores the thread mask
+ * and continues at `bb_skip`. */
+static void
+emit_export_lanes_end(struct vp_tr *t, LLVMValueRef active, LLVMBasicBlockRef bb_end,
+                      LLVMBasicBlockRef bb_skip)
+{
+   LLVMPositionBuilderAtEnd(t->b, bb_end);
+   if (active)
+      emit_vx_tmc(t, active);
+   LLVMBuildBr(t->b, bb_skip);
+}
+
 /* reinterpret a raw fixed-point i32 as float: (float)raw / 2^frac */
 static LLVMValueRef
 emit_fixed_to_float(struct vp_tr *t, LLVMValueRef raw, unsigned frac)
@@ -11784,7 +11841,8 @@ emit_om_fragment_ms_sw(struct vp_tr *t, LLVMValueRef omstate_ptr, LLVMValueRef m
 /* Shade ONE pixel — this lane's. STRAIGHT-LINE by design, like the native FS: a
  * lane the primitive misses is a helper invocation, so it runs the shader anyway
  * (its covered neighbours in the quad may shuffle a value out of it for a
- * derivative) and `cov` — never the thread mask — is what withholds its export.
+ * derivative) and `cov` is what withholds its export (the thread mask narrows to
+ * the covered lanes for the export alone, emit_export_lanes_begin).
  * Shared by both raster wrappers. `sample_mask` is the pixel's per-sample
  * coverage under multisampling, NULL at one sample. */
 static void
@@ -12211,42 +12269,39 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          passed = LLVMBuildCall2(t->b, fty, ofn, a, 8, "passed");
       } else if (msaa_ff) {
          /* FF output-merger under 4x: one export per covered sample, at that
-          * sample's depth; the merger addresses the sample's own slot. The
-          * branch per sample diverges across lanes, after the shader body, as
-          * the single-sample one does. `cov` carries the discard, which has no
-          * per-sample form, so it gates the whole mask. */
+          * sample's depth; the merger addresses the sample's own slot. Each
+          * sample's export is made by its covered lanes alone, after the shader
+          * body, as the single-sample one is. `cov` carries the discard, which
+          * has no per-sample form, so it gates the whole mask. */
          LLVMValueRef mask_live = LLVMBuildSelect(t->b,
             LLVMBuildICmp(t->b, LLVMIntNE, cov, LLVMConstInt(t->i32, 0, false), ""),
             sample_mask, LLVMConstInt(t->i32, 0, false), "smask_live");
          for (unsigned k = 0; k < t->fs_samples; k++) {
-            LLVMBasicBlockRef bb_do   = LLVMAppendBasicBlockInContext(t->ctx, fn, "om_sample");
+            LLVMBasicBlockRef bb_end  = LLVMAppendBasicBlockInContext(t->ctx, fn, "om_sample_end");
             LLVMBasicBlockRef bb_next = LLVMAppendBasicBlockInContext(t->ctx, fn, "om_sample_next");
-            LLVMBuildCondBr(t->b,
+            LLVMValueRef active = emit_export_lanes_begin(t, fn,
                LLVMBuildICmp(t->b, LLVMIntNE,
                   LLVMBuildAnd(t->b, mask_live, LLVMConstInt(t->i32, 1u << k, false), ""),
                   LLVMConstInt(t->i32, 0, false), ""),
-               bb_do, bb_next);
-            LLVMPositionBuilderAtEnd(t->b, bb_do);
+               bb_next);
             emit_ff_om_exports(t, fn, pxc, py_ff, face, rgba_rt, num_color, depth_s[k], (int)k,
-                               bb_next);
+                               bb_end);
+            emit_export_lanes_end(t, active, bb_end, bb_next);
             LLVMPositionBuilderAtEnd(t->b, bb_next);
          }
       } else {
          /* FF output-merger: export this pixel as a store into the OM aperture,
-          * once per colour attachment. An uncovered lane must be skipped --
-          * there is no coverage mask downstream, and the ingress turns every
-          * aperture store into a fragment. The branch diverges across lanes; the
-          * thread mask handles it, and it is placed AFTER the shader body so a
-          * helper lane still runs the shader. */
-         LLVMBasicBlockRef bb_do   = LLVMAppendBasicBlockInContext(t->ctx, fn, "om_do");
+          * once per colour attachment. An uncovered lane must not store -- there
+          * is no coverage mask downstream, and the ingress turns every aperture
+          * store into a fragment -- so the covered lanes export alone, AFTER the
+          * shader body, which a helper lane still runs. */
+         LLVMBasicBlockRef bb_end  = LLVMAppendBasicBlockInContext(t->ctx, fn, "om_end");
          LLVMBasicBlockRef bb_skip = LLVMAppendBasicBlockInContext(t->ctx, fn, "om_skip");
-         LLVMBuildCondBr(t->b,
-            LLVMBuildICmp(t->b, LLVMIntNE, cov,
-                          LLVMConstInt(t->i32, 0, false), ""),
-            bb_do, bb_skip);
-
-         LLVMPositionBuilderAtEnd(t->b, bb_do);
-         emit_ff_om_exports(t, fn, pxc, py_ff, face, rgba_rt, num_color, depth_i, -1, bb_skip);
+         LLVMValueRef active = emit_export_lanes_begin(t, fn,
+            LLVMBuildICmp(t->b, LLVMIntNE, cov, LLVMConstInt(t->i32, 0, false), ""),
+            bb_skip);
+         emit_ff_om_exports(t, fn, pxc, py_ff, face, rgba_rt, num_color, depth_i, -1, bb_end);
+         emit_export_lanes_end(t, active, bb_end, bb_skip);
 
          LLVMPositionBuilderAtEnd(t->b, bb_skip);
       }
@@ -12291,18 +12346,18 @@ emit_sr_merge(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef omstate_ptr,
          LLVMValueRef rgba_rt[GFX_OM_MAX_RT];
          for (unsigned rt = 0; rt < num_color && rt < GFX_OM_MAX_RT; rt++)
             rgba_rt[rt] = emit_load_i32(t, addk(t, lanes, rt * 4));
-         LLVMBasicBlockRef bb_do   = LLVMAppendBasicBlockInContext(t->ctx, fn, "sr_om");
+         LLVMBasicBlockRef bb_end  = LLVMAppendBasicBlockInContext(t->ctx, fn, "sr_om_end");
          LLVMBasicBlockRef bb_next = LLVMAppendBasicBlockInContext(t->ctx, fn, "sr_om_next");
-         LLVMBuildCondBr(t->b,
+         LLVMValueRef active = emit_export_lanes_begin(t, fn,
             LLVMBuildICmp(t->b, LLVMIntNE,
                LLVMBuildAnd(t->b, mask, LLVMConstInt(t->i32, 1u << k, false), ""),
                LLVMConstInt(t->i32, 0, false), ""),
-            bb_do, bb_next);
-         LLVMPositionBuilderAtEnd(t->b, bb_do);
+            bb_next);
          emit_ff_om_exports(t, fn, pxc, emit_load_i32(t, addk(t, rec, VP_SR_REC_PY_FF * 4)),
                             face, rgba_rt, num_color,
                             emit_load_i32(t, addk(t, rec, (VP_SR_REC_DEPTH + k) * 4)), (int)k,
-                            bb_next);
+                            bb_end);
+         emit_export_lanes_end(t, active, bb_end, bb_next);
          LLVMPositionBuilderAtEnd(t->b, bb_next);
       }
    }
