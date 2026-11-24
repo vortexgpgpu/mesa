@@ -5033,6 +5033,35 @@ tex_f32_scratch(struct vp_tr *t)
    return t->tex_f32_slot;
 }
 
+/* Declare a C function of the device's graphics library (sw/gfx, built by
+ * clang). The RV64 psABI passes and returns every 32-bit integer sign-extended
+ * to 64 bits, and the library's code relies on it; LLVM extends an i32 operand
+ * only when the declaration says so, and otherwise passes whatever the upper
+ * register half holds (a truncated i64 keeps its high word there). */
+static LLVMValueRef
+vp_lib_fn(struct vp_tr *t, const char *name, LLVMTypeRef fty)
+{
+   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, name);
+   if (fn)
+      return fn;
+   fn = LLVMAddFunction(t->mod, name, fty);
+   if (t->iptr != t->i64)
+      return fn;
+   const unsigned sext = LLVMGetEnumAttributeKindForName("signext", 7);
+   const unsigned n = LLVMCountParamTypes(fty);
+   LLVMTypeRef params[16];
+   assert(n <= ARRAY_SIZE(params));
+   LLVMGetParamTypes(fty, params);
+   for (unsigned i = 0; i < n; i++) {
+      if (params[i] == t->i32)
+         LLVMAddAttributeAtIndex(fn, i + 1, LLVMCreateEnumAttribute(t->ctx, sext, 0));
+   }
+   if (LLVMGetReturnType(fty) == t->i32)
+      LLVMAddAttributeAtIndex(fn, LLVMAttributeReturnIndex,
+                              LLVMCreateEnumAttribute(t->ctx, sext, 0));
+   return fn;
+}
+
 /* Declare one of the software sampler's per-texel entry points, f(texstate, ...,
  * out): it reads the texture state and the texels, writes only the four
  * channels at `out`, and returns. Saying so lets the kernel keep what it loaded
@@ -5047,7 +5076,7 @@ tex_sampler_decl(struct vp_tr *t, const char *name, LLVMTypeRef fty)
    LLVMValueRef fn = LLVMGetNamedFunction(t->mod, name);
    if (fn)
       return fn;
-   fn = LLVMAddFunction(t->mod, name, fty);
+   fn = vp_lib_fn(t, name, fty);
    /* memory(read, argmem: readwrite): ModRef on argument memory, Ref on the
     * rest (IRMemLocation ArgMem, InaccessibleMem, Other at bits 0, 2, 4). */
    const uint64_t mem_read_argmem_rw = 3u | (1u << 2) | (1u << 4);
@@ -5255,7 +5284,7 @@ emit_image_load_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 8, false);
    LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_image_load_sw");
    if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_image_load_sw", fty);
+      fn = vp_lib_fn(t, "gfx_image_load_sw", fty);
    LLVMValueRef out = tex_i32_scratch(t);
    LLVMValueRef a[8] = { LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), row, istride,
                          c[0], c[1], c[2], fmt, out };
@@ -5617,7 +5646,7 @@ emit_image_store_typeless(struct vp_tr *t, nir_intrinsic_instr *in)
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 8, false);
    LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_image_store_sw");
    if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_image_store_sw", fty);
+      fn = vp_lib_fn(t, "gfx_image_store_sw", fty);
    LLVMValueRef a[8] = { LLVMBuildIntToPtr(t->b, addr, t->ptr, ""), row, istride,
                          c[0], c[1], c[2], fmt, lanes };
    LLVMBuildCall2(t->b, fty, fn, a, 8, "");
@@ -5660,7 +5689,7 @@ emit_tex_gather(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x, LLVMValueRe
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 7, false);
    LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_gather_f32");
    if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_gather_f32", fty);
+      fn = vp_lib_fn(t, "gfx_tex_gather_f32", fty);
    LLVMValueRef out = tex_f32_scratch(t);
    LLVMValueRef a[7] = { t->fs_texstate, x, y,
                          LLVMConstInt(t->i32, gtex->component, false),
@@ -5768,7 +5797,7 @@ emit_tex_gather_cube(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
       LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 6, false);
       LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_gather_cmp_cube_sw");
       if (!fn)
-         fn = LLVMAddFunction(t->mod, "gfx_tex_gather_cmp_cube_sw", fty);
+         fn = vp_lib_fn(t, "gfx_tex_gather_cmp_cube_sw", fty);
       LLVMValueRef ref = cmp ? cmp : ssa_get(t, coord_ssa, tex->is_array ? 4 : 3);
       LLVMValueRef a[6] = { t->fs_texstate, sc, tc, rc, idx, ref };
       LLVMValueRef packed = LLVMBuildCall2(t->b, fty, fn, a, 6, "gathercmp");
@@ -5786,7 +5815,7 @@ emit_tex_gather_cube(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 8, false);
    LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_gather_cube_f32");
    if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_gather_cube_f32", fty);
+      fn = vp_lib_fn(t, "gfx_tex_gather_cube_f32", fty);
    LLVMValueRef out = tex_f32_scratch(t);
    LLVMValueRef a[8] = { t->fs_texstate, sc, tc, rc, idx,
                          LLVMConstInt(t->i32, tex->component, false),
@@ -5812,7 +5841,7 @@ emit_tex_gather_cmp(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x,
    const char *name = layer ? "gfx_tex_gather_cmp_array_sw" : "gfx_tex_gather_cmp_sw";
    LLVMValueRef fn = LLVMGetNamedFunction(t->mod, name);
    if (!fn)
-      fn = LLVMAddFunction(t->mod, name, fty);
+      fn = vp_lib_fn(t, name, fty);
    LLVMValueRef a[5] = { t->fs_texstate, x, y, ref_bits, layer };
    LLVMValueRef packed = LLVMBuildCall2(t->b, fty, fn, a, n, "gathercmp");
    for (unsigned c = 0; c < tex->def.num_components && c < 4; c++) {
@@ -7200,7 +7229,7 @@ emit_tex_shadow(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y,
    LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 6, false);
    LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_shadow_sw");
    if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_shadow_sw", fty);
+      fn = vp_lib_fn(t, "gfx_tex_shadow_sw", fty);
    LLVMValueRef a[6] = { t->fs_texstate, x, y, ref_bits, filter, lod };
    return LLVMBuildCall2(t->b, fty, fn, a, 6, "shadow");
 }
@@ -7216,7 +7245,7 @@ emit_tex_shadow_array(struct vp_tr *t, LLVMValueRef x,
    LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 7, false);
    LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_shadow_array_sw");
    if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_shadow_array_sw", fty);
+      fn = vp_lib_fn(t, "gfx_tex_shadow_array_sw", fty);
    LLVMValueRef a[7] = { t->fs_texstate, x, y, layer, ref_bits,
                          filter, lod };
    return LLVMBuildCall2(t->b, fty, fn, a, 7, "shadowarray");
@@ -7233,7 +7262,7 @@ emit_tex_shadow_cube(struct vp_tr *t, LLVMValueRef sc,
    LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 7, false);
    LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_shadow_cube_sw");
    if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_shadow_cube_sw", fty);
+      fn = vp_lib_fn(t, "gfx_tex_shadow_cube_sw", fty);
    LLVMValueRef a[7] = { t->fs_texstate, sc, tc, rc, ref_bits,
                          filter, lod };
    return LLVMBuildCall2(t->b, fty, fn, a, 7, "shadowcube");
@@ -7251,7 +7280,7 @@ emit_tex_shadow_cube_array(struct vp_tr *t, LLVMValueRef sc,
    LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 8, false);
    LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_shadow_cube_array_sw");
    if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_shadow_cube_array_sw", fty);
+      fn = vp_lib_fn(t, "gfx_tex_shadow_cube_array_sw", fty);
    LLVMValueRef a[8] = { t->fs_texstate, sc, tc, rc, array_index, ref_bits,
                          filter, lod };
    return LLVMBuildCall2(t->b, fty, fn, a, 8, "shadowcubearray");
@@ -8347,7 +8376,7 @@ emit_tex_residency(struct vp_tr *t, nir_tex_instr *tex)
    LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 8, false);
    LLVMValueRef fn = LLVMGetNamedFunction(t->mod, "gfx_tex_residency_sw");
    if (!fn)
-      fn = LLVMAddFunction(t->mod, "gfx_tex_residency_sw", fty);
+      fn = vp_lib_fn(t, "gfx_tex_residency_sw", fty);
    LLVMValueRef a[8] = { t->fs_texstate, u, v, w, z, lod, filter,
                          LLVMConstInt(t->i32, flags, false) };
    ssa_set(t, tex->def.index, rc, LLVMBuildCall2(t->b, fty, fn, a, 8, "resident"));
@@ -9820,7 +9849,7 @@ emit_tcs_epilogue(struct vp_tr *t, LLVMValueRef fn, LLVMValueRef desc_out, LLVMV
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), pty, 5, false);
    LLVMValueRef sfn = LLVMGetNamedFunction(t->mod, "gfx_tess_patch_setup");
    if (!sfn)
-      sfn = LLVMAddFunction(t->mod, "gfx_tess_patch_setup", fty);
+      sfn = vp_lib_fn(t, "gfx_tess_patch_setup", fty);
    LLVMValueRef p = vp_to_iptr(t, t->ts_patch);
    LLVMValueRef a[5] = {
       mode,
@@ -11743,7 +11772,7 @@ emit_om_fragment_ms_sw(struct vp_tr *t, LLVMValueRef omstate_ptr, LLVMValueRef m
    LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 12, false);
    LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_ms_sw");
    if (!ofn)
-      ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_ms_sw", fty);
+      ofn = vp_lib_fn(t, "gfx_om_fragment_ms_sw", fty);
    LLVMValueRef a[12] = { omstate_ptr, num_color > 1 ? mrt_ptr : LLVMConstNull(t->ptr),
                           LLVMConstInt(t->i32, num_color, false),
                           LLVMConstInt(t->i32, t->fs_samples, false),
@@ -11872,7 +11901,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
          LLVMTypeRef fty = LLVMFunctionType(t->i32, params, 7, false);
          LLVMValueRef efn = LLVMGetNamedFunction(t->mod, "gfx_ds_early_sw");
          if (!efn)
-            efn = LLVMAddFunction(t->mod, "gfx_ds_early_sw", fty);
+            efn = vp_lib_fn(t, "gfx_ds_early_sw", fty);
          for (unsigned k = 0; k < (sample_mask ? t->fs_samples : 1u); k++)
             emit_store_i32(t, addk(t, LLVMBuildPtrToInt(t->b, t->depth_scr, t->iptr, ""), k * 4),
                            depth_s[k]);
@@ -12100,7 +12129,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
                                             params, 8, false);
          LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_dual_sw");
          if (!ofn)
-            ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_dual_sw", fty);
+            ofn = vp_lib_fn(t, "gfx_om_fragment_dual_sw", fty);
          LLVMValueRef a[8] = { omstate_ptr, cov, pxc, py_sw, face, lanes_ptr,
                                depth_i, sref };
          passed = LLVMBuildCall2(t->b, fty, ofn, a, 8, "passed");
@@ -12128,7 +12157,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
                                                params, 10, false);
             LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_mrt_wide_sw");
             if (!ofn)
-               ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_mrt_wide_sw", fty);
+               ofn = vp_lib_fn(t, "gfx_om_fragment_mrt_wide_sw", fty);
             LLVMValueRef a[10] = { omstate_ptr, mrt_ptr,
                                    LLVMConstInt(t->i32, num_color, false),
                                    cov, pxc, py_sw, face, lanes_ptr, depth_i, sref };
@@ -12140,7 +12169,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
                                                params, 8, false);
             LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_wide_sw");
             if (!ofn)
-               ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_wide_sw", fty);
+               ofn = vp_lib_fn(t, "gfx_om_fragment_wide_sw", fty);
             LLVMValueRef a[8] = { omstate_ptr, cov, pxc, py_sw, face, lanes_ptr,
                                   depth_i, sref };
             passed = LLVMBuildCall2(t->b, fty, ofn, a, 8, "passed");
@@ -12159,7 +12188,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
                                             params, 10, false);
          LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_mrt_sw");
          if (!ofn)
-            ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_mrt_sw", fty);
+            ofn = vp_lib_fn(t, "gfx_om_fragment_mrt_sw", fty);
          LLVMValueRef colors_ptr = LLVMBuildIntToPtr(t->b, mrt_colors_addr,
                                                      t->ptr, "colors");
          LLVMValueRef a[10] = { omstate_ptr, mrt_ptr,
@@ -12177,7 +12206,7 @@ emit_shade_pixel(struct vp_tr *t, LLVMValueRef fn,
                                             params, 8, false);
          LLVMValueRef ofn = LLVMGetNamedFunction(t->mod, "gfx_om_fragment_sw");
          if (!ofn)
-            ofn = LLVMAddFunction(t->mod, "gfx_om_fragment_sw", fty);
+            ofn = vp_lib_fn(t, "gfx_om_fragment_sw", fty);
          LLVMValueRef a[8] = { omstate_ptr, cov, pxc, py_sw, face, rgba, depth_i, sref };
          passed = LLVMBuildCall2(t->b, fty, ofn, a, 8, "passed");
       } else if (msaa_ff) {
@@ -12684,7 +12713,7 @@ emit_fs_wrapper_sw_raster(struct vp_tr *t, LLVMValueRef fs_main,
       quadbuf, LLVMConstInt(t->i32, VP_SW_RAST_MAX_QUADS, false) };
    LLVMValueRef wfn = LLVMGetNamedFunction(t->mod, "gfx_rast_walk_tile_sw");
    if (!wfn)
-      wfn = LLVMAddFunction(t->mod, "gfx_rast_walk_tile_sw", wty);
+      wfn = vp_lib_fn(t, "gfx_rast_walk_tile_sw", wty);
    if (ms) {
       LLVMBasicBlockRef bb_one = LLVMAppendBasicBlockInContext(t->ctx, fn, "walk1");
       LLVMBasicBlockRef bb_ms  = LLVMAppendBasicBlockInContext(t->ctx, fn, "walkms");
@@ -12696,7 +12725,7 @@ emit_fs_wrapper_sw_raster(struct vp_tr *t, LLVMValueRef fs_main,
       LLVMPositionBuilderAtEnd(t->b, bb_ms);
       LLVMValueRef mfn = LLVMGetNamedFunction(t->mod, "gfx_rast_walk_tile_msaa_sw");
       if (!mfn)
-         mfn = LLVMAddFunction(t->mod, "gfx_rast_walk_tile_msaa_sw", wty);
+         mfn = vp_lib_fn(t, "gfx_rast_walk_tile_msaa_sw", wty);
       LLVMBuildStore(t->b, LLVMBuildCall2(t->b, wty, mfn, wargs, 11, ""), cnt_slot);
       LLVMBuildBr(t->b, bb_wj);
       LLVMPositionBuilderAtEnd(t->b, bb_wj);
@@ -13480,7 +13509,7 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
          LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t.ctx), pty, 3, false);
          LLVMValueRef efn = LLVMGetNamedFunction(t.mod, "gfx_tess_eval_point");
          if (!efn)
-            efn = LLVMAddFunction(t.mod, "gfx_tess_eval_point", fty);
+            efn = vp_lib_fn(&t, "gfx_tess_eval_point", fty);
          LLVMValueRef draw = LLVMBuildIntToPtr(t.b, TS_ARGP(VP_TES_ARG_DRAW, "tesdraw"),
                                                t.ptr, "");
          LLVMValueRef eargs[3] = { draw, g, pt };
