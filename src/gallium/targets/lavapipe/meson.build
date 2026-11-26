@@ -1,5 +1,15 @@
 
 
+# -z nodelete: dlclose never unmaps the ICD. Vulkan loaders before 1.4.333
+# (EL9 ships 1.4.328.1) close the ICD twice when an allocation fails inside
+# vkCreateInstance (loader_scanned_icd_add; upstream fix dc509c2de), which
+# unmapped lavapipe and libvortex under a live instance while the Vortex
+# backend (libvortex-<driver>.so, loaded once per process) kept its device
+# running: the next instance then opened a second device in it. Kept mapped,
+# the ICD outlives any over-release and its state stays consistent with the
+# backend; a later dlopen reuses the mapping.
+ld_args_lvp_nodelete = cc.get_supported_link_arguments('-Wl,-z,nodelete')
+
 libvulkan_lvp = shared_library(
   'vulkan_lvp',
   [ 'lavapipe_target.c' ],
@@ -8,7 +18,7 @@ libvulkan_lvp = shared_library(
   link_whole : [ liblavapipe_st ],
   link_with : [libpipe_loader_static, libgallium, libwsw, libswdri, libws_null, libswkmsdri ],
   gnu_symbol_visibility : 'hidden',
-  link_args : [ld_args_bsymbolic, ld_args_gc_sections],
+  link_args : [ld_args_bsymbolic, ld_args_gc_sections, ld_args_lvp_nodelete],
   # On Apple systems, "weak" is actually "weak_import", which is slightly different.
   # The linker still expects a definition for weak symbols at build time, just not at runtime.
   # We have to forcibly ignore undefined symbols, which unfortunately applies to all symbols.
