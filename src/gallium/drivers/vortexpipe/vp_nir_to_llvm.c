@@ -681,7 +681,9 @@ emit_ftrunc(struct vp_tr *t, LLVMValueRef fa, unsigned bits)
  * stays +0 and -0 or -0.4 give -0. It replaces llvm.nearbyint, which lowers to
  * a libm call: the prebuilt RV64 libc's rint (musl, which nearbyint wraps) was
  * compiled with its `s ? -0.0 : 0` test inverted by operand swap (sgtz on the
- * bits), so rint(+0.0) returned -0.0 there. */
+ * bits), so rint(+0.0) returned -0.0 there. Toolchain v3.0.4 rebuilds that
+ * libc with the fixed compiler and its rint is right again; the inline form
+ * stays, as it is exact and needs no libm call. */
 static LLVMValueRef
 emit_fround_even(struct vp_tr *t, LLVMValueRef fa, unsigned bits)
 {
