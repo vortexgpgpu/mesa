@@ -467,6 +467,37 @@ vp_compile_tex_desc(void)
 {
    return vp_tex_desc;
 }
+
+static bool vp_tfu;
+static bool vp_tfu_div;
+static bool vp_tfu_rsq;
+
+void
+vp_compile_set_tfu(bool math, bool div, bool rsq)
+{
+   vp_tfu = math;
+   vp_tfu_div = math && div;
+   vp_tfu_rsq = math && rsq;
+}
+
+bool
+vp_compile_tfu(void)
+{
+   return vp_tfu;
+}
+
+bool
+vp_compile_tfu_div(void)
+{
+   return vp_tfu_div;
+}
+
+bool
+vp_compile_tfu_rsq(void)
+{
+   return vp_tfu_rsq;
+}
+
 static bool vp_int64_atomics;
 
 void
@@ -667,6 +698,11 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
                linker, libc, libcrt, startup_addr, (int)link,
                stage_src ? stage_src : "", defs ? defs : "");
       uint64_t key = vp_hash(0xcbf29ce484222325ull, cfg, strlen(cfg));
+      /* The feature that dev_flags adds for a TFU device: alone it changes no
+       * code, but a device without it must not take such a binary. A key
+       * without a TFU stays what it was. */
+      if (vp_tfu)
+         key = vp_hash(key, "+xvortextfu", strlen("+xvortextfu"));
       key = vp_hash(key, llvm_ir, strlen(llvm_ir));
       const uint64_t inputs = vp_link_inputs_stamp(vh, bd, linker, link, stage_src);
       key = vp_hash(key, &inputs, sizeof inputs);
@@ -769,14 +805,17 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
        * allocation (-ffixed-x31); only the pinned gather and its consumer name
        * it. The co-compiled C helpers never gather and keep the full register
        * file (their internal calls may pass arguments in x28-x31). */
-      const char *dev_flags =
+      char dev_flags[512];
+      snprintf(dev_flags, sizeof dev_flags,
             "-Xclang -target-feature -Xclang +xvortex "
             "-Xclang -target-feature -Xclang +zicond "
+            "%s"
             "-mllvm -disable-loop-idiom-all "
             "-mllvm -vortex-divergence-max-bbs=65536 "
             "-Wno-unused-command-line-argument -Wno-override-module "
             "-O3 -mcmodel=medany -fdata-sections -ffunction-sections "
-            "-fstack-size-section";
+            "-fstack-size-section",
+            vp_tfu ? "-Xclang -target-feature -Xclang +xvortextfu " : "");
       /* The typeless image helpers (gfx_image_abi.cpp) join the kernel's IR
        * rather than its link, so they inline: as calls, every texel access
        * pays the frame of a helper that decodes any format. They are compiled

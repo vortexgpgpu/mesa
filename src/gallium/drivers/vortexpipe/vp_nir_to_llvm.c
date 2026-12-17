@@ -40,6 +40,7 @@
 #include <string.h>
 
 #include "nir.h"
+#include "nir_builder.h"
 #include "nir_xfb_info.h"
 #include "compiler/glsl_types.h"
 #include "util/log.h"
@@ -211,6 +212,13 @@ struct vp_tr {
     * that holds a *device byte address* uses this type, so the LLVM
     * Add/Mul/IntToPtr ops survive on both XLENs. */
    LLVMTypeRef    iptr;
+   /* fexp2, flog2, fpow, fsin and fcos run on the TFU (vp_compile_tfu), with
+    * tfu_div frcp too and with tfu_rsq frsq, at up to 32 bits (computed in
+    * f32), unless the shader preserves 32-bit denormals, which the TFU reads
+    * as zero. */
+   bool           tfu;
+   bool           tfu_div;
+   bool           tfu_rsq;
    LLVMValueRef   arg;          /* the kernel's %arg parameter (ptr) */
    LLVMValueRef   lmem_base;    /* compute: shared-memory base (CTA LMEM) */
    /* Per-thread scratch: nir->scratch_size bytes as one entry-block alloca,
@@ -1654,6 +1662,22 @@ emit_vx_uniform(struct vp_tr *t, LLVMValueRef v)
    return LLVMBuildCall2(t->b, fty, fn, &v, 1, "uni");
 }
 
+/* A TFU function of an f32: "rcp" (0.834 ULP), "rsqrt" (1.257 ULP), "ex2"
+ * (0.964 ULP), "lg2" (1.093 ULP; absolute 2^-23.25 in [0.5, 2]), "sinpi" or
+ * "cospi" (absolute 2^-22.33). Specials are IEEE's, with NaN the canonical
+ * quiet NaN; a subnormal input reads as zero. */
+static LLVMValueRef
+emit_tfu(struct vp_tr *t, const char *op, LLVMValueRef x)
+{
+   char nm[32];
+   snprintf(nm, sizeof nm, "llvm.riscv.vx.tfu.%s", op);
+   LLVMTypeRef fty = LLVMFunctionType(t->f32, &t->f32, 1, false);
+   LLVMValueRef fn = LLVMGetNamedFunction(t->mod, nm);
+   if (!fn)
+      fn = LLVMAddFunction(t->mod, nm, fty);
+   return LLVMBuildCall2(t->b, fty, fn, &x, 1, op);
+}
+
 /* Say a load of the translation table reads memory nothing changes while the
  * shader runs (only a range's dirty word is ever stored), so the optimizer may
  * share one translation's loads with another of the same address across the
@@ -2274,6 +2298,8 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
          LLVMValueRef res;
          if (alu->op == nir_op_fsqrt) {
             res = emit_funary_intrin(t, "sqrt", fa, bs);
+         } else if (alu->op == nir_op_frsq && t->tfu_rsq && bs <= 32 && !alu->exact) {
+            res = emit_tfu(t, "rsqrt", fa);
          } else if (alu->op == nir_op_frsq) {
             res = LLVMBuildFDiv(t->b, LLVMConstReal(ft, 1.0),
                                 emit_funary_intrin(t, "sqrt", fa, bs), "frsq");
@@ -2479,9 +2505,11 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
       /* float reciprocal */
       case nir_op_frcp: {
          unsigned bs = alu->def.bit_size;
-         r = from_float(t,
-            LLVMBuildFDiv(t->b, LLVMConstReal(cty(t, bs), 1.0),
-               as_float(t, alu_src(t, alu, 0, c), bs), ""), bs);
+         LLVMValueRef fa = as_float(t, alu_src(t, alu, 0, c), bs);
+         r = from_float(t, t->tfu_div && bs <= 32 && !alu->exact
+                           ? emit_tfu(t, "rcp", fa)
+                           : LLVMBuildFDiv(t->b, LLVMConstReal(cty(t, bs), 1.0), fa, ""),
+                        bs);
          break;
       }
       /* The bit-index ops return a 32-bit result for any source width; their
@@ -2529,9 +2557,14 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
          unsigned bs = alu->def.bit_size;
          LLVMValueRef x = as_float(t, alu_src(t, alu, 0, c), bs);
          LLVMValueRef y = as_float(t, alu_src(t, alu, 1, c), bs);
-         r = from_float(t, bs == 64 ? emit_fpow(t, x, y)
-                                    : emit_exp2_f32(t, LLVMBuildFMul(t->b, y, emit_log2_f32(t, x), "")),
-                        bs);
+         if (bs == 64)
+            r = from_float(t, emit_fpow(t, x, y), bs);
+         else if (t->tfu)
+            r = from_float(t, emit_tfu(t, "ex2", LLVMBuildFMul(t->b, y, emit_tfu(t, "lg2", x), "")),
+                           bs);
+         else
+            r = from_float(t, emit_exp2_f32(t, LLVMBuildFMul(t->b, y, emit_log2_f32(t, x), "")),
+                           bs);
          break;
       }
       /* Unary float rounding + transcendentals. floor/ceil/trunc are synthesized
@@ -2552,13 +2585,22 @@ emit_alu(struct vp_tr *t, nir_alu_instr *alu)
          case nir_op_fround_even: res = emit_fround_even(t, fa, bs); break;
          /* exp2/log2 inline below 64 bits (libm exp2f/log2f are soft double here). */
          case nir_op_fexp2:       res = bs == 64 ? emit_funary_intrin(t, "exp2", fa, bs)
+                                       : t->tfu  ? emit_tfu(t, "ex2", fa)
                                                  : emit_exp2_f32(t, fa); break;
          case nir_op_flog2:       res = bs == 64 ? emit_funary_intrin(t, "log2", fa, bs)
+                                       : t->tfu  ? emit_tfu(t, "lg2", fa)
                                                  : emit_log2_f32(t, fa); break;
-         /* sin/cos inline below 64 bits too (libm sinf/cosf are soft double here). */
+         /* sin/cos inline below 64 bits too (libm sinf/cosf are soft double here).
+          * On the TFU, sin(x) = sinpi(x * (1/pi)): the two roundings move the
+          * argument by at most 2^-23.2 for |x| <= pi, the result by pi times
+          * that, so with sinpi's 2^-22.33 the error stays within 2^-20.9. */
          case nir_op_fsin:        res = bs == 64 ? emit_funary_intrin(t, "sin", fa, bs)
+                                       : t->tfu  ? emit_tfu(t, "sinpi", LLVMBuildFMul(t->b, fa,
+                                                      LLVMConstReal(t->f32, M_1_PI), ""))
                                                  : emit_sincos_f32(t, fa, false); break;
          default:                 res = bs == 64 ? emit_funary_intrin(t, "cos", fa, bs)
+                                       : t->tfu  ? emit_tfu(t, "cospi", LLVMBuildFMul(t->b, fa,
+                                                      LLVMConstReal(t->f32, M_1_PI), ""))
                                                  : emit_sincos_f32(t, fa, true); break;
          }
          r = from_float(t, res, bs);
@@ -13180,6 +13222,10 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    }
 
    struct vp_tr t = {0};
+   t.tfu = vp_compile_tfu() &&
+           !(nir->info.float_controls_execution_mode & FLOAT_CONTROLS_DENORM_PRESERVE_FP32);
+   t.tfu_div = t.tfu && vp_compile_tfu_div();
+   t.tfu_rsq = t.tfu && vp_compile_tfu_rsq();
    t.fs_color_limit = (color_limit == 0 || color_limit > GFX_OM_MAX_RT) ? GFX_OM_MAX_RT
                                                                         : color_limit;
    t.ok    = true;
@@ -14632,6 +14678,38 @@ vp_nir_wg_packable(const struct nir_shader *nir)
       }
    }
    return true;
+}
+
+static bool
+vp_lower_fdiv_to_tfu_instr(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   if (alu->op != nir_op_fdiv || alu->exact || alu->def.bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   b->fp_fast_math = alu->fp_fast_math;
+   nir_def *r = nir_fmul(b, nir_ssa_for_alu_src(b, alu, 0),
+                         nir_frcp(b, nir_ssa_for_alu_src(b, alu, 1)));
+   nir_def_replace(&alu->def, r);
+   return true;
+}
+
+bool
+vp_nir_lower_fdiv_to_tfu(struct nir_shader *nir)
+{
+   if (!vp_compile_tfu_div() ||
+       (nir->info.float_controls_execution_mode & FLOAT_CONTROLS_DENORM_PRESERVE_FP32))
+      return false;
+   bool progress = false;
+   NIR_PASS(progress, nir, nir_shader_alu_pass, vp_lower_fdiv_to_tfu_instr,
+            nir_metadata_control_flow, NULL);
+   if (progress) {
+      /* frcp of a constant folds to the rounded reciprocal (x / c is then
+       * within 1.5 ULP), and one frcp serves every divide by the same value. */
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+   return progress;
 }
 
 bool

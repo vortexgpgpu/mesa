@@ -26,6 +26,19 @@
 #include "pipe/p_state.h"      /* struct pipe_vertex_buffer (stored by value) */
 
 #include "vortex2.h"
+
+/* The TFU rate bits, 0 on headers from before them: such a device reports its
+ * TFU slower than the divider and the square-root unit. */
+#ifdef VX_ISA_TFU_RCP_FAST
+#define VP_ISA_TFU_RCP_FAST VX_ISA_TFU_RCP_FAST
+#else
+#define VP_ISA_TFU_RCP_FAST 0
+#endif
+#ifdef VX_ISA_TFU_RSQRT_FAST
+#define VP_ISA_TFU_RSQRT_FAST VX_ISA_TFU_RSQRT_FAST
+#else
+#define VP_ISA_TFU_RSQRT_FAST 0
+#endif
 #include "VX_types.h"            /* VX_TEX_LOD_MAX */
 #include "vp_nir_to_llvm.h"      /* struct vp_vs_layout */
 #include "gfx_fs_desc_abi.h"     /* GFX_OM_MAX_RT */

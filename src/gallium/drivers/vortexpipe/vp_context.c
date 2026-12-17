@@ -1323,6 +1323,7 @@ vp_gs_lower(struct nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_algebraic);
       NIR_PASS(progress, nir, nir_opt_cse);
    } while (progress);
+   vp_nir_lower_fdiv_to_tfu(nir);
 }
 
 static void *
@@ -1443,6 +1444,7 @@ vp_ts_opt(struct nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_algebraic);
       NIR_PASS(progress, nir, nir_opt_cse);
    } while (progress);
+   vp_nir_lower_fdiv_to_tfu(nir);
 }
 
 /* A tessellation control or evaluation shader: llvmpipe's CSO, and the

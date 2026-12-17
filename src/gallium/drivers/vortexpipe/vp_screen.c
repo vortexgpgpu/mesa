@@ -23,6 +23,7 @@
 #include "vp_private.h"
 #include "vp_raster.h"            /* vp_raster_frontend_release */
 #include "vp_compile.h"          /* vp_compile_set_zacas */
+#include "vp_nir_to_llvm.h"       /* vp_nir_lower_fdiv_to_tfu */
 #include "gfx_mesh_abi.h"         /* GFX_MESH_LMEM_BYTES */
 #include "llvmpipe/lp_public.h"
 #include "llvmpipe/lp_texture.h"   /* struct llvmpipe_resource: a resource's host base */
@@ -167,7 +168,8 @@ vp_accel_struct_driver_size(struct pipe_screen *screen, unsigned geometry, uint3
 }
 
 /* Debug overrides of the device's stage bits, each a comma-separated list of
- * tex, raster, om, rtu, zacas, amo64, om_srgb, cp_indirect:
+ * tex, raster, om, rtu, zacas, amo64, om_srgb, tfu, tfu_rcp, tfu_rsqrt,
+ * cp_indirect:
  *   VORTEXPIPE_CAPS_MASK  hides a unit the device has, so its software path runs
  *                         on hardware that could do the work (a positive test of
  *                         the fallback on a full build).
@@ -188,6 +190,15 @@ static const struct {
    { "amo64",       VX_ISA_EXT_AMO64 },    /* misa ext bit 17 */
 #ifdef VX_ISA_EXT_OM_SRGB
    { "om_srgb",     VX_ISA_EXT_OM_SRGB },  /* misa ext bit 18 */
+#endif
+#ifdef VX_ISA_EXT_TFU
+   { "tfu",         VX_ISA_EXT_TFU },      /* misa ext bit 12 */
+#endif
+#ifdef VX_ISA_TFU_RCP_FAST
+   { "tfu_rcp",     VX_ISA_TFU_RCP_FAST },   /* misa ext bit 25 */
+#endif
+#ifdef VX_ISA_TFU_RSQRT_FAST
+   { "tfu_rsqrt",   VX_ISA_TFU_RSQRT_FAST }, /* misa ext bit 26 */
 #endif
    { "cp_indirect", 0 },
 };
@@ -1629,6 +1640,7 @@ vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
        * behind dead; the device translator walks every instruction and would
        * refuse the shader over an op nothing reads. */
       NIR_PASS(_, dev, nir_opt_dce);
+      vp_nir_lower_fdiv_to_tfu(dev);
    }
 
    char *err = vps->lp_finalize_nir(screen, nir);
@@ -2150,6 +2162,21 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          uint64_t cpi = 0;
          vps->cp_indirect = ((vx_device_query(vps->dev, VX_CAPS_CP_INDIRECT, &cpi) == VX_SUCCESS
                               && cpi != 0) || force_cpi) && !mask_cpi;
+         /* The TFU meets Vulkan's precision for exp2 (0.964 ULP of 3 + 2|x|),
+          * log2 (1.093 ULP of 3, absolute 2^-23.25 of 2^-21 in [0.5, 2]) and
+          * sin/cos as sinpi/cospi of x / pi (absolute 2^-20.9 of 2^-11 in
+          * [-pi, pi]), so a device with one takes them there in place of
+          * inline software routines. Its rcp (0.834 ULP) meets OpFDiv (2.5 ULP:
+          * x * rcp(y) is within 2.168 ULP for |y| in [2^-126, 2^126]) and its
+          * rsqrt (1.257 ULP) inversesqrt (2 ULP), but these replace the
+          * divider and the square-root unit, so each runs on the TFU only where
+          * the device says the TFU keeps up with that unit (VX_ISA_TFU_RCP_FAST,
+          * VX_ISA_TFU_RSQRT_FAST). sqrt stays on the FPU: on the TFU it takes
+          * two operations, rcp(rsqrt(x)), against a bit that promises one. The
+          * TFU reads a subnormal input as zero, which Vulkan's default flush
+          * allows. VORTEXPIPE_CAPS_MASK=tfu keeps all of them off the TFU. */
+         vp_compile_set_tfu(isa & VX_ISA_EXT_TFU, isa & VP_ISA_TFU_RCP_FAST,
+                            isa & VP_ISA_TFU_RSQRT_FAST);
          vp_compile_set_zacas(zacas);
          vp_compile_set_tex_fmt(vps->has_tex_fmt);
          vp_compile_set_tex_desc(vps->has_tex_desc);
@@ -2163,11 +2190,13 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
             mesa_logw("vortexpipe: the device has no Zacas; a compare-and-swap run by "
                       "more than one lane is unreliable");
          vp_dbg("vortexpipe: caps: threads=%u, warps=%u, max_block=%u, "
-                "tex=%d, tex_fmt=%d, tex_desc=%d, raster=%d, om=%d, om_srgb=%d, rtu=%d, zacas=%d, int64_atomics=%d",
+                "tex=%d, tex_fmt=%d, tex_desc=%d, raster=%d, om=%d, om_srgb=%d, rtu=%d, zacas=%d, int64_atomics=%d, "
+                "tfu=%d (div=%d rsqrt=%d)",
                 vps->hw_num_threads, vps->hw_num_warps, vps->hw_max_block_size,
                 vps->has_tex, vps->has_tex_fmt, vps->has_tex_desc, vps->has_raster, vps->has_om, vps->has_om_srgb,
                 vps->has_rtu, zacas,
-                vps->has_int64_atomics);
+                vps->has_int64_atomics, vp_compile_tfu(), vp_compile_tfu_div(),
+                vp_compile_tfu_rsq());
          /* Name the path each absent unit's work takes, once per device, so a
           * run on a reduced build says which route it chose. A full build
           * prints nothing. */

@@ -83,6 +83,16 @@ bool vp_compile_tex_fmt(void);
 void vp_compile_set_tex_desc(bool on);
 bool vp_compile_tex_desc(void);
 
+/* The device has a TFU (`math`; vp_screen.c): shaders compile with xvortextfu
+ * and take exp2, log2, pow, sin and cos from it. With `div`, its rcp keeps up
+ * with the divider, so reciprocals and divides run on it too; with `rsq`, its
+ * rsqrt keeps up with the square-root unit, so reciprocal square roots do.
+ * Set once, when the screen opens the device. */
+void vp_compile_set_tfu(bool math, bool div, bool rsq);
+bool vp_compile_tfu(void);
+bool vp_compile_tfu_div(void);
+bool vp_compile_tfu_rsq(void);
+
 /* The device runs every 64-bit integer atomic as one AMO: native .D on a
  * 64-bit device, register-pair .D (AMO64) on a 32-bit one. The int64-atomic
  * lowering in vp_nir_to_llvm checks this; when it is false the shader has no

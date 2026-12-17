@@ -631,6 +631,13 @@ bool vp_descriptors_overflow(struct nir_shader *nir);
  * bound its stage actually has. */
 unsigned vp_descriptors_max_cbuf(struct nir_shader *nir);
 
+/* With divides on the TFU (vp_compile_tfu_div), computes the shader's fdiv as
+ * x * frcp(y), for the translator to take frcp from the TFU and for frcp of a
+ * constant to fold. Only 32-bit divides the shader leaves inexact are
+ * rewritten, and none in a shader that preserves 32-bit denormals, which the
+ * TFU reads as zero. Runs after the last algebraic pass. Returns progress. */
+bool vp_nir_lower_fdiv_to_tfu(struct nir_shader *nir);
+
 /* True when the shader has any texture instruction. */
 bool vp_nir_uses_tex(struct nir_shader *nir);
 /* True for a compute shader whose workgroups are single invocations that never
