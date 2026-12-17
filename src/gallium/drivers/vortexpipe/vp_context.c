@@ -2976,7 +2976,7 @@ vp_query_find(const struct vp_context *vp, const struct pipe_query *q)
    return NULL;
 }
 
-static bool vp_dev_upload(vx_device_h dev, const void *src, size_t bytes,
+static bool vp_dev_upload(vx_device_h dev, const void *src, size_t bytes, uint32_t access,
                           vx_buffer_h *out_buf, uint64_t *out_addr);
 
 static bool
@@ -2998,7 +2998,8 @@ vp_query_counters(struct pipe_context *pipe, struct vp_context *vp, bool occlusi
       return false;
    if (!vp->query_block) {
       const uint64_t zero[GFX_QC_COUNT] = { 0 };
-      if (!vp_dev_upload(vp->dev, zero, sizeof zero, &vp->query_block, &vp->query_block_dev))
+      if (!vp_dev_upload(vp->dev, zero, sizeof zero, VX_MEM_READ_WRITE, &vp->query_block,
+                         &vp->query_block_dev))
          return false;
    }
    if (!vp_buffer_readback(vp->dev, vp->query_block, c, GFX_QC_COUNT * sizeof(uint64_t)))
@@ -3502,13 +3503,14 @@ vp_fb_inplace(struct pipe_context *pipe, struct pipe_resource *res, unsigned lev
  * framebuffer change / llvmpipe fallback. Textures upload once and stay
  * resident, keyed by the bound resource. */
 
-/* Allocate a device buffer and (optionally) upload `bytes` from host `src`. */
+/* Allocate a device buffer that kernels `access` (VX_MEM_READ, VX_MEM_READ_WRITE)
+ * and (optionally) upload `bytes` from host `src`. */
 static bool
-vp_dev_upload(vx_device_h dev, const void *src, size_t bytes,
+vp_dev_upload(vx_device_h dev, const void *src, size_t bytes, uint32_t access,
               vx_buffer_h *out_buf, uint64_t *out_addr)
 {
    vx_buffer_h b = NULL;
-   if (vx_buffer_create(dev, bytes ? bytes : 1, 0, &b) != VX_SUCCESS)
+   if (vx_buffer_create(dev, bytes ? bytes : 1, access, &b) != VX_SUCCESS)
       return false;
    if (vx_buffer_address(b, out_addr) != VX_SUCCESS) {
       vx_buffer_release(b);
@@ -3718,7 +3720,7 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
          memset(cinit, 0, cdev_bytes);
       uint64_t addr = 0;
       if (cok)
-         cok = vp_dev_upload(vp->dev, cinit, cdev_bytes, &vp->rcb, &addr);
+         cok = vp_dev_upload(vp->dev, cinit, cdev_bytes, VX_MEM_READ_WRITE, &vp->rcb, &addr);
       VP_XFER_ADD(plane_syncs, 1);
       free(cinit);
       if (!cok)
@@ -3731,7 +3733,8 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
          uint8_t *zinit = malloc(zdev_bytes);
          bool zok = zinit && vp_plane_rw(pipe, vp->fb_depth, vp->fb_zs_level, zlayer, NL, w, h,
                                          zbpp, zpitch, S, zinit, false) &&
-                    vp_dev_upload(vp->dev, zinit, zdev_bytes, &vp->rzb, &addr);
+                    vp_dev_upload(vp->dev, zinit, zdev_bytes, VX_MEM_READ_WRITE, &vp->rzb,
+                                  &addr);
          VP_XFER_ADD(plane_syncs, 1);
          free(zinit);
          if (!zok) {
@@ -3805,7 +3808,7 @@ vp_fb_ensure(struct pipe_context *pipe, struct vp_context *vp,
          bool ok = cinit && vp_plane_rw(pipe, vp->fb_cbufs[k], level, klayer, NL, w, h, bpp,
                                         vp_plane_pitch(w, bpp, NL), S, cinit, false);
          if (ok)
-            ok = vp_dev_upload(vp->dev, cinit, bytes, &vp->rcb_extra[k], &dev);
+            ok = vp_dev_upload(vp->dev, cinit, bytes, VX_MEM_READ_WRITE, &vp->rcb_extra[k], &dev);
          VP_XFER_ADD(plane_syncs, 1);
          free(cinit);
          if (!ok) { vp->rmrt_nr = 0; return false; }
@@ -4528,7 +4531,7 @@ vp_tex_upload_host(struct pipe_context *pipe, struct vp_context *vp,
       for (uint32_t l = 0; l <= (uint32_t)VX_TEX_LOD_MAX; l++)
          mip_off[l] = level_off[l <= last ? l : last] * bpp;
       if (ok)
-         ok = vp_dev_upload(vp->dev, texbuf, bytes, &m.buf, &m.dev_addr);
+         ok = vp_dev_upload(vp->dev, texbuf, bytes, VX_MEM_READ, &m.buf, &m.dev_addr);
       free(texbuf);
       free(rowbuf);
       if (!ok) return false;
@@ -4577,7 +4580,7 @@ vp_tex_upload_host(struct pipe_context *pipe, struct vp_context *vp,
 
    size_t up_bytes = (size_t)layer_stride * layers;
    if (ok)
-      ok = vp_dev_upload(vp->dev, texbuf, up_bytes, &m.buf, &m.dev_addr);
+      ok = vp_dev_upload(vp->dev, texbuf, up_bytes, VX_MEM_READ, &m.buf, &m.dev_addr);
    free(texbuf);
    free(rowbuf);
    if (!ok) return false;
@@ -4669,7 +4672,7 @@ vp_tex_pack(struct pipe_context *pipe, struct vp_context *vp, struct pipe_resour
       gfx_sw_texstate_t ts;
       vp_texstate_fill(&ts, src_dev, src);
       if (bytes > UINT32_MAX ||
-          vx_buffer_create(vp->dev, bytes, 0, &m.buf) != VX_SUCCESS)
+          vx_buffer_create(vp->dev, bytes, VX_MEM_READ_WRITE, &m.buf) != VX_SUCCESS)
          return false;
       if (vx_buffer_address(m.buf, &m.dev_addr) != VX_SUCCESS ||
           !(a.dst_addr = m.dev_addr) ||
@@ -6469,7 +6472,7 @@ vp_xfb_params_make(struct vp_context *vp, const struct vp_vs_layout *lay, unsign
    if (!vp->xfb_state) {
       const uint32_t zero[8] = { 0 };
       uint64_t addr = 0;
-      if (!vp_dev_upload(vp->dev, zero, sizeof zero, &vp->xfb_state, &addr))
+      if (!vp_dev_upload(vp->dev, zero, sizeof zero, VX_MEM_READ_WRITE, &vp->xfb_state, &addr))
          return false;
    }
    for (unsigned b = 0; b < PIPE_MAX_SO_BUFFERS; b++) {
@@ -9562,7 +9565,7 @@ vp_blit_resolve_layer(struct pipe_context *pipe, struct vp_context *vp,
       st.sample_stride = plane;
       uint8_t *ms = malloc((size_t)plane * S);
       ok = ms && vp_plane_rw(pipe, src, level, layer, 1, pw, ph, bpp, ppitch, S, ms, false) &&
-           vp_dev_upload(vp->dev, ms, plane * S, &sbuf, &st.dev);
+           vp_dev_upload(vp->dev, ms, plane * S, VX_MEM_READ, &sbuf, &st.dev);
       free(ms);
    }
    /* The box of both sides from its first texel. */

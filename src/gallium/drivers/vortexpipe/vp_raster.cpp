@@ -468,7 +468,7 @@ vp_pool_ensure(vx_device_h dev, struct vp_raster_pool *pool,
    const size_t BBOX_SZ = sizeof(setup_bbox_t);
    const size_t TILEBUF_SZ = (size_t)B * HDR_SZ + (size_t)K * 4;
 
-   const uint32_t W   = 0;                                          /* scratch */
+   const uint32_t W   = VX_MEM_READ_WRITE;                          /* scratch */
    const uint32_t RWP = VX_MEM_READ | VX_MEM_WRITE | VX_MEM_PHYS;   /* RASTER-read */
    pipe_arg_t &a = pool->addr;
    struct { uint64_t bytes; uint64_t *addr; uint32_t flags; } spec[] = {
@@ -609,7 +609,7 @@ vp_ia_bind(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
    uint64_t index_dev = 0;
    if (ia->index_size) {
       if (ia->index_user) {
-         if (vx_buffer_create(dev, ia->index_bytes, 0, user_buf) != VX_SUCCESS ||
+         if (vx_buffer_create(dev, ia->index_bytes, VX_MEM_READ, user_buf) != VX_SUCCESS ||
              vx_buffer_address(*user_buf, &index_dev) != VX_SUCCESS ||
              vx_enqueue_write(q, *user_buf, 0, ia->index_host, ia->index_bytes, 0, NULL,
                               NULL) != VX_SUCCESS) {
@@ -642,7 +642,7 @@ vp_ia_bind(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
          vx_buffer_release(pool->ia_buf);
       pool->ia_buf = NULL;
       pool->ia_cap = 0;
-      if (vx_buffer_create(dev, bytes, 0, &pool->ia_buf) != VX_SUCCESS ||
+      if (vx_buffer_create(dev, bytes, VX_MEM_READ_WRITE, &pool->ia_buf) != VX_SUCCESS ||
           vx_buffer_address(pool->ia_buf, &pool->ia_dev) != VX_SUCCESS) {
          mesa_loge("vortexpipe: raster: input-assembly buffer alloc failed");
          if (pool->ia_buf)
@@ -700,16 +700,16 @@ vp_ia_bind(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
 }
 
 /* A span's device address for one transfer on `q`. Device memory is used where
- * it is; host memory goes through a device buffer of its own, loaded first when
- * `load` asks for it. */
+ * it is; host memory goes through a device buffer of its own, which kernels
+ * `access` and which is loaded first when `load` asks for it. */
 struct vp_span_stage {
    vx_buffer_h buf;
    uint64_t    dev;
 };
 
 static bool
-vp_span_bind(vx_device_h dev, vx_queue_h q, const struct vp_span *s, bool load,
-             struct vp_span_stage *st)
+vp_span_bind(vx_device_h dev, vx_queue_h q, const struct vp_span *s, uint32_t access,
+             bool load, struct vp_span_stage *st)
 {
    st->buf = NULL;
    st->dev = 0;
@@ -720,7 +720,7 @@ vp_span_bind(vx_device_h dev, vx_queue_h q, const struct vp_span *s, bool load,
       return true;
    }
    if (!s->host || !s->bytes ||
-       vx_buffer_create(dev, s->bytes, 0, &st->buf) != VX_SUCCESS ||
+       vx_buffer_create(dev, s->bytes, access, &st->buf) != VX_SUCCESS ||
        vx_buffer_address(st->buf, &st->dev) != VX_SUCCESS)
       return false;
    if (load) {
@@ -817,7 +817,7 @@ vp_raster_blit(vx_device_h dev, struct vp_raster_pool *pool,
    VP_CHECK(vx_buffer_address(tsbuf, &ts_dev), "vx_buffer_address(blit ts)");
    VP_CHECK(vx_enqueue_write(q, tsbuf, 0, ts, sizeof(*ts), 0, NULL, NULL),
             "vx_enqueue_write(blit ts)");
-   if (!vp_span_bind(dev, q, dst, true, &ds))
+   if (!vp_span_bind(dev, q, dst, VX_MEM_READ_WRITE, true, &ds))
       goto done;
    arg->texstate_addr = ts_dev;
    arg->dst_addr      = ds.dev;
@@ -888,7 +888,8 @@ vp_raster_blit_raw(vx_device_h dev, struct vp_raster_pool *pool, blit_raw_arg_t 
    bool ok = false;
 
    VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(blit raw)");
-   if (!vp_span_bind(dev, q, src, true, &ss) || !vp_span_bind(dev, q, dst, true, &ds))
+   if (!vp_span_bind(dev, q, src, VX_MEM_READ, true, &ss) ||
+       !vp_span_bind(dev, q, dst, VX_MEM_READ_WRITE, true, &ds))
       goto done;
    arg->src_addr = ss.dev;
    arg->dst_addr = ds.dev;
@@ -937,7 +938,7 @@ vp_raster_clear(vx_device_h dev, struct vp_raster_pool *pool, clear_arg_t *arg,
    bool ok = false;
 
    VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(clear)");
-   if (!vp_span_bind(dev, q, dst, true, &ds))
+   if (!vp_span_bind(dev, q, dst, VX_MEM_READ_WRITE, true, &ds))
       goto done;
    arg->dst_addr = ds.dev;
    arg->run = vp_texel_run(dev, (uint64_t)arg->w * arg->h * arg->d, CLEAR_RUN,
@@ -1037,7 +1038,8 @@ vp_raster_as_encode(struct pipe_screen *screen, vx_device_h dev, struct vp_raste
    arg.scene_off  = info->driver_offset + pipe_as_table_bytes(info->geometry, info->leaf_count);
    {
       const uint64_t words = 2ull * (info->leaf_count + 2u) + 2ull * bdim[0];
-      VP_CHECK(vx_buffer_create(dev, words * 4u, 0, &scratch), "vx_buffer_create(as)");
+      VP_CHECK(vx_buffer_create(dev, words * 4u, VX_MEM_READ_WRITE, &scratch),
+               "vx_buffer_create(as)");
       VP_CHECK(vx_buffer_address(scratch, &arg.scratch_addr), "vx_buffer_address(as)");
    }
    {
@@ -1090,7 +1092,8 @@ vp_raster_texel_copy(vx_device_h dev, struct vp_raster_pool *pool, texel_copy_ar
    bool ok = false;
 
    VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(texel copy)");
-   if (!vp_span_bind(dev, q, src, true, &ss) || !vp_span_bind(dev, q, dst, true, &ds))
+   if (!vp_span_bind(dev, q, src, VX_MEM_READ, true, &ss) ||
+       !vp_span_bind(dev, q, dst, VX_MEM_READ_WRITE, true, &ds))
       goto done;
    arg->src_addr = ss.dev;
    arg->dst_addr = ds.dev;
@@ -1124,7 +1127,8 @@ vp_dev_copy_rect(vx_device_h dev, const struct vp_span *src, const struct vp_spa
    bool ok = false;
 
    VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(copy)");
-   if (!vp_span_bind(dev, q, src, true, &ss) || !vp_span_bind(dev, q, dst, true, &ds))
+   if (!vp_span_bind(dev, q, src, VX_MEM_READ, true, &ss) ||
+       !vp_span_bind(dev, q, dst, VX_MEM_READ_WRITE, true, &ds))
       goto done;
    {
       /* The rect addresses each side from its buffer's start, so a span inside a
@@ -1161,7 +1165,7 @@ vp_dev_write_rect(vx_device_h dev, const struct vp_span *dst, const void *src,
 
    VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(write rect)");
    /* A staged span loads first: the rect need not cover all of it. */
-   if (!vp_span_bind(dev, q, dst, true, &ds))
+   if (!vp_span_bind(dev, q, dst, VX_MEM_READ_WRITE, true, &ds))
       goto done;
    {
       vx_rect_info_t r = *rect;
@@ -1198,7 +1202,7 @@ vp_raster_resolve_msaa(vx_device_h dev, struct vp_raster_pool *pool,
    bool ok = false;
 
    VP_CHECK(vx_queue_create(dev, 0, &q), "vx_queue_create(resolve)");
-   if (!vp_span_bind(dev, q, dst, true, &ds))
+   if (!vp_span_bind(dev, q, dst, VX_MEM_READ_WRITE, true, &ds))
       goto done;
    {
       resolve_arg_t rarg{};
@@ -1579,7 +1583,7 @@ vp_stage_table_build(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
          }
          upload = sb->desc_stage[i];
       }
-      VP_STAGE_CHECK(vx_buffer_create(dev, c->size[i], 0, &sb->cbuf_bufs[i]),
+      VP_STAGE_CHECK(vx_buffer_create(dev, c->size[i], VX_MEM_READ, &sb->cbuf_bufs[i]),
                      "vx_buffer_create(stage cbuf)");
       uint64_t cb_dev = 0;
       VP_STAGE_CHECK(vx_buffer_address(sb->cbuf_bufs[i], &cb_dev),
@@ -1592,7 +1596,7 @@ vp_stage_table_build(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
          return false;
       table[i] = cb_dev;
    }
-   VP_STAGE_CHECK(vx_buffer_create(dev, sizeof(sb->table), 0, &sb->desc_buf),
+   VP_STAGE_CHECK(vx_buffer_create(dev, sizeof(sb->table), VX_MEM_READ, &sb->desc_buf),
                   "vx_buffer_create(stage desc)");
    VP_STAGE_CHECK(vx_buffer_address(sb->desc_buf, out_dev), "vx_buffer_address(stage desc)");
    VP_STAGE_CHECK(vx_enqueue_write(q, sb->desc_buf, 0, table, sizeof(sb->table), 0, NULL, NULL),
@@ -2337,7 +2341,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       const uint32_t bc_off = (vsout_bytes + 15u) & ~15u;
       const uint32_t vsbuf_bytes = byte_count ? bc_off + (uint32_t)sizeof(pipe_bytecount_rec_t)
                                               : vsout_bytes;
-      VP_CHECK(vx_buffer_create(dev, vsbuf_bytes ? vsbuf_bytes : 1, 0, &vsbuf),
+      VP_CHECK(vx_buffer_create(dev, vsbuf_bytes ? vsbuf_bytes : 1, VX_MEM_READ_WRITE, &vsbuf),
                "vx_buffer_create(vsout)");
       uint64_t vs_out_dev = 0;
       VP_CHECK(vx_buffer_address(vsbuf, &vs_out_dev), "vx_buffer_address(vsout)");
@@ -2402,7 +2406,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       }
       if (!vs_only) {
          if (!pool->vptab_buf) {
-            VP_CHECK(vx_buffer_create(dev, sizeof(vptab), 0, &pool->vptab_buf),
+            VP_CHECK(vx_buffer_create(dev, sizeof(vptab), VX_MEM_READ, &pool->vptab_buf),
                      "vx_buffer_create(viewports)");
             VP_CHECK(vx_buffer_address(pool->vptab_buf, &pool->vptab_dev),
                      "vx_buffer_address(viewports)");
@@ -2443,18 +2447,19 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       if (gs) {
          const uint64_t rec_bytes = (uint64_t)batch * gi->nregions * gi->max_vertices *
                                     rl->stride;
-         VP_CHECK(vx_buffer_create(dev, rec_bytes ? rec_bytes : 1, 0, &gsbuf),
+         VP_CHECK(vx_buffer_create(dev, rec_bytes ? rec_bytes : 1, VX_MEM_READ_WRITE, &gsbuf),
                   "vx_buffer_create(gs records)");
          VP_CHECK(vx_buffer_address(gsbuf, &gs_out_dev), "vx_buffer_address(gs records)");
          const uint64_t list_bytes = (uint64_t)batch * gs_per * sizeof(pipe_list_entry_t);
-         VP_CHECK(vx_buffer_create(dev, list_bytes ? list_bytes : 1, 0, &plbuf),
+         VP_CHECK(vx_buffer_create(dev, list_bytes ? list_bytes : 1, VX_MEM_READ_WRITE, &plbuf),
                   "vx_buffer_create(gs list)");
          VP_CHECK(vx_buffer_address(plbuf, &list_dev), "vx_buffer_address(gs list)");
          /* Counts not known until the shader has run are ordered on the device:
           * staged lists, per-thread counts, their scan and the dense list. */
          if (gs_dyn) {
             gsl = vp_gs_scan_layout_make(gi, batch, G, T);
-            VP_CHECK(vx_buffer_create(dev, gsl.bytes, 0, &scanbuf), "vx_buffer_create(gs scan)");
+            VP_CHECK(vx_buffer_create(dev, gsl.bytes, VX_MEM_READ_WRITE, &scanbuf),
+                     "vx_buffer_create(gs scan)");
             VP_CHECK(vx_buffer_address(scanbuf, &scan_dev), "vx_buffer_address(gs scan)");
          }
       }
@@ -2485,7 +2490,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                vx_buffer_release(pool->ms_buf);
             pool->ms_buf = NULL;
             pool->ms_bytes = 0;
-            VP_CHECK(vx_buffer_create(dev, msl.bytes, 0, &pool->ms_buf),
+            VP_CHECK(vx_buffer_create(dev, msl.bytes, VX_MEM_READ_WRITE, &pool->ms_buf),
                      "vx_buffer_create(mesh)");
             VP_CHECK(vx_buffer_address(pool->ms_buf, &pool->ms_dev), "vx_buffer_address(mesh)");
             pool->ms_bytes = msl.bytes;
@@ -2563,7 +2568,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       if (rs->zslots && !vs_only) {
          static_assert(sizeof(struct vp_zbounds) == 24, "GFX_FS_ARG_ZTABLE entry");
          if (!pool->ztab_buf) {
-            VP_CHECK(vx_buffer_create(dev, sizeof(rs->zslot), 0, &pool->ztab_buf),
+            VP_CHECK(vx_buffer_create(dev, sizeof(rs->zslot), VX_MEM_READ, &pool->ztab_buf),
                      "vx_buffer_create(depth bounds)");
             VP_CHECK(vx_buffer_address(pool->ztab_buf, &pool->ztab_dev),
                      "vx_buffer_address(depth bounds)");
@@ -2793,7 +2798,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
             }
             upload = fs_desc_stage[i];
          }
-         VP_CHECK(vx_buffer_create(dev, fs_consts->size[i], 0, &fs_cbuf_bufs[i]),
+         VP_CHECK(vx_buffer_create(dev, fs_consts->size[i], VX_MEM_READ, &fs_cbuf_bufs[i]),
                   "vx_buffer_create(fs_cbuf)");
          uint64_t cb_dev = 0;
          VP_CHECK(vx_buffer_address(fs_cbuf_bufs[i], &cb_dev),
@@ -2807,7 +2812,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          fs_desc_table[i] = cb_dev;
       }
       if (!vs_only) {
-         VP_CHECK(vx_buffer_create(dev, sizeof(fs_desc_table), 0, &fs_desc_buf),
+         VP_CHECK(vx_buffer_create(dev, sizeof(fs_desc_table), VX_MEM_READ, &fs_desc_buf),
                   "vx_buffer_create(fs_desc)");
          uint64_t fs_desc_dev = 0;
          VP_CHECK(vx_buffer_address(fs_desc_buf, &fs_desc_dev),
@@ -2829,7 +2834,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
          const uint64_t zero_off = (sizeof(texstate) + 63u) & ~(uint64_t)63u;
          if (!pool->texstate_buf) {
             static const uint8_t zero_texel[64] = {};
-            VP_CHECK(vx_buffer_create(dev, zero_off + sizeof(zero_texel), 0,
+            VP_CHECK(vx_buffer_create(dev, zero_off + sizeof(zero_texel), VX_MEM_READ,
                                       &pool->texstate_buf), "vx_buffer_create(texstate)");
             VP_CHECK(vx_buffer_address(pool->texstate_buf, &pool->texstate_dev),
                      "vx_buffer_address(texstate)");
@@ -2855,7 +2860,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       if (sw_om) {
          vp_omstate_fill(&omstate, om, color_dev, depth_dev);
          if (!pool->omstate_buf) {
-            VP_CHECK(vx_buffer_create(dev, sizeof(gfx_sw_omstate_t), 0,
+            VP_CHECK(vx_buffer_create(dev, sizeof(gfx_sw_omstate_t), VX_MEM_READ,
                                       &pool->omstate_buf), "vx_buffer_create(omstate)");
             VP_CHECK(vx_buffer_address(pool->omstate_buf, &pool->omstate_dev),
                      "vx_buffer_address(omstate)");
@@ -2867,7 +2872,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       if (om_ds) {
          vp_omstate_fill(&early_ds, om_ds, color_dev, depth_dev);
          if (!pool->early_ds_buf) {
-            VP_CHECK(vx_buffer_create(dev, sizeof(gfx_sw_omstate_t), 0,
+            VP_CHECK(vx_buffer_create(dev, sizeof(gfx_sw_omstate_t), VX_MEM_READ,
                                       &pool->early_ds_buf), "vx_buffer_create(early_ds)");
             VP_CHECK(vx_buffer_address(pool->early_ds_buf, &pool->early_ds_dev),
                      "vx_buffer_address(early_ds)");
@@ -2920,7 +2925,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
             rt[k].color_read  = (m4 != 0xf);
             rt[k].color_write = (m4 != 0x0);
          }
-         VP_CHECK(vx_buffer_create(dev, sizeof(gfx_sw_omcolor_t) * nrt, 0, &mrtbuf),
+         VP_CHECK(vx_buffer_create(dev, sizeof(gfx_sw_omcolor_t) * nrt, VX_MEM_READ, &mrtbuf),
                   "vx_buffer_create(mrt)");
          uint64_t mrt_dev = 0;
          VP_CHECK(vx_buffer_address(mrtbuf, &mrt_dev), "vx_buffer_address(mrt)");
@@ -2959,7 +2964,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                goto done;
          }
          vp_attr_table_fill(vs_attr_table, vin, buf_dev);
-         VP_CHECK(vx_buffer_create(dev, sizeof(vs_attr_table), 0, &tbuf),
+         VP_CHECK(vx_buffer_create(dev, sizeof(vs_attr_table), VX_MEM_READ, &tbuf),
                   "vx_buffer_create(attrtab)");
          uint64_t tbuf_dev = 0;
          VP_CHECK(vx_buffer_address(tbuf, &tbuf_dev), "vx_buffer_address(attrtab)");
@@ -3106,15 +3111,17 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
       if (ts) {
          ts_batch = vp_ts_batch_patches(ts, ts_counts);
          tsl = vp_ts_layout_make(ts, ts_batch, G, T);
-         VP_CHECK(vx_buffer_create(dev, tsl.bytes, 0, &tsbuf), "vx_buffer_create(ts)");
+         VP_CHECK(vx_buffer_create(dev, tsl.bytes, VX_MEM_READ_WRITE, &tsbuf),
+                  "vx_buffer_create(ts)");
          VP_CHECK(vx_buffer_address(tsbuf, &ts_dev), "vx_buffer_address(ts)");
          const uint32_t nbatch = (ts->patches + ts_batch - 1u) / ts_batch;
          td_cap = nbatch * sizeof(gfx_tess_draw_t);
-         VP_CHECK(vx_buffer_create(dev, td_cap, 0, &tdbuf), "vx_buffer_create(ts draws)");
+         VP_CHECK(vx_buffer_create(dev, td_cap, VX_MEM_READ, &tdbuf),
+                  "vx_buffer_create(ts draws)");
          VP_CHECK(vx_buffer_address(tdbuf, &td_dev), "vx_buffer_address(ts draws)");
          if (ts->static_levels) {
             gfx_tess::process(ts->tes->mode, ts->tcs->levels, ts->tcs->levels + 4, &ts_desc);
-            VP_CHECK(vx_buffer_create(dev, sizeof(ts_desc), 0, &tpbuf),
+            VP_CHECK(vx_buffer_create(dev, sizeof(ts_desc), VX_MEM_READ, &tpbuf),
                      "vx_buffer_create(ts patch)");
             VP_CHECK(vx_buffer_address(tpbuf, &tp_dev), "vx_buffer_address(ts patch)");
             VP_CHECK(vx_enqueue_write(q, tpbuf, 0, &ts_desc, sizeof(ts_desc), 0, NULL, NULL),
@@ -3211,11 +3218,12 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
              * descriptor, its primitive count known once the batch's counts
              * are, is written ahead of its capture. */
             gx_cap = vp_ts_batches(ts) * sizeof(gfx_xfb_desc_t);
-            VP_CHECK(vx_buffer_create(dev, gx_cap, 0, &gxbuf), "vx_buffer_create(ts xfb)");
+            VP_CHECK(vx_buffer_create(dev, gx_cap, VX_MEM_READ, &gxbuf),
+                     "vx_buffer_create(ts xfb)");
             VP_CHECK(vx_buffer_address(gxbuf, &gx_dev), "vx_buffer_address(ts xfb)");
          } else if (!gs) {
             if (!pool->xfb_buf) {
-               VP_CHECK(vx_buffer_create(dev, sizeof(xfb_draw), 0, &pool->xfb_buf),
+               VP_CHECK(vx_buffer_create(dev, sizeof(xfb_draw), VX_MEM_READ, &pool->xfb_buf),
                         "vx_buffer_create(xfb)");
                VP_CHECK(vx_buffer_address(pool->xfb_buf, &pool->xfb_dev),
                         "vx_buffer_address(xfb)");
@@ -3240,7 +3248,7 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
                   gs_xfb[bt].stream_prims[st] = gi->dynamic ? 0u
                      : threads * (uint32_t)MAX2(gi->static_prims[st], 0);
             }
-            VP_CHECK(vx_buffer_create(dev, nb * sizeof(gfx_xfb_desc_t), 0, &gxbuf),
+            VP_CHECK(vx_buffer_create(dev, nb * sizeof(gfx_xfb_desc_t), VX_MEM_READ, &gxbuf),
                      "vx_buffer_create(gs xfb)");
             VP_CHECK(vx_buffer_address(gxbuf, &gx_dev), "vx_buffer_address(gs xfb)");
             VP_CHECK(stage_write(gxbuf, 0, gs_xfb.data(), nb * sizeof(gfx_xfb_desc_t)),
@@ -4147,14 +4155,15 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
             const uint32_t b = (per_core + (uint32_t)nt - 1u) / (uint32_t)nt * (uint32_t)nt;
             return MIN2(MAX2(b, (uint32_t)nt), cta_max);
          };
-         auto ensure = [&](vx_buffer_h *b, uint64_t *cap, uint64_t *addr, uint64_t bytes) {
+         auto ensure = [&](vx_buffer_h *b, uint32_t access, uint64_t *cap, uint64_t *addr,
+                           uint64_t bytes) {
             if (bytes <= *cap)
                return true;
             if (*b)
                vx_buffer_release(*b);
             *b = NULL;
             *cap = 0;
-            if (vx_buffer_create(dev, bytes, 0, b) != VX_SUCCESS ||
+            if (vx_buffer_create(dev, bytes, access, b) != VX_SUCCESS ||
                 vx_buffer_address(*b, addr) != VX_SUCCESS)
                return false;
             *cap = bytes;
@@ -4273,12 +4282,14 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
              * again; with counts known on the host each batch has its slot. */
             const bool after_read = dyn && !on_dev;
             const uint32_t slot0 = after_read ? 0u : bi;
-            if (!ensure(&tesbuf, &tes_cap, &tes_dev, MAX2(rv_max * rstride, (uint64_t)16)) ||
-                !ensure(&tlbuf, &tl_cap, &tl_dev,
+            if (!ensure(&tesbuf, VX_MEM_READ_WRITE, &tes_cap, &tes_dev,
+                        MAX2(rv_max * rstride, (uint64_t)16)) ||
+                !ensure(&tlbuf, VX_MEM_READ_WRITE, &tl_cap, &tl_dev,
                         MAX2(rp_max * sizeof(pipe_list_entry_t), (uint64_t)16)) ||
-                (after_read && !ensure(&tdbuf, &td_cap, &td_dev, nr * sizeof(gfx_tess_draw_t))) ||
+                (after_read &&
+                 !ensure(&tdbuf, VX_MEM_READ, &td_cap, &td_dev, nr * sizeof(gfx_tess_draw_t))) ||
                 (after_read && gx_dev && !gs &&
-                 !ensure(&gxbuf, &gx_cap, &gx_dev, nr * sizeof(gfx_xfb_desc_t)))) {
+                 !ensure(&gxbuf, VX_MEM_READ, &gx_cap, &gx_dev, nr * sizeof(gfx_xfb_desc_t)))) {
                mesa_loge("vortexpipe: raster: no device memory for tessellated primitives");
                goto done;
             }

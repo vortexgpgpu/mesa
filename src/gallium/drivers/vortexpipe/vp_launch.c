@@ -149,7 +149,7 @@ vp_copy_as(struct vp_as_ctx *c, const void *bvh_host)
 
    vx_buffer_h b = NULL;
    uint64_t dev_addr = 0;
-   if (vx_buffer_create(c->dev, size, 0, &b) != VX_SUCCESS) {
+   if (vx_buffer_create(c->dev, size, VX_MEM_READ, &b) != VX_SUCCESS) {
       c->ok = false;
       return 0;
    }
@@ -468,7 +468,7 @@ vp_bda_begin(struct pipe_screen *screen, vx_device_h dev, vx_queue_h q,
    }
    if (n)
       vp_dbg("vortexpipe: address table: %d range(s), %u block(s) of 2^%u", n, nblk, shift);
-   VP_CHECK(vx_buffer_create(dev, b->bytes, 0, &b->buf), "vx_buffer_create(bda)");
+   VP_CHECK(vx_buffer_create(dev, b->bytes, VX_MEM_READ_WRITE, &b->buf), "vx_buffer_create(bda)");
    VP_CHECK(vx_buffer_address(b->buf, &b->dev_addr), "vx_buffer_address(bda)");
    VP_CHECK(vx_enqueue_write(q, b->buf, 0, b->tab, b->bytes, 0, NULL, NULL),
             "vx_enqueue_write(bda)");
@@ -568,7 +568,7 @@ vp_desc_sideband_upload(vx_device_h dev, vx_queue_h q, const struct vp_tex_heap 
    }
    *stage = s;
    uint64_t dev_addr = 0;
-   VP_CHECK(vx_buffer_create(dev, bytes, 0, buf), "vx_buffer_create(sideband)");
+   VP_CHECK(vx_buffer_create(dev, bytes, VX_MEM_READ, buf), "vx_buffer_create(sideband)");
    VP_CHECK(vx_buffer_address(*buf, &dev_addr), "vx_buffer_address(sideband)");
    if (heap->count)
       memcpy(s, heap->entries, heap->count * sizeof(gfx_sw_texstate_t));
@@ -615,7 +615,7 @@ vp_tex_partners_upload(vx_device_h dev, vx_queue_h q, const struct vp_tex_partne
    }
    *stage = s;
    uint64_t dev_addr = 0;
-   VP_CHECK(vx_buffer_create(dev, bytes, 0, buf), "vx_buffer_create(partners)");
+   VP_CHECK(vx_buffer_create(dev, bytes, VX_MEM_READ, buf), "vx_buffer_create(partners)");
    VP_CHECK(vx_buffer_address(*buf, &dev_addr), "vx_buffer_address(partners)");
    if (p->count)
       memcpy(s, p->entries, p->count * sizeof(gfx_sw_texstate_t));
@@ -663,7 +663,7 @@ vp_tex_pairs_upload(vx_device_h dev, vx_queue_h q, const gfx_sw_texstate_t *pair
    }
    *stage = s;
    uint64_t dev_addr = 0;
-   VP_CHECK(vx_buffer_create(dev, bytes, 0, buf), "vx_buffer_create(tex pairs)");
+   VP_CHECK(vx_buffer_create(dev, bytes, VX_MEM_READ, buf), "vx_buffer_create(tex pairs)");
    VP_CHECK(vx_buffer_address(*buf, &dev_addr), "vx_buffer_address(tex pairs)");
    memcpy(s, pairs, ent_bytes);
    for (uint32_t k = 0; k < num; k++)
@@ -978,7 +978,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
       if (!vp_desc_sideband_upload(dev, q, &cb->heap[i], cb->size[i], &hbufs[i], &hstages[i],
                                    &cbuf_table[VP_DESC_SLOT_SIDEBAND + i]))
          goto done;
-      VP_CHECK(vx_buffer_create(dev, cb->size[i], 0, &cbufs[i]),
+      VP_CHECK(vx_buffer_create(dev, cb->size[i], VX_MEM_READ, &cbufs[i]),
                "vx_buffer_create(constant buffer)");
       VP_CHECK(vx_buffer_address(cbufs[i], &cbuf_table[i]),
                "vx_buffer_address(constant buffer)");
@@ -999,7 +999,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
                                &cbuf_table[VP_DESC_SLOT_PARTNER]))
       goto done;
    uint64_t table_dev = 0;
-   VP_CHECK(vx_buffer_create(dev, sizeof(cbuf_table), 0, &tbuf),
+   VP_CHECK(vx_buffer_create(dev, sizeof(cbuf_table), VX_MEM_READ, &tbuf),
             "vx_buffer_create(constant-buffer table)");
    VP_CHECK(vx_buffer_address(tbuf, &table_dev), "vx_buffer_address(constant-buffer table)");
    VP_CHECK(vx_enqueue_write(q, tbuf, 0, cbuf_table, sizeof(cbuf_table), 0, NULL, NULL),
@@ -1046,7 +1046,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
          struct vp_screen *vps = vp_reg_get(screen);
          uint64_t bytes = ncores * vps->hw_num_warps * vps->hw_num_threads * (uint64_t)stride;
          if (stride && bytes <= UINT32_MAX) {
-            VP_CHECK(vx_buffer_create(dev, (uint32_t)bytes, 0, &scratch_buf),
+            VP_CHECK(vx_buffer_create(dev, (uint32_t)bytes, VX_MEM_READ_WRITE, &scratch_buf),
                      "vx_buffer_create(rt scratch)");
             uint64_t sdev = 0;
             VP_CHECK(vx_buffer_address(scratch_buf, &sdev), "vx_buffer_address(rt scratch)");
@@ -1081,7 +1081,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
                 n_sbt >= VP_MAX_SSBO * 4)
                continue;
             vx_buffer_h *rb = &sbt_res[n_sbt++];
-            VP_CHECK(vx_buffer_create(dev, (uint32_t)rsize, 0, rb),
+            VP_CHECK(vx_buffer_create(dev, (uint32_t)rsize, VX_MEM_READ, rb),
                      "vx_buffer_create(sbt)");
             uint64_t rdev = 0;
             VP_CHECK(vx_buffer_address(*rb, &rdev), "vx_buffer_address(sbt)");
@@ -1093,7 +1093,7 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
          upload = cmd_copy[slot];
       }
 
-      VP_CHECK(vx_buffer_create(dev, ssbos[s].size, 0, &sres[slot]),
+      VP_CHECK(vx_buffer_create(dev, ssbos[s].size, VX_MEM_READ_WRITE, &sres[slot]),
                "vx_buffer_create(ssbo)");
       uint64_t sdev = 0;
       VP_CHECK(vx_buffer_address(sres[slot], &sdev), "vx_buffer_address(ssbo)");
@@ -1307,7 +1307,7 @@ vp_launch_vs(struct pipe_screen *screen, vx_device_h dev,
 
    /* output vertex-record buffer + its device address (padded for the
     * trailing CTA's out-of-bounds threads). */
-   VP_CHECK(vx_buffer_create(dev, obuf_bytes, 0, &obuf),
+   VP_CHECK(vx_buffer_create(dev, obuf_bytes, VX_MEM_READ_WRITE, &obuf),
             "vx_buffer_create(out)");
    uint64_t out_dev = 0;
    VP_CHECK(vx_buffer_address(obuf, &out_dev), "vx_buffer_address");
@@ -1331,7 +1331,7 @@ vp_launch_vs(struct pipe_screen *screen, vx_device_h dev,
     * data -- this path never supported descriptors -- but it does not fault.
     * Wiring real constant buffers through here is tracked separately. */
    uint64_t vs_desc_table[VP_DESC_TABLE_SLOTS] = { 0 };
-   VP_CHECK(vx_buffer_create(dev, sizeof(vs_desc_table), 0, &dtbuf),
+   VP_CHECK(vx_buffer_create(dev, sizeof(vs_desc_table), VX_MEM_READ, &dtbuf),
             "vx_buffer_create(vs_desc)");
    uint64_t vs_desc_dev = 0;
    VP_CHECK(vx_buffer_address(dtbuf, &vs_desc_dev), "vx_buffer_address(vs_desc)");
@@ -1365,7 +1365,7 @@ vp_launch_vs(struct pipe_screen *screen, vx_device_h dev,
       }
 
       vp_attr_table_fill(table, vin, buf_dev);
-      VP_CHECK(vx_buffer_create(dev, sizeof(table), 0, &tbuf),
+      VP_CHECK(vx_buffer_create(dev, sizeof(table), VX_MEM_READ, &tbuf),
                "vx_buffer_create(attrtab)");
       uint64_t tbuf_dev = 0;
       VP_CHECK(vx_buffer_address(tbuf, &tbuf_dev), "vx_buffer_address(attrtab)");

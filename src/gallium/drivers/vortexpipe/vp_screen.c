@@ -402,7 +402,8 @@ vp_screen_resident_addr(struct pipe_screen *screen, const void *host,
        * not start 8-byte aligned, and an 8-byte field 8 bytes into a range that
        * starts 4 bytes into a block must not become a misaligned rv64 access. */
       pad = (uint32_t)((uintptr_t)lo % VP_RESIDENT_ALIGN);
-      if (!dirty || vx_buffer_create(vps->dev, (uint64_t)span + pad, 0, &buf) != VX_SUCCESS) {
+      if (!dirty || vx_buffer_create(vps->dev, (uint64_t)span + pad, VX_MEM_READ_WRITE,
+                                     &buf) != VX_SUCCESS) {
          free(dirty);
          simple_mtx_unlock(&vps->resident_lock);
          return 0;
@@ -543,7 +544,7 @@ vp_screen_zero_cbuf(struct pipe_screen *screen, vx_queue_h q)
    if (!vps->zero_cbuf) {
       vx_buffer_h b = NULL;
       uint64_t dev = 0;
-      if (vx_buffer_create(vps->dev, VP_ZERO_CBUF_BYTES, 0, &b) == VX_SUCCESS &&
+      if (vx_buffer_create(vps->dev, VP_ZERO_CBUF_BYTES, VX_MEM_READ, &b) == VX_SUCCESS &&
           vx_buffer_address(b, &dev) == VX_SUCCESS &&
           vx_enqueue_write(q, b, 0, zeros, VP_ZERO_CBUF_BYTES, 0, NULL, NULL) == VX_SUCCESS) {
          vps->zero_cbuf = b;
