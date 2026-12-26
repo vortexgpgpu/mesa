@@ -342,6 +342,9 @@ struct vp_tr {
    /* Descriptor-mode TEX (emit_tex_desc): the HW arm names the warp's
     * VX_CSR_TEX_DESC descriptor instead of a DCR stage. */
    bool           tex_desc_mode;
+   /* nir_divergence_analysis ran on this shader, so nir_src_is_divergent is
+    * meaningful (the uniform-handle descriptor path relies on it) */
+   bool           divergence_valid;
    /* The channels of the sample being emitted the shader reads (bit c), for
     * emit_tex_hw_f32 to skip a wide format's B,A op nobody reads; 0xf when
     * unknown. */
@@ -6100,6 +6103,9 @@ emit_tex_filter_word(struct vp_tr *t)
    return LLVMBuildLoad2(t->b, t->i32, p, "filter");
 }
 
+/* The identity view's swizzle word (1672, see emit_tex_swizzle_word). */
+#define VP_TEX_SWIZZLE_IDENTITY (0u | 1u << 3 | 2u << 6 | 3u << 9)
+
 /* The bound view's component swizzle word (gfx_sw_texstate_t.swizzle):
  * r | g<<3 | b<<6 | a<<9, each field a PIPE_SWIZZLE_* (0..3 = R/G/B/A source
  * channel, 4 = 0.0, 5 = 1.0). Identity packs to 1672. */
@@ -6359,6 +6365,31 @@ emit_tex_coord_fx(struct vp_tr *t, LLVMValueRef f, unsigned axis)
    /* Past 2^24 a float holds only even integers, which fold to 0 anyway; bounding
     * it keeps the conversions below in range. */
    LLVMValueRef big = LLVMConstReal(t->f32, 16777216.0);
+   if (t->tex_desc_mode) {
+      /* The same fold without a float select: LLVM turns emit_fsel's bit select
+       * back into an FP select, which RISC-V lowers to a branch diamond (a
+       * vx_split/vx_join pair per select under the divergence pass). Clamps are
+       * fmin/fmax; the r < 0 fix and the periodic choice are exact arithmetic on
+       * a 0/1 float (0 * x = 0 and x + 0 = x for the finite values here). */
+      LLVMValueRef fbf = emit_fminmax(t, true, emit_fminmax(t, false, f, big, 32),
+                                      LLVMBuildFNeg(t->b, big, ""), 32);
+      LLVMValueRef ht = LLVMBuildSIToFP(t->b, LLVMBuildFPToSI(t->b,
+         LLVMBuildFMul(t->b, fbf, LLVMConstReal(t->f32, 0.5), ""), t->i32, ""), t->f32, "");
+      LLVMValueRef rf = LLVMBuildFSub(t->b, fbf,
+         LLVMBuildFMul(t->b, ht, LLVMConstReal(t->f32, 2.0), ""), "fold");
+      LLVMValueRef neg = LLVMBuildUIToFP(t->b,
+         LLVMBuildFCmp(t->b, LLVMRealOLT, rf, LLVMConstReal(t->f32, 0.0), ""), t->f32, "");
+      rf = LLVMBuildFAdd(t->b, rf, LLVMBuildFMul(t->b, neg, LLVMConstReal(t->f32, 2.0), ""), "");
+      LLVMValueRef cf = emit_fminmax(t, true, emit_fminmax(t, false, fbf,
+         LLVMConstReal(t->f32, 3.0), 32), LLVMConstReal(t->f32, -2.0), 32);
+      LLVMValueRef pf = LLVMBuildUIToFP(t->b, periodic, t->f32, "periodic_f");
+      LLVMValueRef gf = LLVMBuildFAdd(t->b, LLVMBuildFMul(t->b, pf, rf, ""),
+         LLVMBuildFMul(t->b, LLVMBuildFSub(t->b, LLVMConstReal(t->f32, 1.0), pf, ""), cf, ""),
+         "folded");
+      return LLVMBuildFPToSI(t->b,
+         LLVMBuildFMul(t->b, gf, LLVMConstReal(t->f32, (double)(1u << VP_TEX_FXD_FRAC)), ""),
+         t->i32, "coord_fx");
+   }
    LLVMValueRef fb = emit_fsel(t, LLVMBuildFCmp(t->b, LLVMRealOGT, f, big, ""), big, f, "");
    fb = emit_fsel(t, LLVMBuildFCmp(t->b, LLVMRealOLT, fb, LLVMBuildFNeg(t->b, big, ""), ""),
                   LLVMBuildFNeg(t->b, big, ""), fb, "");
@@ -6931,7 +6962,22 @@ emit_tex_swizzle_store(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef chan[4]
                        LLVMValueRef czero, LLVMValueRef cone)
 {
    LLVMValueRef swz = emit_tex_swizzle_word(t);
-   for (unsigned c = 0; c < tex->def.num_components && c < 4; c++) {
+   const unsigned nc = MIN2(tex->def.num_components, 4);
+   LLVMBasicBlockRef bb_pre = NULL, bb_mg = NULL;
+   if (t->tex_desc_mode) {
+      /* The identity view (the common case) skips the 20 per-sample selects:
+       * one branch on the descriptor's swizzle, uniform for a uniform handle. */
+      LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+      LLVMBasicBlockRef bb_gen = LLVMAppendBasicBlockInContext(t->ctx, fn, "swz_gen");
+      bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "swz_merge");
+      bb_pre = LLVMGetInsertBlock(t->b);
+      LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, swz,
+                      LLVMConstInt(t->i32, VP_TEX_SWIZZLE_IDENTITY, false), "swz_id"),
+                      bb_mg, bb_gen);
+      LLVMPositionBuilderAtEnd(t->b, bb_gen);
+   }
+   LLVMValueRef outv[4] = { NULL, NULL, NULL, NULL };
+   for (unsigned c = 0; c < nc; c++) {
       LLVMValueRef map = LLVMBuildAnd(t->b,
          LLVMBuildLShr(t->b, swz, LLVMConstInt(t->i32, c * 3, false), ""),
          LLVMConstInt(t->i32, 0x7, false), "map");
@@ -6945,8 +6991,22 @@ emit_tex_swizzle_store(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef chan[4]
       LLVMValueRef is5 = LLVMBuildICmp(t->b, LLVMIntEQ, map, LLVMConstInt(t->i32, 5, false), "");
       v = LLVMBuildSelect(t->b, is4, czero, v, "");
       v = LLVMBuildSelect(t->b, is5, cone, v, "");
-      ssa_set(t, tex->def.index, c, v);
+      outv[c] = v;
    }
+   if (bb_mg) {
+      LLVMBasicBlockRef bb_gen_end = LLVMGetInsertBlock(t->b);
+      LLVMBuildBr(t->b, bb_mg);
+      LLVMPositionBuilderAtEnd(t->b, bb_mg);
+      for (unsigned c = 0; c < nc; c++) {
+         LLVMValueRef phi = LLVMBuildPhi(t->b, t->i32, "swz");
+         LLVMValueRef in[2] = { chan[c], outv[c] };
+         LLVMBasicBlockRef bbs[2] = { bb_pre, bb_gen_end };
+         LLVMAddIncoming(phi, in, bbs, 2);
+         outv[c] = phi;
+      }
+   }
+   for (unsigned c = 0; c < nc; c++)
+      ssa_set(t, tex->def.index, c, outv[c]);
 }
 
 /* The swizzle constants for a float sampler: 0.0 and 1.0 as i32 bit patterns. */
@@ -8474,6 +8534,61 @@ emit_tex_narrow_dest(struct vp_tr *t, nir_tex_instr *tex)
    }
 }
 
+/* Whether `def` is computed from a read_first_invocation (searched through
+ * every source, `depth` levels deep; true when the search gives up). */
+static bool vp_def_reads_first_lane(nir_def *def, unsigned depth);
+
+struct vp_first_lane_walk {
+   unsigned depth;
+   bool found;
+};
+
+static bool
+vp_src_reads_first_lane(nir_src *src, void *data)
+{
+   struct vp_first_lane_walk *w = data;
+   w->found = vp_def_reads_first_lane(src->ssa, w->depth);
+   return !w->found;
+}
+
+static bool
+vp_def_reads_first_lane(nir_def *def, unsigned depth)
+{
+   nir_instr *in = def->parent_instr;
+   if (in->type == nir_instr_type_intrinsic &&
+       nir_instr_as_intrinsic(in)->intrinsic == nir_intrinsic_read_first_invocation)
+      return true;
+   if (in->type == nir_instr_type_load_const || in->type == nir_instr_type_undef)
+      return false;
+   if (in->type == nir_instr_type_phi || depth == 0)
+      return true;
+   struct vp_first_lane_walk w = { depth - 1, false };
+   nir_foreach_src(in, vp_src_reads_first_lane, &w);
+   return w.found;
+}
+
+/* The op's texture and sampler handles are uniform across the warp (NIR
+ * divergence analysis): its descriptor-mode sample needs no handle loop, as one
+ * VX_CSR_TEX_DESC write serves the warp. A handle that is uniform only through
+ * nir_lower_non_uniform_access's read_first_invocation does not count: inside
+ * that lowering's `first == handle` branch the device compiler may substitute
+ * the lane's own handle for the broadcast one, so only the handle loop keeps
+ * the CSR write uniform there. */
+static bool
+emit_tex_handle_uniform(struct vp_tr *t, nir_tex_instr *tex)
+{
+   if (!t->divergence_valid)
+      return false;
+   for (unsigned i = 0; i < tex->num_srcs; i++) {
+      if ((tex->src[i].src_type == nir_tex_src_texture_handle ||
+           tex->src[i].src_type == nir_tex_src_sampler_handle) &&
+          (nir_src_is_divergent(&tex->src[i].src) ||
+           vp_def_reads_first_lane(tex->src[i].src.ssa, 16)))
+         return false;
+   }
+   return true;
+}
+
 /* Descriptor-mode TEX (VX_ISA_EXT_TEX_DESC): which bindless ops of a non-fragment
  * stage go through emit_tex_desc. An explicit-LOD float sample (textureLod, and
  * textureGrad, which lavapipe lowers to it) of a 1D/2D, array or cube view,
@@ -8581,7 +8696,12 @@ emit_tex_desc(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef ts_addr)
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
    /* the handle at XLEN bits: at XLEN 64 a descriptor's address needs 64 */
    LLVMValueRef h = LLVMBuildIntCast2(t->b, ts_addr, t->iptr, false, "desc_h");
-   /* Every op takes the loop, a dynamically uniform handle one trip: NIR's own
+   /* A warp-uniform handle: one trip, so no loop, ballots or result slots. */
+   if (emit_tex_handle_uniform(t, tex) && !emit_tex_desc_bad_csrw()) {
+      emit_tex_desc_take(t, tex, h);
+      return;
+   }
+   /* Any other op takes the loop, a dynamically uniform handle one trip: NIR's own
     * non-uniform lowering (nir_lower_non_uniform_access, which clears
     * texture_non_uniform) wraps the op in a readfirstlane loop whose body the
     * device compiler runs once for all lanes after predication -- each with its
@@ -8649,6 +8769,46 @@ emit_tex_desc(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef ts_addr)
    LLVMPositionBuilderAtEnd(t->b, bb_exit);
    for (unsigned c = 0; c < nc; c++)
       ssa_set(t, tex->def.index, c, LLVMBuildLoad2(t->b, t->i32, res[c], "desc_r"));
+}
+
+/* Descriptors and texture headers do not change while a dispatch runs (the
+ * tcache and descriptor rows never see writes either), so a load from a
+ * texture header (the descriptor-mode texstate) or of a header's address from
+ * a descriptor sideband is marked !invariant.load: LLVM then CSEs and hoists the
+ * per-descriptor fields (LOD clamp, level sizes, swizzle, format class) across
+ * the samples instead of re-reading them per sample, past the software
+ * fallback's calls. */
+static bool
+vp_value_name_is(LLVMValueRef v, const char *prefix)
+{
+   size_t n = 0;
+   const char *nm = LLVMGetValueName2(v, &n);
+   return nm && n >= strlen(prefix) && !strncmp(nm, prefix, strlen(prefix));
+}
+
+static void
+mark_texstate_invariant(struct vp_tr *t, LLVMValueRef fn)
+{
+   const unsigned kind = LLVMGetMDKindIDInContext(t->ctx, "invariant.load", 14);
+   LLVMValueRef md = LLVMMetadataAsValue(t->ctx, LLVMMDNodeInContext2(t->ctx, NULL, 0));
+   for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
+      for (LLVMValueRef in = LLVMGetFirstInstruction(bb); in; in = LLVMGetNextInstruction(in)) {
+         if (LLVMGetInstructionOpcode(in) != LLVMLoad)
+            continue;
+         if (vp_value_name_is(in, "texstate_addr") || vp_value_name_is(in, "cbuftab64")) {
+            LLVMSetMetadata(in, kind, md);
+            continue;
+         }
+         LLVMValueRef p = LLVMGetOperand(in, 0);
+         while (p && LLVMIsAGetElementPtrInst(p))
+            p = LLVMGetOperand(p, 0);
+         /* a texture header, or the stage's descriptor table (set bases,
+          * sidebands: the descriptor sets do not change during a dispatch) */
+         if (p && ((LLVMIsAIntToPtrInst(p) && vp_value_name_is(p, "desc_texstate")) ||
+                   (t->cbuf && p == t->cbuf)))
+            LLVMSetMetadata(in, kind, md);
+      }
+   }
 }
 
 /* A texture op. The fragment entry is handed its resident texture descriptor as a
@@ -13941,9 +14101,13 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    }
 
    /* A ray trace picks its form by whether its config is uniform across the
-    * warp (see nir_intrinsic_vortex_rt_wtrace). */
-   if (vp_nir_has_intrinsic(nir, nir_intrinsic_vortex_rt_wtrace))
+    * warp (see nir_intrinsic_vortex_rt_wtrace), and a compute sample whose
+    * texture handle is uniform skips the descriptor-mode handle loop. */
+   const bool is_compute = nir->info.stage == MESA_SHADER_COMPUTE;
+   if (vp_nir_has_intrinsic(nir, nir_intrinsic_vortex_rt_wtrace) || is_compute) {
       nir_divergence_analysis(nir);
+      t.divergence_valid = true;
+   }
 
    nir_foreach_function_impl(impl, nir) {
       t.nval = impl->ssa_alloc;
@@ -13956,6 +14120,8 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
        * block its vertex resolution ends in, not the original entry, which the
        * prologue's branches already terminated. */
       emit_cfg(&t, impl, fn, LLVMGetInsertBlock(t.b));
+      if (t.ok && is_compute)
+         mark_texstate_invariant(&t, fn);
       if (t.ok && t.vs_exit) {
          LLVMPositionBuilderAtEnd(t.b, t.vs_exit);
          if (t.is_tcs)
