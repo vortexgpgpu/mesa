@@ -2115,7 +2115,7 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 #else
          vps->has_om_srgb = false;
 #endif
-         /* VORTEXPIPE_IGNORE_TEX_FMT / VORTEXPIPE_IGNORE_TEX_BPTC: negative controls
+         /* VORTEXPIPE_IGNORE_TEX_FMT / _TEX_BPTC / _TEX_UNORM: negative controls
           * for the capability gates (CI) -- take the extension as present
           * whatever misa says, so a device without it renders wrong. */
 #ifdef VX_ISA_EXT_TEX_FMT
@@ -2127,6 +2127,9 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 #endif
 #ifdef VX_ISA_EXT_TEX_BPTC
          vp_tex_fmt_set_bptc((isa & VX_ISA_EXT_TEX_BPTC) != 0 || getenv("VORTEXPIPE_IGNORE_TEX_BPTC"));
+#endif
+#ifdef VX_ISA_EXT_TEX_UNORM
+         vp_tex_fmt_set_unorm((isa & VX_ISA_EXT_TEX_UNORM) != 0 || getenv("VORTEXPIPE_IGNORE_TEX_UNORM"));
 #endif
 #ifdef VX_ISA_EXT_TEX_DESC
          /* Descriptor-mode TEX uses the format extension's formats and layout;

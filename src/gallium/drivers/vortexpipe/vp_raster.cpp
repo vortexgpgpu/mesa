@@ -150,11 +150,23 @@ vp_tex_fmt_set_bptc(bool on)
    vp_tex_bptc = on;
 }
 
+static bool vp_tex_unorm = false;
+
+/* Whether the unit decodes RGB10A2 and RGBA16 unorm (VX_ISA_EXT_TEX_UNORM);
+ * without it those formats have no class and sample in software. */
+extern "C" void
+vp_tex_fmt_set_unorm(bool on)
+{
+   vp_tex_unorm = on;
+}
+
 extern "C" uint32_t
 vp_tex_fmt_class(uint32_t vx_format)
 {
    if (!vp_tex_bptc && (vx_format == VX_TEX_FORMAT_BC6UF || vx_format == VX_TEX_FORMAT_BC6SF ||
                         vx_format == VX_TEX_FORMAT_BC7 || vx_format == VX_TEX_FORMAT_BC7_SRGB))
+      return 0;
+   if (!vp_tex_unorm && (vx_format == VX_TEX_FORMAT_RGB10A2 || vx_format == VX_TEX_FORMAT_RGBA16))
       return 0;
    return gfx_tex::TexFmtClass(vx_format);
 }
