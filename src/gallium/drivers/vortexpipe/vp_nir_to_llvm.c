@@ -4857,6 +4857,26 @@ emit_tex_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef lod)
    return desc ? vp_convergent(t, c) : c;
 }
 
+/* An opt-in switch: on only when the variable is set to 1. */
+static bool
+vp_env_opt(const char *name, int *cache)
+{
+   if (*cache < 0) {
+      const char *e = getenv(name);
+      *cache = e && e[0] == '1';
+   }
+   return *cache;
+}
+
+/* VORTEXPIPE_TEX_3D_HW=1 (default off): a 3D textureLod on the TEX unit
+ * through its array addressing, the slice as the layer (emit_tex_3d_arms). */
+static bool
+vp_tex_3d_hw_on(void)
+{
+   static int env = -1;
+   return vp_env_opt("VORTEXPIPE_TEX_3D_HW", &env);
+}
+
 /* vx_tex_cmp: a depth-compare sample on the op's TEX stage (custom-1 funct3=1,
  * R4-type, the stage in funct2). rs1/rs2 carry the S.23 coordinates with the
  * layer, level and lane filter above them, rs3 the f32 reference; rd returns the
@@ -7189,6 +7209,23 @@ emit_tex_unpack_f32(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef out)
    emit_tex_swizzle_store(t, tex, chan, czero, cone);
 }
 
+/* emit_tex_unpack_f32 for four lanes already in registers (f32 values). */
+static void
+emit_tex_unpack_vals_f32(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef fv[4])
+{
+   LLVMValueRef chan[4];
+   for (unsigned s = 0; s < 4; s++)
+      chan[s] = LLVMBuildBitCast(t->b, fv[s], t->i32, "");
+   LLVMValueRef czero, cone;
+   if (tex_dest_is_int(tex)) {
+      czero = LLVMConstInt(t->i32, 0, false);
+      cone  = LLVMConstInt(t->i32, 1, false);
+   } else {
+      tex_swizzle_float_consts(t, &czero, &cone);
+   }
+   emit_tex_swizzle_store(t, tex, chan, czero, cone);
+}
+
 /* Unpack an int32[4] scratch slot (emit_tex_fetch_i32) to an integer sampler's
  * def. The channels arrive as the stored integers, sign-extended for a signed
  * format. */
@@ -7732,6 +7769,285 @@ emit_tex_3d(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa, LLVMValueRe
    emit_tex_unpack_f32(t, tex, out);
 }
 
+/* One axis's two taps, integer slice indices and the 8-bit weight of
+ * the second, as gfx_tex::tex_axis_taps computes them for the repeat, mirror
+ * and clamp-to-edge wraps (the driver keeps border and mirror-clamp 3D views
+ * on the software sampler). `c` is the folded S.FXD_FRAC coordinate. */
+static void
+emit_tex_axis_taps(struct vp_tr *t, LLVMValueRef c, LLVMValueRef dim, LLVMValueRef wrap,
+                   LLVMValueRef linear, LLVMValueRef *i0, LLVMValueRef *i1, LLVMValueRef *frac)
+{
+   LLVMTypeRef i32 = t->i32, i64 = t->i64;
+   const int one = 1 << VP_TEX_FXD_FRAC;
+   LLVMValueRef mask = LLVMConstInt(i32, one - 1, false);
+   LLVMValueRef is_rep = LLVMBuildICmp(t->b, LLVMIntEQ, wrap,
+      LLVMConstInt(i32, VX_TEX_WRAP_REPEAT, false), "w_rep");
+   LLVMValueRef is_mir = LLVMBuildICmp(t->b, LLVMIntEQ, wrap,
+      LLVMConstInt(i32, VX_TEX_WRAP_MIRROR, false), "w_mir");
+   LLVMValueRef f_rep = LLVMBuildAnd(t->b, c, mask, "");
+   LLVMValueRef sgn = LLVMBuildAShr(t->b,
+      LLVMBuildShl(t->b, c, LLVMConstInt(i32, 31 - VP_TEX_FXD_FRAC, false), ""),
+      LLVMConstInt(i32, 31, false), "");
+   LLVMValueRef f_mir = LLVMBuildAnd(t->b, LLVMBuildXor(t->b, c, sgn, ""), mask, "");
+   LLVMValueRef lo = LLVMConstInt(i32, (uint64_t)(int64_t)-one, true);
+   LLVMValueRef hi = LLVMConstInt(i32, 2 * one - 1, false);
+   LLVMValueRef f_clp = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, c, lo, ""), lo,
+      LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSGT, c, hi, ""), hi, c, ""), "");
+   LLVMValueRef f = LLVMBuildSelect(t->b, is_rep, f_rep,
+                                    LLVMBuildSelect(t->b, is_mir, f_mir, f_clp, ""), "w_f");
+   LLVMValueRef x = LLVMBuildAShr(t->b,
+      LLVMBuildMul(t->b, LLVMBuildSExt(t->b, f, i64, ""), LLVMBuildZExt(t->b, dim, i64, ""), ""),
+      LLVMConstInt(i64, VP_TEX_FXD_FRAC - VX_TEX_SUBPIXEL_BITS, false), "");
+   x = LLVMBuildSub(t->b, x, LLVMBuildSelect(t->b, linear,
+      LLVMConstInt(i64, 1u << (VX_TEX_SUBPIXEL_BITS - 1), false), LLVMConstInt(i64, 0, false), ""),
+      "w_x");
+   LLVMValueRef a = LLVMBuildTrunc(t->b,
+      LLVMBuildAShr(t->b, x, LLVMConstInt(i64, VX_TEX_SUBPIXEL_BITS, false), ""), i32, "w_i0");
+   *frac = LLVMBuildSelect(t->b, linear, LLVMBuildTrunc(t->b,
+      LLVMBuildAnd(t->b, x, LLVMConstInt(i64, (1u << VX_TEX_SUBPIXEL_BITS) - 1, false), ""), i32, ""),
+      LLVMConstInt(i32, 0, false), "w_frac");
+   LLVMValueRef zero = LLVMConstInt(i32, 0, false);
+   LLVMValueRef last = LLVMBuildSub(t->b, dim, LLVMConstInt(i32, 1, false), "");
+   for (unsigned k = 0; k < 2; k++) {
+      LLVMValueRef i = k ? LLVMBuildAdd(t->b, a, LLVMConstInt(i32, 1, false), "") : a;
+      LLVMValueRef neg = LLVMBuildICmp(t->b, LLVMIntSLT, i, zero, "");
+      LLVMValueRef in = LLVMBuildICmp(t->b, LLVMIntULT, i, dim, "");
+      LLVMValueRef rep = LLVMBuildSelect(t->b, neg, LLVMBuildAdd(t->b, i, dim, ""),
+                                         LLVMBuildSub(t->b, i, dim, ""), "");
+      LLVMValueRef clp = LLVMBuildSelect(t->b, neg, zero, last, "");
+      LLVMValueRef r = LLVMBuildSelect(t->b, in, i,
+                                       LLVMBuildSelect(t->b, is_rep, rep, clp, ""), "w_tap");
+      if (k)
+         *i1 = r;
+      else
+         *i0 = r;
+   }
+}
+
+/* One HW sample of slice `z` of level `lvl` (in-slice tap `tap`), its
+ * four floats in registers (emit_tex_hw_vals; `wide`/`wide4` from
+ * emit_tex_wide_conds). */
+static void
+emit_tex_3d_slice_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef lvl,
+                     LLVMValueRef tap, LLVMValueRef z, LLVMValueRef wide, LLVMValueRef wide4,
+                     LLVMValueRef out[4])
+{
+   emit_tex_hw_vals(t, u, v, emit_tex_hw_op(t, lvl, tap, z), wide, wide4, out);
+}
+
+/* c0 + (c1 - c0) * frac / 256, c0 itself where frac is 0 (TexLodLerpF4). */
+static void
+emit_tex_lerp4(struct vp_tr *t, LLVMValueRef c0[4], LLVMValueRef c1[4], LLVMValueRef frac,
+               LLVMValueRef out[4])
+{
+   LLVMValueRef f = LLVMBuildFMul(t->b, LLVMBuildUIToFP(t->b, frac, t->f32, ""),
+                                  LLVMConstReal(t->f32, 1.0 / 256.0), "t3_w");
+   LLVMValueRef z = LLVMBuildICmp(t->b, LLVMIntEQ, frac, LLVMConstInt(t->i32, 0, false), "");
+   for (unsigned c = 0; c < 4; c++) {
+      LLVMValueRef l = LLVMBuildFAdd(t->b, c0[c],
+         LLVMBuildFMul(t->b, LLVMBuildFSub(t->b, c1[c], c0[c], ""), f, ""), "t3_l");
+      out[c] = LLVMBuildSelect(t->b, z, c0[c], l, "");
+   }
+}
+
+/* One 3D level on the unit -- the slice taps of w at the level's depth,
+ * the first slice, and under a linear tap the second, blended by the slice
+ * weight. `lin_any` is uniform: whether any lane can take a linear tap. */
+static void
+emit_tex_3d_level_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef w,
+                     LLVMValueRef lvl, LLVMValueRef tap, LLVMValueRef depth, LLVMValueRef wrap_w,
+                     LLVMValueRef lin_any, LLVMValueRef wide, LLVMValueRef wide4,
+                     LLVMValueRef out[4])
+{
+   LLVMValueRef one = LLVMConstInt(t->i32, 1, false);
+   LLVMValueRef dl = LLVMBuildLShr(t->b, depth, lvl, "");
+   dl = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, dl, LLVMConstInt(t->i32, 0, false), ""),
+                        one, dl, "t3_dl");
+   LLVMValueRef linear = LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, tap, one, ""),
+                                       LLVMConstInt(t->i32, 0, false), "t3_lin");
+   LLVMValueRef z0, z1, fz;
+   emit_tex_axis_taps(t, w, dl, wrap_w, linear, &z0, &z1, &fz);
+   LLVMValueRef c0[4];
+   emit_tex_3d_slice_hw(t, u, v, lvl, tap, z0, wide, wide4, c0);
+   LLVMBasicBlockRef bb_pre = LLVMGetInsertBlock(t->b);
+   LLVMValueRef fn = LLVMGetBasicBlockParent(bb_pre);
+   LLVMBasicBlockRef bb_l = LLVMAppendBasicBlockInContext(t->ctx, fn, "t3_slice2");
+   LLVMBasicBlockRef bb_m = LLVMAppendBasicBlockInContext(t->ctx, fn, "t3_slice_m");
+   LLVMBuildCondBr(t->b, lin_any, bb_l, bb_m);
+   LLVMPositionBuilderAtEnd(t->b, bb_l);
+   LLVMValueRef c1[4], cl[4];
+   emit_tex_3d_slice_hw(t, u, v, lvl, tap, z1, wide, wide4, c1);
+   emit_tex_lerp4(t, c0, c1, fz, cl);
+   LLVMBasicBlockRef bb_l_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_m);
+   LLVMPositionBuilderAtEnd(t->b, bb_m);
+   for (unsigned c = 0; c < 4; c++) {
+      out[c] = LLVMBuildPhi(t->b, t->f32, "t3_lv");
+      LLVMValueRef in[2] = { c0[c], cl[c] };
+      LLVMBasicBlockRef bbs[2] = { bb_pre, bb_l_end };
+      LLVMAddIncoming(out[c], in, bbs, 2);
+   }
+}
+
+/* A nearest-only 3D sample at level `lvl`: the slice w falls in -- the folded
+ * coordinate times the level's depth, which repeat and mirror keep in range and
+ * clamp to edge limits to [0, depth - 1], as tex_axis_taps' nearest tap -- one
+ * op, its four floats in registers. */
+static void
+emit_tex_3d_near_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef w,
+                    LLVMValueRef lvl, LLVMValueRef depth, LLVMValueRef wrap,
+                    LLVMValueRef wide, LLVMValueRef wide4, LLVMValueRef out[4])
+{
+   LLVMTypeRef i32 = t->i32, i64 = t->i64;
+   const int one = 1 << VP_TEX_FXD_FRAC;
+   LLVMValueRef zero = LLVMConstInt(i32, 0, false);
+   LLVMValueRef dl = LLVMBuildLShr(t->b, depth, lvl, "");
+   dl = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, dl, zero, ""),
+                        LLVMConstInt(i32, 1, false), dl, "t3n_dl");
+   LLVMValueRef mask = LLVMConstInt(i32, one - 1, false);
+   LLVMValueRef is_rep = LLVMBuildICmp(t->b, LLVMIntEQ, wrap,
+      LLVMConstInt(i32, VX_TEX_WRAP_REPEAT, false), "");
+   LLVMValueRef is_mir = LLVMBuildICmp(t->b, LLVMIntEQ, wrap,
+      LLVMConstInt(i32, VX_TEX_WRAP_MIRROR, false), "");
+   LLVMValueRef sgn = LLVMBuildAShr(t->b,
+      LLVMBuildShl(t->b, w, LLVMConstInt(i32, 31 - VP_TEX_FXD_FRAC, false), ""),
+      LLVMConstInt(i32, 31, false), "");
+   LLVMValueRef f = LLVMBuildSelect(t->b, is_rep, LLVMBuildAnd(t->b, w, mask, ""),
+      LLVMBuildSelect(t->b, is_mir, LLVMBuildAnd(t->b, LLVMBuildXor(t->b, w, sgn, ""), mask, ""),
+                      w, ""), "t3n_f");
+   LLVMValueRef z = LLVMBuildTrunc(t->b, LLVMBuildAShr(t->b,
+      LLVMBuildMul(t->b, LLVMBuildSExt(t->b, f, i64, ""), LLVMBuildZExt(t->b, dl, i64, ""), ""),
+      LLVMConstInt(i64, VP_TEX_FXD_FRAC, false), ""), i32, "");
+   z = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, z, zero, ""), zero, z, "");
+   LLVMValueRef last = LLVMBuildSub(t->b, dl, LLVMConstInt(i32, 1, false), "");
+   z = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSGT, z, last, ""), last, z, "t3n_z");
+   emit_tex_hw_vals(t, u, v, emit_tex_hw_op(t, lvl, zero, z), wide, wide4, out);
+}
+
+/* With VORTEXPIPE_TEX_3D_HW=1 (default off): sampler3D textureLod in
+ * descriptor mode. A descriptor the driver marked HW_DESC (vp_texstate_desc_mark:
+ * a 3D view whose slices the canonical layout addresses as layers, wrap_w not
+ * border or mirror-clamp) samples on the TEX unit, the slice as the layer:
+ * nearest is 1 op, linear 2 ops and a lerp, trilinear 2 levels x 2 slices
+ * (4 ops, 3 lerps) -- the software sampler's slice-then-level order. Any other
+ * descriptor takes emit_tex_3d's software sampler. */
+static void
+emit_tex_3d_arms(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa, LLVMValueRef u,
+                 LLVMValueRef v, LLVMValueRef w, LLVMValueRef lod_bits, LLVMValueRef bias_q8)
+{
+   LLVMValueRef lod, filt;
+   emit_tex_resolve_lod_for(t, tex, coord_ssa, lod_bits, bias_q8, &lod, &filt);
+   LLVMValueRef out = tex_f32_scratch(t);
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_sw = LLVMAppendBasicBlockInContext(t->ctx, fn, "t3_sw");
+   LLVMBasicBlockRef bb_hw = LLVMAppendBasicBlockInContext(t->ctx, fn, "t3_hw");
+   LLVMBasicBlockRef bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "t3_merge");
+   /* the route reads the descriptor alone: uniform, no split/join */
+   LLVMBuildCondBr(t->b, tex_uni(t, emit_tex_use_sw(t)), bb_sw, bb_hw);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_sw);
+   {
+      LLVMTypeRef params[7] = { t->ptr, t->i32, t->i32, t->i32, t->i32, t->i32, t->ptr };
+      LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), params, 7, false);
+      LLVMValueRef sfn = tex_sampler_decl(t, "gfx_tex_sample_3d_f32", fty);
+      LLVMValueRef a[7] = { t->fs_texstate, u, v, w, lod, filt, out };
+      emit_tex_words_or(t, "gfx_tex_sample_3d_words_f32", t->fs_texstate, u, v, w, lod, filt,
+                        out, fty, sfn, a, 7);
+   }
+   /* The SW sampler returns through the slot; the HW arms keep their four
+    * floats in registers and meet it in phis at the merge. */
+   LLVMValueRef sv[4], nv[4];
+   for (unsigned c = 0; c < 4; c++) {
+      LLVMValueRef idx[2] = { LLVMConstInt(t->i32, 0, false), LLVMConstInt(t->i32, c, false) };
+      sv[c] = LLVMBuildLoad2(t->b, t->f32,
+         LLVMBuildGEP2(t->b, LLVMArrayType(t->f32, 4), out, idx, 2, ""), "t3_sw");
+   }
+   LLVMBasicBlockRef bb_sw_end = LLVMGetInsertBlock(t->b), bb_n_end;
+   LLVMBuildBr(t->b, bb_mg);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_hw);
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef od = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, depth), false);
+   LLVMValueRef depth = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &od, 1, ""), "t3_depth");
+   depth = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, depth, zero, ""),
+                           LLVMConstInt(t->i32, 1, false), depth, "");
+   LLVMValueRef ow = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, wrap_w), false);
+   LLVMValueRef wrap_w = LLVMBuildAnd(t->b, LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &ow, 1, ""), ""),
+      LLVMConstInt(t->i32, 0xffff, false), "t3_wrapw");
+   /* uniform: whether any lane may take a linear tap or blend two levels */
+   LLVMValueRef fw = emit_tex_filter_word(t);
+   LLVMValueRef lin_any = tex_uni(t, LLVMBuildICmp(t->b, LLVMIntNE,
+      LLVMBuildAnd(t->b, fw, LLVMConstInt(t->i32, 1u | GFX_SW_TEX_FILTER_MIN_BILINEAR, false), ""),
+      zero, "t3_lin_any"));
+   LLVMValueRef mip_any = tex_uni(t, LLVMBuildICmp(t->b, LLVMIntEQ,
+      LLVMBuildAnd(t->b, fw, LLVMConstInt(t->i32, VX_TEX_FILTER_MIP_LINEAR |
+                                                  GFX_SW_TEX_FILTER_MIP_ENABLE, false), ""),
+      LLVMConstInt(t->i32, VX_TEX_FILTER_MIP_LINEAR | GFX_SW_TEX_FILTER_MIP_ENABLE, false),
+      "t3_mip_any"));
+   LLVMValueRef wide, wide4;
+   emit_tex_wide_conds(t, &wide, &wide4);
+   LLVMValueRef mip = LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, filt,
+      LLVMConstInt(t->i32, VX_TEX_FILTER_MIP_LINEAR, false), ""), zero, "t3_mip");
+   LLVMValueRef li = LLVMBuildSelect(t->b, mip,
+      LLVMBuildLShr(t->b, lod, LLVMConstInt(t->i32, VX_TEX_LOD_FRAC_BITS, false), ""), lod, "t3_li");
+   /* A nearest-only descriptor takes one op on the slice nearest w at the
+    * lane's level: no second slice, no level blend. It branches off before
+    * the filtered arm's level math, so that arm keeps its code but for this
+    * one branch. */
+   {
+      LLVMValueRef near = LLVMBuildNot(t->b, LLVMBuildOr(t->b, lin_any, mip_any, ""), "t3_near");
+      LLVMBasicBlockRef bb_n = LLVMAppendBasicBlockInContext(t->ctx, fn, "t3_near");
+      LLVMBasicBlockRef bb_f = LLVMAppendBasicBlockInContext(t->ctx, fn, "t3_filt");
+      LLVMBuildCondBr(t->b, near, bb_n, bb_f);
+      LLVMPositionBuilderAtEnd(t->b, bb_n);
+      emit_tex_3d_near_hw(t, u, v, w, li, depth, wrap_w, wide, wide4, nv);
+      bb_n_end = LLVMGetInsertBlock(t->b);
+      LLVMBuildBr(t->b, bb_mg);
+      LLVMPositionBuilderAtEnd(t->b, bb_f);
+   }
+   LLVMValueRef tap = LLVMBuildAnd(t->b, filt, LLVMConstInt(t->i32, 1, false), "t3_tap");
+   LLVMValueRef fl = LLVMBuildSelect(t->b, mip, LLVMBuildAnd(t->b, lod,
+      LLVMConstInt(t->i32, (1u << VX_TEX_LOD_FRAC_BITS) - 1, false), ""), zero, "t3_fl");
+   LLVMValueRef lj = LLVMBuildAdd(t->b, li, LLVMConstInt(t->i32, 1, false), "");
+   lj = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntULT, lj,
+      LLVMConstInt(t->i32, VX_TEX_LOD_MAX, false), ""), lj,
+      LLVMConstInt(t->i32, VX_TEX_LOD_MAX, false), "t3_lj");
+   LLVMValueRef ci[4];
+   emit_tex_3d_level_hw(t, u, v, w, li, tap, depth, wrap_w, lin_any, wide, wide4, ci);
+   LLVMBasicBlockRef bb_pre = LLVMGetInsertBlock(t->b);
+   LLVMBasicBlockRef bb_l2 = LLVMAppendBasicBlockInContext(t->ctx, fn, "t3_level2");
+   LLVMBasicBlockRef bb_lm = LLVMAppendBasicBlockInContext(t->ctx, fn, "t3_level_m");
+   LLVMBuildCondBr(t->b, mip_any, bb_l2, bb_lm);
+   LLVMPositionBuilderAtEnd(t->b, bb_l2);
+   LLVMValueRef cj[4], cb[4];
+   emit_tex_3d_level_hw(t, u, v, w, lj, tap, depth, wrap_w, lin_any, wide, wide4, cj);
+   emit_tex_lerp4(t, ci, cj, fl, cb);
+   LLVMBasicBlockRef bb_l2_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_lm);
+   LLVMPositionBuilderAtEnd(t->b, bb_lm);
+   LLVMValueRef r[4];
+   for (unsigned c = 0; c < 4; c++) {
+      r[c] = LLVMBuildPhi(t->b, t->f32, "t3_v");
+      LLVMValueRef in[2] = { ci[c], cb[c] };
+      LLVMBasicBlockRef bbs[2] = { bb_pre, bb_l2_end };
+      LLVMAddIncoming(r[c], in, bbs, 2);
+   }
+   LLVMBasicBlockRef bb_lm_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_mg);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_mg);
+   LLVMValueRef fv[4];
+   for (unsigned c = 0; c < 4; c++) {
+      fv[c] = LLVMBuildPhi(t->b, t->f32, "t3_r");
+      LLVMValueRef in[3] = { sv[c], nv[c], r[c] };
+      LLVMBasicBlockRef bbs[3] = { bb_sw_end, bb_n_end, bb_lm_end };
+      LLVMAddIncoming(fv[c], in, bbs, 3);
+   }
+   emit_tex_unpack_vals_f32(t, tex, fv);
+}
+
 /* The coordinates an implicit LOD differentiates, as floats, with each axis's
  * base-level size in texels: u (1D), u,v (2D, arrays) or u,v,w (3D). A cube's λ
  * is emit_tex_lambda_cube's. Returns how many there are. */
@@ -7921,23 +8237,41 @@ emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMVal
          LLVMBuildAnd(t->b, fw, LLVMConstInt(t->i32,
             VX_TEX_FILTER_BILINEAR | GFX_SW_TEX_FILTER_MIN_BILINEAR, false), ""),
          zero, ""), "seamless_linear");
-   LLVMBuildCondBr(t->b, LLVMBuildOr(t->b, emit_tex_use_sw(t), seamless_linear, ""),
+   /* Both tests read the descriptor alone: uniform in descriptor mode. */
+   LLVMBuildCondBr(t->b, tex_uni(t, LLVMBuildOr(t->b, emit_tex_use_sw(t), seamless_linear, "")),
                    bb_sw, bb_hw);
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
    if (idx)
       emit_tex_cube_array(t, NULL, sc, tc, rc, idx, lod, filter);
    else
       emit_tex_cube(t, NULL, sc, tc, rc, lod, filter);
+   /* The SW sampler returns through the slot; the HW arm keeps its four floats
+    * in registers and meets it in phis at the merge. */
+   LLVMValueRef slot = tex_f32_scratch(t), sv[4], hv[4], fv[4];
+   for (unsigned c = 0; c < 4; c++) {
+      LLVMValueRef ix[2] = { zero, LLVMConstInt(t->i32, c, false) };
+      sv[c] = LLVMBuildLoad2(t->b, t->f32,
+         LLVMBuildGEP2(t->b, LLVMArrayType(t->f32, 4), slot, ix, 2, ""), "texc_sw");
+   }
+   LLVMBasicBlockRef bb_sw_end = LLVMGetInsertBlock(t->b);
    LLVMBuildBr(t->b, bb_mg);
    LLVMPositionBuilderAtEnd(t->b, bb_hw);
-   LLVMValueRef u, v, face;
+   LLVMValueRef u, v, face, wide, wide4;
    emit_cube_face_fx(t, sc, tc, rc, &u, &v, &face);
    LLVMValueRef layer = LLVMBuildAdd(t->b,
       LLVMBuildMul(t->b, cube, LLVMConstInt(t->i32, 6, false), ""), face, "cube_layer");
-   emit_tex_hw_f32(t, u, v, emit_tex_hw_op(t, lod, filter, layer));
+   emit_tex_wide_conds(t, &wide, &wide4);
+   emit_tex_hw_vals(t, u, v, emit_tex_hw_op(t, lod, filter, layer), wide, wide4, hv);
+   LLVMBasicBlockRef bb_hw_end = LLVMGetInsertBlock(t->b);
    LLVMBuildBr(t->b, bb_mg);
    LLVMPositionBuilderAtEnd(t->b, bb_mg);
-   emit_tex_unpack_f32(t, tex, tex_f32_scratch(t));
+   for (unsigned c = 0; c < 4; c++) {
+      fv[c] = LLVMBuildPhi(t->b, t->f32, "texc");
+      LLVMValueRef in[2] = { sv[c], hv[c] };
+      LLVMBasicBlockRef bbs[2] = { bb_sw_end, bb_hw_end };
+      LLVMAddIncoming(fv[c], in, bbs, 2);
+   }
+   emit_tex_unpack_vals_f32(t, tex, fv);
 }
 
 /* (uf, vf) moved by a constant texel offset at the base level: offset/dim of
@@ -8689,6 +9023,10 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array) {
       LLVMValueRef wf = LLVMBuildBitCast(t->b, ssa_get(t, coord_ssa, 2), t->f32, "wf");
       LLVMValueRef wx = emit_tex_coord_fx(t, wf, 2);
+      if (!t->sw_tex && vp_tex_3d_hw_on()) {
+         emit_tex_3d_arms(t, tex, coord_ssa, ux, vx, wx, lod_bits, bias_q8);
+         return;
+      }
       emit_tex_3d(t, tex, coord_ssa, ux, vx, wx, lod_bits, bias_q8);
       return;
    }
@@ -9017,6 +9355,8 @@ emit_tex_desc_eligible(struct vp_tr *t, nir_tex_instr *tex)
       return true;
    case GLSL_SAMPLER_DIM_CUBE:
       return !tex->is_array;
+   case GLSL_SAMPLER_DIM_3D:
+      return !tex->is_array && vp_tex_3d_hw_on();
    default:
       return false;
    }

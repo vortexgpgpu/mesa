@@ -4895,7 +4895,20 @@ vp_texstate_desc_mark(struct pipe_context *pipe, gfx_sw_texstate_t *ts,
    const struct vp_screen *vps = vp_reg_get(pipe->screen);
    if (!vps || !vps->has_tex_desc || ts->levels == 0)
       return;
-   if (target == PIPE_BUFFER || target == PIPE_TEXTURE_3D || tp->is_3d ||
+   /* With VORTEXPIPE_TEX_3D_HW=1 (default off), a 3D view the unit samples
+    * slice by slice through its layer addressing (emit_tex_3d_arms), when the
+    * canonical layout below reproduces its slice pitches, its slices fit the
+    * layer field and wrap_w is one the shader's slice taps handle. */
+   static int hw3d_env = -1;
+   if (hw3d_env < 0) {
+      const char *e = getenv("VORTEXPIPE_TEX_3D_HW");
+      hw3d_env = e && e[0] == '1';
+   }
+   const bool is3d = target == PIPE_TEXTURE_3D || tp->is_3d;
+   const bool hw3d = hw3d_env && is3d && tp->wrap_w != VX_TEX_WRAP_BORDER &&
+                     tp->wrap_w != VX_TEX_WRAP_MIRROR_CLAMP &&
+                     tp->depth <= (1u << VX_TEX_ARG_LAYER_BITS);
+   if (target == PIPE_BUFFER || (is3d && !hw3d) ||
        tp->samples > 1 || tp->sparse.bitmap)
       return;
    const uint32_t fmt = ts->format;
