@@ -8237,23 +8237,41 @@ emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMVal
          LLVMBuildAnd(t->b, fw, LLVMConstInt(t->i32,
             VX_TEX_FILTER_BILINEAR | GFX_SW_TEX_FILTER_MIN_BILINEAR, false), ""),
          zero, ""), "seamless_linear");
-   LLVMBuildCondBr(t->b, LLVMBuildOr(t->b, emit_tex_use_sw(t), seamless_linear, ""),
+   /* Both tests read the descriptor alone: uniform in descriptor mode. */
+   LLVMBuildCondBr(t->b, tex_uni(t, LLVMBuildOr(t->b, emit_tex_use_sw(t), seamless_linear, "")),
                    bb_sw, bb_hw);
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
    if (idx)
       emit_tex_cube_array(t, NULL, sc, tc, rc, idx, lod, filter);
    else
       emit_tex_cube(t, NULL, sc, tc, rc, lod, filter);
+   /* The SW sampler returns through the slot; the HW arm keeps its four floats
+    * in registers and meets it in phis at the merge. */
+   LLVMValueRef slot = tex_f32_scratch(t), sv[4], hv[4], fv[4];
+   for (unsigned c = 0; c < 4; c++) {
+      LLVMValueRef ix[2] = { zero, LLVMConstInt(t->i32, c, false) };
+      sv[c] = LLVMBuildLoad2(t->b, t->f32,
+         LLVMBuildGEP2(t->b, LLVMArrayType(t->f32, 4), slot, ix, 2, ""), "texc_sw");
+   }
+   LLVMBasicBlockRef bb_sw_end = LLVMGetInsertBlock(t->b);
    LLVMBuildBr(t->b, bb_mg);
    LLVMPositionBuilderAtEnd(t->b, bb_hw);
-   LLVMValueRef u, v, face;
+   LLVMValueRef u, v, face, wide, wide4;
    emit_cube_face_fx(t, sc, tc, rc, &u, &v, &face);
    LLVMValueRef layer = LLVMBuildAdd(t->b,
       LLVMBuildMul(t->b, cube, LLVMConstInt(t->i32, 6, false), ""), face, "cube_layer");
-   emit_tex_hw_f32(t, u, v, emit_tex_hw_op(t, lod, filter, layer));
+   emit_tex_wide_conds(t, &wide, &wide4);
+   emit_tex_hw_vals(t, u, v, emit_tex_hw_op(t, lod, filter, layer), wide, wide4, hv);
+   LLVMBasicBlockRef bb_hw_end = LLVMGetInsertBlock(t->b);
    LLVMBuildBr(t->b, bb_mg);
    LLVMPositionBuilderAtEnd(t->b, bb_mg);
-   emit_tex_unpack_f32(t, tex, tex_f32_scratch(t));
+   for (unsigned c = 0; c < 4; c++) {
+      fv[c] = LLVMBuildPhi(t->b, t->f32, "texc");
+      LLVMValueRef in[2] = { sv[c], hv[c] };
+      LLVMBasicBlockRef bbs[2] = { bb_sw_end, bb_hw_end };
+      LLVMAddIncoming(fv[c], in, bbs, 2);
+   }
+   emit_tex_unpack_vals_f32(t, tex, fv);
 }
 
 /* (uf, vf) moved by a constant texel offset at the base level: offset/dim of
