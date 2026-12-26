@@ -4630,6 +4630,27 @@ vp_tex_storage(struct pipe_context *pipe, struct pipe_resource *res, uint64_t *d
    return *dev && vp_screen_resident_sync(pipe->screen, base, size);
 }
 
+/* Whether the TEX unit can sample a wide format with this border colour: its
+ * wide filter substitutes the border too, each component as the half of its
+ * byte / 255 (VX_tex_wide, SimX TexFmtBorderWide), so the unit keeps a wide
+ * format with a border wrap when every component of the view's border colour is
+ * an exact k/255 -- transparent and opaque black, opaque white and any 8-bit
+ * custom colour. Any other colour stays in software. */
+static bool
+vp_tex_wide_border_ok(const struct vp_tex_params *tp)
+{
+   for (unsigned c = 0; c < 4; c++) {
+      float f;
+      memcpy(&f, &tp->border_t[c], sizeof f);
+      if (!(f >= 0.0f && f <= 1.0f))
+         return false;
+      const float k = (float)(int)(f * 255.0f + 0.5f);
+      if (k * (1.0f / 255.0f) != f && k / 255.0f != f)
+         return false;
+   }
+   return true;
+}
+
 /* The TEX unit's copy of a texture: its texels as the unit reads them --
  * A8R8G8B8 colour or raw depth, `mode` (TEX_PACK_*) producing VX format
  * `vx_format` of `bpp` bytes -- in the packed chain the unit addresses, built on
@@ -4786,9 +4807,10 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
     * format, when the unit decodes that format and its pitch rule reproduces
     * the texture's: no pack to build or rebuild, and no software sampler for
     * the block-compressed, half-float, sRGB and snorm formats. A half-float
-    * (wide) format filters by the average only and has no border colour of its
-    * format's precision, so a reduction or border sampler of one stays in
-    * software (hw_class 0 keeps the extended-format bit). */
+    * (wide) format filters by the average only and has only 8-bit border
+    * colours, so a reduction sampler of one stays in software, and a border
+    * sampler unless its colour is 8-bit (vp_tex_wide_border_ok) (hw_class 0
+    * keeps the extended-format bit). */
    const struct vp_screen *fvps = vp_reg_get(pipe->screen);
    if (ff && !sparse && !is_buf && res->nr_samples <= 1 && fvps && fvps->has_tex_fmt) {
       const uint32_t cls = vp_tex_fmt_class(native);
@@ -4815,7 +4837,8 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
                             (src.aniso > 1u && vp_tex_aniso_sw());
       if (cls && aligned && !(sw_bound && cls == 1u) &&
           !(wide && (src.reduction != VX_TEX_REDUCTION_AVG ||
-                     src.wrap_u == VX_TEX_WRAP_BORDER || src.wrap_v == VX_TEX_WRAP_BORDER)) &&
+                     ((src.wrap_u == VX_TEX_WRAP_BORDER || src.wrap_v == VX_TEX_WRAP_BORDER) &&
+                      !vp_tex_wide_border_ok(&src)))) &&
           vp_tex_fmt_layout(&src, last + 1u, util_format_get_blocksize(src_format),
                             util_format_is_compressed(src_format), &layout)) {
          *tp = src;
@@ -4882,7 +4905,8 @@ vp_texstate_desc_mark(struct pipe_context *pipe, gfx_sw_texstate_t *ts,
       return;
    const bool wide = cls >= 2u;
    if (wide && (tp->reduction != VX_TEX_REDUCTION_AVG ||
-                tp->wrap_u == VX_TEX_WRAP_BORDER || tp->wrap_v == VX_TEX_WRAP_BORDER))
+                ((tp->wrap_u == VX_TEX_WRAP_BORDER || tp->wrap_v == VX_TEX_WRAP_BORDER) &&
+                 !vp_tex_wide_border_ok(tp))))
       return;
    if ((ts->base & 15u) || (ts->base >> 6) > 0xffffffffull)
       return;
