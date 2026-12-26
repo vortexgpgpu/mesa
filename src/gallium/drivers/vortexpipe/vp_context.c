@@ -4913,7 +4913,16 @@ vp_texstate_desc_mark(struct pipe_context *pipe, gfx_sw_texstate_t *ts,
       return;
    const uint32_t fmt = ts->format;
    const uint32_t cls = vp_tex_fmt_class(fmt);
-   const bool ff = fmt <= (uint32_t)VX_TEX_FORMAT_FF_MAX;
+   bool ff = fmt <= (uint32_t)VX_TEX_FORMAT_FF_MAX;
+   /* Descriptor-mode depth compare (has_tex_desc_cmp, VX_ISA_EXT_TEX_DESC_CMP):
+    * a depth view the unit's compare stage reads (D16, D24, D32F) is marked
+    * too, its sampler's compare function carried in the filter word's free bits
+    * for the unit to load */
+   const bool cmp_depth = vps->has_tex_desc_cmp &&
+                          (fmt == VX_TEX_FORMAT_D16 || fmt == VX_TEX_FORMAT_D24 ||
+                           fmt == VX_TEX_FORMAT_D32F);
+   if (cmp_depth)
+      ff = true;
    if (!cls && !ff)
       return;
    const bool wide = cls >= 2u;
@@ -4950,6 +4959,10 @@ vp_texstate_desc_mark(struct pipe_context *pipe, gfx_sw_texstate_t *ts,
       index = 0;
    if (!index && !explicit_env)
       return;
+#ifdef VX_ISA_EXT_TEX_DESC_CMP
+   if (cmp_depth)
+      ts->filter |= gfx_sw_tex_filter_hw_cmp_pack(ts->compare_func);
+#endif
    ts->filter |= GFX_SW_TEX_FILTER_HW_DESC
               |  (index << GFX_SW_TEX_FILTER_HW_LAYOUT_SHIFT)
               |  (wide ? GFX_SW_TEX_FILTER_HW_WIDE : 0u)
