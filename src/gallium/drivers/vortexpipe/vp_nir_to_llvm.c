@@ -4863,24 +4863,19 @@ emit_tex_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef lod)
    return desc ? vp_convergent(t, c) : c;
 }
 
-/* An opt-in switch: on only when the variable is set to 1. */
-static bool
-vp_env_opt(const char *name, int *cache)
-{
-   if (*cache < 0) {
-      const char *e = getenv(name);
-      *cache = e && e[0] == '1';
-   }
-   return *cache;
-}
-
-/* VORTEXPIPE_TEX_3D_HW=1 (default off): a 3D textureLod on the TEX unit
- * through its array addressing, the slice as the layer (emit_tex_3d_arms). */
+/* 3D textureLod on the TEX unit in descriptor mode, through its array
+ * addressing with the slice as the layer (emit_tex_3d_arms). On by default;
+ * VORTEXPIPE_TEX_3D_HW=0 keeps every 3D sample on the software sampler (A/B
+ * runs). */
 static bool
 vp_tex_3d_hw_on(void)
 {
    static int env = -1;
-   return vp_env_opt("VORTEXPIPE_TEX_3D_HW", &env);
+   if (env < 0) {
+      const char *e = getenv("VORTEXPIPE_TEX_3D_HW");
+      env = !(e && e[0] == '0');
+   }
+   return env;
 }
 
 /* vx_tex_cmp: a depth-compare sample on the op's TEX stage (custom-1 funct3=1,
@@ -7954,10 +7949,10 @@ emit_tex_3d_near_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRe
    emit_tex_hw_vals(t, u, v, emit_tex_hw_op(t, lvl, zero, z), wide, wide4, out);
 }
 
-/* With VORTEXPIPE_TEX_3D_HW=1 (default off): sampler3D textureLod in
- * descriptor mode. A descriptor the driver marked HW_DESC (vp_texstate_desc_mark:
- * a 3D view whose slices the canonical layout addresses as layers, wrap_w not
- * border or mirror-clamp) samples on the TEX unit, the slice as the layer:
+/* sampler3D textureLod in descriptor mode (vp_tex_3d_hw_on). A descriptor the
+ * driver marked HW_DESC (vp_texstate_desc_mark: a 3D view whose slices the
+ * canonical layout addresses as layers, wrap_w not border or mirror-clamp)
+ * samples on the TEX unit, the slice as the layer:
  * nearest is 1 op, linear 2 ops and a lerp, trilinear 2 levels x 2 slices
  * (4 ops, 3 lerps) -- the software sampler's slice-then-level order. Any other
  * descriptor takes emit_tex_3d's software sampler. */
@@ -9075,7 +9070,7 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array) {
       LLVMValueRef wf = LLVMBuildBitCast(t->b, ssa_get(t, coord_ssa, 2), t->f32, "wf");
       LLVMValueRef wx = emit_tex_coord_fx(t, wf, 2);
-      if (!t->sw_tex && vp_tex_3d_hw_on()) {
+      if (!t->sw_tex && t->tex_desc_mode && vp_tex_3d_hw_on()) {
          emit_tex_3d_arms(t, tex, coord_ssa, ux, vx, wx, lod_bits, bias_q8);
          return;
       }
