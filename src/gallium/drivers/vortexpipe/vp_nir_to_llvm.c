@@ -7222,12 +7222,20 @@ emit_tex_argb_to_f32_scratch(struct vp_tr *t, LLVMValueRef texel)
    return out;
 }
 
-/* An IEEE half (the low 16 bits of `h`) as f32 bits: its magnitude moved into
- * an f32's fields and scaled by 2^112, exact for normal and subnormal halves; an
- * infinity or NaN keeps an all-ones exponent; the sign copies. */
+/* An IEEE half (the low 16 bits of `h`) as f32 bits. With Zfhmin it is one
+ * fcvt.s.h, exact for every half (a NaN comes back quiet). Otherwise its
+ * magnitude moves into an f32's fields scaled by 2^112, exact for normal and
+ * subnormal halves; an infinity or NaN keeps an all-ones exponent; the sign
+ * copies. */
 static LLVMValueRef
 emit_half_to_f32_bits(struct vp_tr *t, LLVMValueRef h)
 {
+   if (vp_compile_zfhmin()) {
+      LLVMValueRef hh = LLVMBuildBitCast(t->b,
+         LLVMBuildTrunc(t->b, h, LLVMInt16TypeInContext(t->ctx), ""),
+         LLVMHalfTypeInContext(t->ctx), "");
+      return LLVMBuildBitCast(t->b, LLVMBuildFPExt(t->b, hh, t->f32, ""), t->i32, "half_f32");
+   }
    LLVMValueRef mag = LLVMBuildAnd(t->b, h, LLVMConstInt(t->i32, 0x7fff, false), "");
    LLVMValueRef sh = LLVMBuildShl(t->b, mag, LLVMConstInt(t->i32, 13, false), "");
    LLVMValueRef f = LLVMBuildFMul(t->b, LLVMBuildBitCast(t->b, sh, t->f32, ""),
