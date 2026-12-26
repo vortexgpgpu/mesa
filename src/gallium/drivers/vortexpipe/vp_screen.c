@@ -168,7 +168,7 @@ vp_accel_struct_driver_size(struct pipe_screen *screen, unsigned geometry, uint3
 }
 
 /* Debug overrides of the device's stage bits, each a comma-separated list of
- * tex, raster, om, rtu, zacas, amo64, om_srgb, tfu, tfu_rcp, tfu_rsqrt,
+ * tex, raster, om, rtu, zacas, amo64, zfhmin, om_srgb, tfu, tfu_rcp, tfu_rsqrt,
  * cp_indirect:
  *   VORTEXPIPE_CAPS_MASK  hides a unit the device has, so its software path runs
  *                         on hardware that could do the work (a positive test of
@@ -188,6 +188,9 @@ static const struct {
    { "rtu",         VX_ISA_EXT_RTU },      /* misa ext bit 11 */
    { "zacas",       VX_ISA_EXT_ZACAS },    /* misa ext bit 16 */
    { "amo64",       VX_ISA_EXT_AMO64 },    /* misa ext bit 17 */
+#ifdef VX_ISA_EXT_ZFHMIN
+   { "zfhmin",      VX_ISA_EXT_ZFHMIN },   /* misa ext bit 13 */
+#endif
 #ifdef VX_ISA_EXT_OM_SRGB
    { "om_srgb",     VX_ISA_EXT_OM_SRGB },  /* misa ext bit 18 */
 #endif
@@ -2127,10 +2130,10 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 #endif
 #ifdef VX_ISA_EXT_TEX_DESC
          /* Descriptor-mode TEX uses the format extension's formats and layout;
-          * its handle is a 32-bit device address (the unit exists at XLEN=32
-          * only, where its misa bit is set). */
+          * its handle is an XLEN-bit device address (VX_CSR_TEX_DESC is XLEN
+          * bits wide). */
          vps->has_tex_desc = vps->has_tex_fmt && (isa & VX_ISA_EXT_TEX_DESC) != 0 &&
-                             !vp_xlen_is_64() && !getenv("VORTEXPIPE_NO_TEX_DESC");
+                             !getenv("VORTEXPIPE_NO_TEX_DESC");
 #else
          vps->has_tex_desc = false;
 #endif
@@ -2179,6 +2182,9 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vp_compile_set_tfu(isa & VX_ISA_EXT_TFU, isa & VP_ISA_TFU_RCP_FAST,
                             isa & VP_ISA_TFU_RSQRT_FAST);
          vp_compile_set_zacas(zacas);
+#ifdef VX_ISA_EXT_ZFHMIN
+         vp_compile_set_zfhmin((isa & VX_ISA_EXT_ZFHMIN) != 0);
+#endif
          vp_compile_set_tex_fmt(vps->has_tex_fmt);
          vp_compile_set_tex_desc(vps->has_tex_desc);
          /* 64-bit integer atomics: the .D atomics, native on a 64-bit device and
