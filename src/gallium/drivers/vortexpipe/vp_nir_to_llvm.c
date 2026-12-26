@@ -5057,6 +5057,21 @@ emit_cube_face_fx(struct vp_tr *t, LLVMValueRef sc, LLVMValueRef tc, LLVMValueRe
       LLVMBuildFAdd(t->b, LLVMBuildFMul(t->b, vc, inv, ""), half, ""), one, ""), i32, "cv");
 }
 
+/* A branch condition computed from the sampled descriptor alone, marked
+ * warp-uniform so the Vortex divergence pass emits a plain branch, with no
+ * vx_split/vx_join. In descriptor mode every active lane holds the same
+ * descriptor (one handle per request, emit_tex_desc), so such a condition is
+ * the same in every active lane. Other modes keep the condition as is. */
+static LLVMValueRef
+tex_uni(struct vp_tr *t, LLVMValueRef c)
+{
+   if (!t->tex_desc_mode)
+      return c;
+   LLVMValueRef z = LLVMBuildZExt(t->b, c, t->i32, "");
+   return LLVMBuildICmp(t->b, LLVMIntNE, emit_vx_uniform(t, z),
+                        LLVMConstInt(t->i32, 0, false), "uni_c");
+}
+
 /* Whether a sample takes the software sampler for its descriptor: the TEX unit
  * decodes its own formats only, addresses linear levels only, and applies a
  * texel offset at the base level only, so a mipmapped texture sampled with one
@@ -6365,6 +6380,30 @@ emit_tex_coord_fx(struct vp_tr *t, LLVMValueRef f, unsigned axis)
    /* Past 2^24 a float holds only even integers, which fold to 0 anyway; bounding
     * it keeps the conversions below in range. */
    LLVMValueRef big = LLVMConstReal(t->f32, 16777216.0);
+   if (t->tex_desc_mode && t->iptr == t->i64) {
+      /* No fold at XLEN 64. The unit (VX_tex_addr) and the SW sampler
+       * (tex_axis_taps) wrap any S.FXD_FRAC value themselves: repeat keeps the
+       * fraction bits, mirror the fraction and bit FXD_FRAC, clamp/border
+       * saturate to [-1, 2). So the coordinate only has to be converted:
+       * floor(f * 2^FXD_FRAC) through a 64-bit integer (fcvt.l.s, rdn), whose
+       * low 32 bits keep the fraction and parity bits for any |f| <= 2^24
+       * (past 2^24 every float is an even integer, 0 mod 2: the bound keeps the
+       * conversion exact). A clamp/border axis is bounded to [-2, 3] as the
+       * fold bounds it. The bounds are uniform per descriptor (CSE'd across
+       * samples). Against the fold the result differs only for a negative
+       * clamp-axis coordinate, by one 2^-FXD_FRAC unit (floor, not truncation,
+       * as the unit's own texel addressing rounds). */
+      LLVMValueRef pf = LLVMBuildUIToFP(t->b, periodic, t->f32, "periodic_f");
+      LLVMValueRef lo = LLVMBuildFSub(t->b, LLVMConstReal(t->f32, -2.0),
+         LLVMBuildFMul(t->b, pf, LLVMConstReal(t->f32, 16777214.0), ""), "fx_lo");
+      LLVMValueRef hi = LLVMBuildFAdd(t->b, LLVMConstReal(t->f32, 3.0),
+         LLVMBuildFMul(t->b, pf, LLVMConstReal(t->f32, 16777213.0), ""), "fx_hi");
+      LLVMValueRef g = emit_fminmax(t, true, emit_fminmax(t, false, f, hi, 32), lo, 32);
+      LLVMValueRef x = LLVMBuildFMul(t->b, g,
+         LLVMConstReal(t->f32, (double)(1u << VP_TEX_FXD_FRAC)), "");
+      LLVMValueRef xi = LLVMBuildFPToSI(t->b, emit_funary_intrin(t, "floor", x, 32), t->i64, "");
+      return LLVMBuildTrunc(t->b, xi, t->i32, "coord_fx");
+   }
    if (t->tex_desc_mode) {
       /* The same fold without a float select: LLVM turns emit_fsel's bit select
        * back into an FP select, which RISC-V lowers to a branch diamond (a
@@ -6971,8 +7010,8 @@ emit_tex_swizzle_store(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef chan[4]
       LLVMBasicBlockRef bb_gen = LLVMAppendBasicBlockInContext(t->ctx, fn, "swz_gen");
       bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "swz_merge");
       bb_pre = LLVMGetInsertBlock(t->b);
-      LLVMBuildCondBr(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, swz,
-                      LLVMConstInt(t->i32, VP_TEX_SWIZZLE_IDENTITY, false), "swz_id"),
+      LLVMBuildCondBr(t->b, tex_uni(t, LLVMBuildICmp(t->b, LLVMIntEQ, swz,
+                      LLVMConstInt(t->i32, VP_TEX_SWIZZLE_IDENTITY, false), "swz_id")),
                       bb_mg, bb_gen);
       LLVMPositionBuilderAtEnd(t->b, bb_gen);
    }
@@ -7015,6 +7054,57 @@ tex_swizzle_float_consts(struct vp_tr *t, LLVMValueRef *czero, LLVMValueRef *con
 {
    *czero = LLVMBuildBitCast(t->b, LLVMConstReal(t->f32, 0.0), t->i32, "");
    *cone  = LLVMBuildBitCast(t->b, LLVMConstReal(t->f32, 1.0), t->i32, "");
+}
+
+/* The swizzled channels of a float sample whose four channels are f32 values
+ * in registers, as f32 phis in the merge block. The identity view (one uniform
+ * branch) passes the floats through, so the shader's float uses read them
+ * without an integer round trip (fmv.w.x); any other view takes the integer
+ * selects of emit_tex_swizzle_store. */
+static void
+emit_tex_swizzle_vals_f(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef fv[4],
+                        LLVMValueRef phis[4])
+{
+   const unsigned nc = MIN2(tex->def.num_components, 4);
+   LLVMValueRef chan[4], czero, cone;
+   for (unsigned c = 0; c < 4; c++)
+      chan[c] = LLVMBuildBitCast(t->b, fv[c], t->i32, "");
+   tex_swizzle_float_consts(t, &czero, &cone);
+   LLVMValueRef swz = emit_tex_swizzle_word(t);
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_gen = LLVMAppendBasicBlockInContext(t->ctx, fn, "swzf_gen");
+   LLVMBasicBlockRef bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "swzf_merge");
+   LLVMBasicBlockRef bb_pre = LLVMGetInsertBlock(t->b);
+   LLVMBuildCondBr(t->b, tex_uni(t, LLVMBuildICmp(t->b, LLVMIntEQ, swz,
+                   LLVMConstInt(t->i32, VP_TEX_SWIZZLE_IDENTITY, false), "swz_id")),
+                   bb_mg, bb_gen);
+   LLVMPositionBuilderAtEnd(t->b, bb_gen);
+   LLVMValueRef outv[4];
+   for (unsigned c = 0; c < nc; c++) {
+      LLVMValueRef map = LLVMBuildAnd(t->b,
+         LLVMBuildLShr(t->b, swz, LLVMConstInt(t->i32, c * 3, false), ""),
+         LLVMConstInt(t->i32, 0x7, false), "map");
+      LLVMValueRef is0 = LLVMBuildICmp(t->b, LLVMIntEQ, map, LLVMConstInt(t->i32, 0, false), "");
+      LLVMValueRef is1 = LLVMBuildICmp(t->b, LLVMIntEQ, map, LLVMConstInt(t->i32, 1, false), "");
+      LLVMValueRef is2 = LLVMBuildICmp(t->b, LLVMIntEQ, map, LLVMConstInt(t->i32, 2, false), "");
+      LLVMValueRef v = LLVMBuildSelect(t->b, is0, chan[0],
+                       LLVMBuildSelect(t->b, is1, chan[1],
+                       LLVMBuildSelect(t->b, is2, chan[2], chan[3], ""), ""), "src_chan");
+      LLVMValueRef is4 = LLVMBuildICmp(t->b, LLVMIntEQ, map, LLVMConstInt(t->i32, 4, false), "");
+      LLVMValueRef is5 = LLVMBuildICmp(t->b, LLVMIntEQ, map, LLVMConstInt(t->i32, 5, false), "");
+      v = LLVMBuildSelect(t->b, is4, czero, v, "");
+      v = LLVMBuildSelect(t->b, is5, cone, v, "");
+      outv[c] = LLVMBuildBitCast(t->b, v, t->f32, "");
+   }
+   LLVMBasicBlockRef bb_gen_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_mg);
+   LLVMPositionBuilderAtEnd(t->b, bb_mg);
+   for (unsigned c = 0; c < nc; c++) {
+      phis[c] = LLVMBuildPhi(t->b, t->f32, "swzf");
+      LLVMValueRef in[2] = { fv[c], outv[c] };
+      LLVMBasicBlockRef bbs[2] = { bb_pre, bb_gen_end };
+      LLVMAddIncoming(phis[c], in, bbs, 2);
+   }
 }
 
 /* Does this sampler yield integers (isampler/usampler) rather than floats? Decides
@@ -7211,7 +7301,7 @@ emit_tex_hw_f32(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op
    LLVMBasicBlockRef bb_w4 = LLVMAppendBasicBlockInContext(t->ctx, fn, "texhw_wide4");
    LLVMBasicBlockRef bb_w2 = LLVMAppendBasicBlockInContext(t->ctx, fn, "texhw_wide2");
    LLVMBasicBlockRef bb_m = LLVMAppendBasicBlockInContext(t->ctx, fn, "texhw_done");
-   LLVMBuildCondBr(t->b, wide, bb_w, bb_n);
+   LLVMBuildCondBr(t->b, tex_uni(t, wide), bb_w, bb_n);
 
    LLVMPositionBuilderAtEnd(t->b, bb_n);
    emit_tex_argb_to_f32_scratch(t, emit_tex_hw(t, u, v, op));
@@ -7227,7 +7317,7 @@ emit_tex_hw_f32(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op
     * them to B or A. */
    if ((t->tex_read_mask & 0xfu) != 0xfu)
       wide4 = LLVMBuildAnd(t->b, wide4, emit_tex_reads_ba(t, t->tex_read_mask), "");
-   LLVMBuildCondBr(t->b, wide4, bb_w4, bb_w2);
+   LLVMBuildCondBr(t->b, tex_uni(t, wide4), bb_w4, bb_w2);
 
    LLVMPositionBuilderAtEnd(t->b, bb_w4);
    emit_tex_halves_to_scratch(t, out, emit_tex_hw(t, u, v, LLVMBuildOr(t->b, op,
@@ -7244,6 +7334,91 @@ emit_tex_hw_f32(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op
 
    LLVMPositionBuilderAtEnd(t->b, bb_m);
    return tex_f32_scratch(t);
+}
+
+/* The uniform wide-format class tests of emit_tex_hw_f32. NULL when no wide
+ * format can reach the unit. */
+static void
+emit_tex_wide_conds(struct vp_tr *t, LLVMValueRef *wide, LLVMValueRef *wide4)
+{
+   *wide = *wide4 = NULL;
+   if (!vp_compile_tex_fmt() || !t->tex_wide)
+      return;
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef fw = emit_tex_filter_word(t);
+   *wide = tex_uni(t, LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, fw,
+      LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE, false), ""), zero, "hw_wide"));
+   LLVMValueRef w4 = LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, fw,
+      LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE4, false), ""), zero, "hw_wide4");
+   if ((t->tex_read_mask & 0xfu) != 0xfu)
+      w4 = LLVMBuildAnd(t->b, w4, emit_tex_reads_ba(t, t->tex_read_mask), "");
+   *wide4 = tex_uni(t, w4);
+}
+
+/* A TEX-unit sample as four f32 values in registers, no scratch slot on the
+ * A8R8G8B8 arm (the common one); the wide arms still assemble their halves in
+ * the slot and read it back. Same results as emit_tex_hw_f32. */
+static void
+emit_tex_hw_vals(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op,
+                 LLVMValueRef wide, LLVMValueRef wide4, LLVMValueRef out[4])
+{
+   if (!wide) {
+      LLVMValueRef byte[4];
+      tex_argb_bytes(t, emit_tex_hw(t, u, v, op), byte);
+      tex_bytes_to_f32(t, byte, out);
+      return;
+   }
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_n = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_argb");
+   LLVMBasicBlockRef bb_w = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_wide");
+   LLVMBasicBlockRef bb_w4 = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_wide4");
+   LLVMBasicBlockRef bb_w2 = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_wide2");
+   LLVMBasicBlockRef bb_wm = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_wdone");
+   LLVMBasicBlockRef bb_m = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_done");
+   LLVMBuildCondBr(t->b, wide, bb_w, bb_n);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_n);
+   LLVMValueRef byte[4], vn[4], vw[4];
+   tex_argb_bytes(t, emit_tex_hw(t, u, v, op), byte);
+   tex_bytes_to_f32(t, byte, vn);
+   LLVMBasicBlockRef bb_n_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_m);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_w);
+   LLVMValueRef slot = tex_f32_scratch(t);
+   emit_tex_halves_to_scratch(t, slot, emit_tex_hw(t, u, v, op), 0);
+   LLVMBuildCondBr(t->b, wide4, bb_w4, bb_w2);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_w4);
+   emit_tex_halves_to_scratch(t, slot, emit_tex_hw(t, u, v, LLVMBuildOr(t->b, op,
+      LLVMConstInt(t->i32, 1u << VX_TEX_ARG_PAIR, false), "")), 2);
+   LLVMBuildBr(t->b, bb_wm);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_w2);
+   for (unsigned c = 2; c < 4; c++) {
+      LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, c, false) };
+      LLVMBuildStore(t->b, LLVMConstReal(t->f32, c == 3 ? 1.0 : 0.0),
+                     LLVMBuildGEP2(t->b, LLVMArrayType(t->f32, 4), slot, idx, 2, ""));
+   }
+   LLVMBuildBr(t->b, bb_wm);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_wm);
+   for (unsigned c = 0; c < 4; c++) {
+      LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, c, false) };
+      vw[c] = LLVMBuildLoad2(t->b, t->f32,
+         LLVMBuildGEP2(t->b, LLVMArrayType(t->f32, 4), slot, idx, 2, ""), "texv_w");
+   }
+   LLVMBasicBlockRef bb_wm_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_m);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_m);
+   for (unsigned c = 0; c < 4; c++) {
+      out[c] = LLVMBuildPhi(t->b, t->f32, "texv");
+      LLVMValueRef in[2] = { vn[c], vw[c] };
+      LLVMBasicBlockRef bbs[2] = { bb_n_end, bb_wm_end };
+      LLVMAddIncoming(out[c], in, bbs, 2);
+   }
 }
 
 /* The software arm of a 2D sampling op, in the four-lane carrier: textureLod
@@ -7813,6 +7988,87 @@ emit_tex_2d_ff_aniso(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
    emit_tex_unpack_f32(t, tex, texel);
 }
 
+/* The descriptor-mode float sample, its channels in registers. One uniform
+ * predicate, built from invariant descriptor loads (so one value serves every
+ * sample of the shader), picks the fast arm: the unit reads the format (no
+ * software fallback), the format is narrow (A8R8G8B8 return) and the view is
+ * the identity swizzle. That arm is the bare HW sample: lod operand, vx_tex,
+ * unpack. Every other descriptor takes the general arm: the SW/HW branch,
+ * whose HW side keeps its channels in registers (emit_tex_hw_vals) and meets
+ * the SW side's (read back from its slot) in float phis, then the swizzle. */
+static void
+emit_tex_sample_desc_f32(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef use_sw,
+                         LLVMValueRef ux, LLVMValueRef vx, LLVMValueRef ux_hw,
+                         LLVMValueRef vx_hw, LLVMValueRef h_lod, LLVMValueRef h_filter)
+{
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef fast = LLVMBuildNot(t->b, use_sw, "");
+   if (vp_compile_tex_fmt() && t->tex_wide) {
+      LLVMValueRef fw = emit_tex_filter_word(t);
+      fast = LLVMBuildAnd(t->b, fast, LLVMBuildICmp(t->b, LLVMIntEQ, LLVMBuildAnd(t->b, fw,
+         LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE, false), ""), zero, ""), "");
+   }
+   fast = LLVMBuildAnd(t->b, fast, LLVMBuildICmp(t->b, LLVMIntEQ, emit_tex_swizzle_word(t),
+                       LLVMConstInt(t->i32, VP_TEX_SWIZZLE_IDENTITY, false), ""), "tex_fast");
+   const unsigned nc = MIN2(tex->def.num_components, 4);
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_f = LLVMAppendBasicBlockInContext(t->ctx, fn, "texf_fast");
+   LLVMBasicBlockRef bb_g = LLVMAppendBasicBlockInContext(t->ctx, fn, "texf_gen");
+   LLVMBasicBlockRef bb_fm = LLVMAppendBasicBlockInContext(t->ctx, fn, "texf_merge");
+   LLVMBuildCondBr(t->b, tex_uni(t, fast), bb_f, bb_g);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_f);
+   LLVMValueRef byte[4], fq[4];
+   tex_argb_bytes(t, emit_tex_hw(t, ux_hw, vx_hw, emit_tex_hw_op(t, h_lod, h_filter, NULL)),
+                  byte);
+   tex_bytes_to_f32(t, byte, fq);
+   LLVMBasicBlockRef bb_f_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_fm);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_g);
+   LLVMValueRef op = emit_tex_hw_op(t, h_lod, h_filter, NULL), wide = NULL, wide4 = NULL;
+   emit_tex_wide_conds(t, &wide, &wide4);
+   LLVMBasicBlockRef bb_sw = LLVMAppendBasicBlockInContext(t->ctx, fn, "texd_sw");
+   LLVMBasicBlockRef bb_hw = LLVMAppendBasicBlockInContext(t->ctx, fn, "texd_hw");
+   LLVMBasicBlockRef bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "texd_merge");
+   LLVMBuildCondBr(t->b, tex_uni(t, use_sw), bb_sw, bb_hw);
+   LLVMPositionBuilderAtEnd(t->b, bb_sw);
+   LLVMValueRef slot = emit_tex_sw_f32(t, ux, vx, h_lod, h_filter);
+   LLVMValueRef sv[4], hv[4], fv[4], gv[4];
+   for (unsigned c = 0; c < 4; c++) {
+      LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, c, false) };
+      sv[c] = LLVMBuildLoad2(t->b, t->f32,
+         LLVMBuildGEP2(t->b, LLVMArrayType(t->f32, 4), slot, idx, 2, ""), "texd_sw");
+   }
+   LLVMBasicBlockRef bb_sw_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_mg);
+   LLVMPositionBuilderAtEnd(t->b, bb_hw);
+   emit_tex_hw_vals(t, ux_hw, vx_hw, op, wide, wide4, hv);
+   LLVMBasicBlockRef bb_hw_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_mg);
+   LLVMPositionBuilderAtEnd(t->b, bb_mg);
+   for (unsigned c = 0; c < 4; c++) {
+      fv[c] = LLVMBuildPhi(t->b, t->f32, "texd");
+      LLVMValueRef in[2] = { sv[c], hv[c] };
+      LLVMBasicBlockRef bbs[2] = { bb_sw_end, bb_hw_end };
+      LLVMAddIncoming(fv[c], in, bbs, 2);
+   }
+   emit_tex_swizzle_vals_f(t, tex, fv, gv);
+   LLVMBasicBlockRef bb_g_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_fm);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_fm);
+   LLVMValueRef rp[4];
+   for (unsigned c = 0; c < nc; c++) {
+      rp[c] = LLVMBuildPhi(t->b, t->f32, "texf");
+      LLVMValueRef in[2] = { fq[c], gv[c] };
+      LLVMBasicBlockRef bbs[2] = { bb_f_end, bb_g_end };
+      LLVMAddIncoming(rp[c], in, bbs, 2);
+   }
+   for (unsigned c = 0; c < nc; c++)
+      ssa_set(t, tex->def.index, c, LLVMBuildBitCast(t->b, rp[c], t->i32, ""));
+}
+
 /* Descriptor-mode texelFetch of a 2D, non-array view through the unit: the
  * texel centre of integer (x, y) at integer level `lod` as a normalized Q9.23
  * coordinate, (2x + 1) << (22 - log2(level width)), sampled with the lane's
@@ -7917,14 +8173,45 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
       LLVMValueRef w0, h0;
       emit_tex_mip0_dims(t, &w0, &h0);
       LLVMValueRef uf = LLVMBuildBitCast(t->b, u, t->f32, "");
-      u = LLVMBuildBitCast(t->b, emit_fsel(t, unnorm,
-         LLVMBuildFDiv(t->b, uf, LLVMBuildUIToFP(t->b, w0, t->f32, ""), ""), uf, "u_norm"),
-         t->i32, "");
-      if (v && tex->sampler_dim == GLSL_SAMPLER_DIM_2D) {
-         LLVMValueRef vf = LLVMBuildBitCast(t->b, v, t->f32, "");
-         v = LLVMBuildBitCast(t->b, emit_fsel(t, unnorm,
-            LLVMBuildFDiv(t->b, vf, LLVMBuildUIToFP(t->b, h0, t->f32, ""), ""), vf, "v_norm"),
+      const bool has_v = v && tex->sampler_dim == GLSL_SAMPLER_DIM_2D;
+      if (t->tex_desc_mode) {
+         /* The descriptor's unnormalized bit is uniform: one plain branch
+          * around the divides instead of a float select per coordinate (a
+          * vx_split diamond each). */
+         LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+         LLVMBasicBlockRef bb_un = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_unnorm");
+         LLVMBasicBlockRef bb_um = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_unnorm_m");
+         LLVMValueRef vfo = has_v ? LLVMBuildBitCast(t->b, v, t->f32, "") : NULL;
+         LLVMBuildCondBr(t->b, tex_uni(t, unnorm), bb_un, bb_um);
+         LLVMBasicBlockRef bb_pre = LLVMGetInsertBlock(t->b);
+         LLVMPositionBuilderAtEnd(t->b, bb_un);
+         LLVMValueRef un = LLVMBuildFDiv(t->b, uf, LLVMBuildUIToFP(t->b, w0, t->f32, ""), "");
+         LLVMValueRef vn = has_v ? LLVMBuildFDiv(t->b, vfo,
+                                      LLVMBuildUIToFP(t->b, h0, t->f32, ""), "") : NULL;
+         LLVMBuildBr(t->b, bb_um);
+         LLVMPositionBuilderAtEnd(t->b, bb_um);
+         /* both phis first: a block's phis must lead it */
+         LLVMValueRef pu = LLVMBuildPhi(t->b, t->f32, "u_norm");
+         LLVMValueRef pv = has_v ? LLVMBuildPhi(t->b, t->f32, "v_norm") : NULL;
+         LLVMValueRef iu[2] = { uf, un };
+         LLVMBasicBlockRef ib[2] = { bb_pre, bb_un };
+         LLVMAddIncoming(pu, iu, ib, 2);
+         u = LLVMBuildBitCast(t->b, pu, t->i32, "");
+         if (has_v) {
+            LLVMValueRef iv[2] = { vfo, vn };
+            LLVMAddIncoming(pv, iv, ib, 2);
+            v = LLVMBuildBitCast(t->b, pv, t->i32, "");
+         }
+      } else {
+         u = LLVMBuildBitCast(t->b, emit_fsel(t, unnorm,
+            LLVMBuildFDiv(t->b, uf, LLVMBuildUIToFP(t->b, w0, t->f32, ""), ""), uf, "u_norm"),
             t->i32, "");
+         if (has_v) {
+            LLVMValueRef vf = LLVMBuildBitCast(t->b, v, t->f32, "");
+            v = LLVMBuildBitCast(t->b, emit_fsel(t, unnorm,
+               LLVMBuildFDiv(t->b, vf, LLVMBuildUIToFP(t->b, h0, t->f32, ""), ""), vf, "v_norm"),
+               t->i32, "");
+         }
       }
    }
    if (tex->op == nir_texop_query_levels) {
@@ -8434,6 +8721,10 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
       an_on = emit_tex_aniso(t, uf, vf, tex->op == nir_texop_txb ? bias_q8 : NULL,
                              &an_n, &an_du, &an_dv, &an_lod, &an_filter);
       use_sw = LLVMBuildOr(t->b, use_sw, an_on, "");
+   }
+   if (t->tex_desc_mode && !an_on && !tex_dest_is_int(tex)) {
+      emit_tex_sample_desc_f32(t, tex, use_sw, ux, vx, ux_hw, vx_hw, h_lod, h_filter);
+      return;
    }
    LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
    LLVMBasicBlockRef bb_sw = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_sw");
