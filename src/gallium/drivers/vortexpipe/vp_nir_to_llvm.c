@@ -4782,6 +4782,28 @@ emit_vx_gfx_get_after(struct vp_tr *t, unsigned slot, LLVMValueRef handle)
    return LLVMBuildCall2(t->b, fnty, ia, a, 1, "texw");
 }
 
+/* vx_tex as the toolchain's llvm.riscv.vx.tex intrinsic, which its LLVM
+ * schedules with the TEX latency (an inline asm counts as one cycle, so nothing
+ * fills the sample's shadow). Used when the LLVM vortexpipe runs on has the
+ * intrinsic: the device compiler comes from the same toolchain. An older
+ * toolchain keeps the inline asm, with the same encoding.
+ * VORTEXPIPE_TEX_INTRINSIC=0/1 forces either form (for testing a device
+ * compiler newer than the linked LLVM). */
+static bool
+vp_has_vx_tex_intrinsic(void)
+{
+   static int has = -1;
+   if (has < 0) {
+      const char *e = getenv("VORTEXPIPE_TEX_INTRINSIC");
+      if (e && (e[0] == '0' || e[0] == '1'))
+         has = e[0] == '1';
+      else
+         has = LLVMLookupIntrinsicID("llvm.riscv.vx.tex.i64", 21) != 0 &&
+               LLVMLookupIntrinsicID("llvm.riscv.vx.tex.i32", 21) != 0;
+   }
+   return has;
+}
+
 /* vx_tex: sample the op's TEX stage (custom-1 funct3=5, R4-type, the stage in
  * funct2). u/v ride rs1/rs2 and rs3 carries the level, the lane's tap and mip
  * mode, the layer and the gather fields; the packed A8R8G8B8 texel returns in rd. */
@@ -4799,6 +4821,28 @@ emit_tex_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef lod)
    const char *s = t->tex_desc_mode ? ".insn r4 43, 5, 2, $0, $1, $2, $3"
                                     : insn[t->tex_stage];
    const bool desc = t->tex_desc_mode;
+   if (vp_has_vx_tex_intrinsic()) {
+      /* llvm.riscv.vx.tex.<ixlen>(funct2, u, v, lod): the TEX unit reads the
+       * low 32 bits of each operand and returns the texel in them. */
+      const bool x64 = vp_xlen_is_64();
+      LLVMTypeRef ty = x64 ? t->i64 : t->i32;
+      const char *nm = x64 ? "llvm.riscv.vx.tex.i64" : "llvm.riscv.vx.tex.i32";
+      LLVMTypeRef at[4] = { ty, ty, ty, ty };
+      LLVMTypeRef fty = LLVMFunctionType(ty, at, 4, false);
+      LLVMValueRef fn = LLVMGetNamedFunction(t->mod, nm);
+      if (!fn)
+         fn = LLVMAddFunction(t->mod, nm, fty);
+      LLVMValueRef a[4] = {
+         LLVMConstInt(ty, desc ? VX_TEX_FUNCT2_DESC : t->tex_stage, false),
+         LLVMBuildSExtOrBitCast(t->b, u, ty, ""),
+         LLVMBuildSExtOrBitCast(t->b, v, ty, ""),
+         LLVMBuildSExtOrBitCast(t->b, lod, ty, ""),
+      };
+      LLVMValueRef c = LLVMBuildCall2(t->b, fty, fn, a, 4, "texel");
+      if (desc)
+         vp_convergent(t, c);
+      return x64 ? LLVMBuildTrunc(t->b, c, t->i32, "") : c;
+   }
    LLVMTypeRef args[3] = { t->i32, t->i32, t->i32 };
    LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 3, false);
    LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), "=r,r,r,r", 8,
