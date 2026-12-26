@@ -7813,6 +7813,54 @@ emit_tex_2d_ff_aniso(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
    emit_tex_unpack_f32(t, tex, texel);
 }
 
+/* Descriptor-mode texelFetch of a 2D, non-array view through the unit: the
+ * texel centre of integer (x, y) at integer level `lod` as a normalized Q9.23
+ * coordinate, (2x + 1) << (22 - log2(level width)), sampled with the lane's
+ * filter forced to point at that level. Wide formats and descriptors the unit
+ * does not read (NPOT, foreign formats: emit_tex_use_sw) keep the software
+ * fetch. Both arms fill the float scratch slot, which is returned. */
+static LLVMValueRef
+emit_tex_fetch_desc_f32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y, LLVMValueRef lod)
+{
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_sw = LLVMAppendBasicBlockInContext(t->ctx, fn, "txf_sw");
+   LLVMBasicBlockRef bb_hw = LLVMAppendBasicBlockInContext(t->ctx, fn, "txf_hw");
+   LLVMBasicBlockRef bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "txf_merge");
+   LLVMValueRef wide = LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, emit_tex_filter_word(t),
+      LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE, false), ""), zero, "txf_wide");
+   LLVMBuildCondBr(t->b, LLVMBuildOr(t->b, emit_tex_use_sw(t), wide, ""), bb_sw, bb_hw);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_sw);
+   LLVMValueRef out = emit_tex_fetch_f32(t, x, y, lod);
+   LLVMBuildBr(t->b, bb_mg);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_hw);
+   LLVMValueRef ol = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, logdim), false);
+   LLVMValueRef logdim = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &ol, 1, ""), "logdim");
+   LLVMValueRef m16 = LLVMConstInt(t->i32, 0xffff, false);
+   LLVMValueRef lw = LLVMBuildSub(t->b, LLVMBuildAnd(t->b, logdim, m16, ""), lod, "");
+   LLVMValueRef lh = LLVMBuildSub(t->b, LLVMBuildLShr(t->b, logdim,
+      LLVMConstInt(t->i32, 16, false), ""), lod, "");
+   lw = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, lw, zero, ""), zero, lw, "");
+   lh = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, lh, zero, ""), zero, lh, "");
+   LLVMValueRef c22 = LLVMConstInt(t->i32, 22, false), one = LLVMConstInt(t->i32, 1, false);
+   LLVMValueRef u = LLVMBuildShl(t->b, LLVMBuildOr(t->b, LLVMBuildShl(t->b, x, one, ""), one, ""),
+                                 LLVMBuildSub(t->b, c22, lw, ""), "txf_u");
+   LLVMValueRef v = LLVMBuildShl(t->b, LLVMBuildOr(t->b, LLVMBuildShl(t->b, y, one, ""), one, ""),
+                                 LLVMBuildSub(t->b, c22, lh, ""), "txf_v");
+   /* point filter at level `lod` (the lane's filter: tap 0, mip 0) */
+   LLVMValueRef op = LLVMBuildOr(t->b, LLVMBuildAnd(t->b, lod, LLVMConstInt(t->i32, 0xf, false), ""),
+      LLVMConstInt(t->i32, 1u << VX_TEX_ARG_LANE_FILTER, false), "txf_op");
+   /* the same scratch slot as the software arm's */
+   emit_tex_argb_to_f32_scratch(t, emit_tex_hw(t, u, v, op));
+   LLVMBuildBr(t->b, bb_mg);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_mg);
+   return out;
+}
+
 /* A NIR texture op on the op's TEX stage (t->tex_stage) and its descriptor
  * (t->fs_texstate). The implicit λ comes from the quad's coordinate gradients, an
  * explicit one from the op, and both take the sampler's bias and LOD clamp. The
@@ -8197,6 +8245,8 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
          emit_tex_unpack_i32(t, tex, emit_tex_fetch_i32(t, x, y, lod, layer));
       } else if (tex->is_array || fetch_3d) {
          emit_tex_unpack_f32(t, tex, emit_tex_fetch_array_f32(t, x, y, layer, lod));
+      } else if (t->tex_desc_mode && !t->sw_tex) {
+         emit_tex_unpack_f32(t, tex, emit_tex_fetch_desc_f32(t, x, y, lod));
       } else {
          emit_tex_unpack_f32(t, tex, emit_tex_fetch_f32(t, x, y, lod));
       }
@@ -8591,7 +8641,8 @@ emit_tex_handle_uniform(struct vp_tr *t, nir_tex_instr *tex)
 
 /* Descriptor-mode TEX (VX_ISA_EXT_TEX_DESC): which bindless ops of a non-fragment
  * stage go through emit_tex_desc. An explicit-LOD float sample (textureLod, and
- * textureGrad, which lavapipe lowers to it) of a 1D/2D, array or cube view,
+ * textureGrad, which lavapipe lowers to it) of a 1D/2D, array or cube view, a
+ * textureGather of a non-array view and a texelFetch of a 2D non-array view,
  * without a comparison, texel offset or residency code: the ops the stage path
  * samples on the unit with the LOD resolved in the shader. Everything else (and
  * a fragment shader, whose quads need the derivatives the per-handle loop would
@@ -8606,7 +8657,11 @@ emit_tex_desc_eligible(struct vp_tr *t, nir_tex_instr *tex)
    }
    if (!env || !vp_compile_tex_desc() || t->is_fs)
       return false;
-   if (tex->op != nir_texop_txl || tex->is_shadow || tex->is_sparse || tex->def.bit_size != 32)
+   const bool tg4 = tex->op == nir_texop_tg4 && !tex->is_array;
+   const bool txf = tex->op == nir_texop_txf && !tex->is_array &&
+                    tex->sampler_dim == GLSL_SAMPLER_DIM_2D;
+   if ((tex->op != nir_texop_txl && !tg4 && !txf) || tex->is_shadow || tex->is_sparse ||
+       tex->def.bit_size != 32)
       return false;
    if (nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
       return false;
