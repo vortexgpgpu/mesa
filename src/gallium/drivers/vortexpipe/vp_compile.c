@@ -520,6 +520,14 @@ vp_compile_zfhmin(void)
    return vp_zfhmin;
 }
 
+static unsigned vp_rv_regs = 32;
+
+void
+vp_compile_set_rv_regs(unsigned regs)
+{
+   vp_rv_regs = regs < 32 ? 32 : regs;
+}
+
 void
 vp_compile_set_int64_atomics(bool enable)
 {
@@ -681,10 +689,20 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
    const bool is64 = vp_xlen_is_64();
    const char *target  = is64 ? "riscv64-unknown-elf" : "riscv32-unknown-elf";
    const char *gnu_dir = is64 ? "riscv64-gnu-toolchain" : "riscv32-gnu-toolchain";
-   char march[48];
-   snprintf(march, sizeof march, "%s%s%s", is64 ? "rv64imafd" : "rv32imaf",
-            vp_zacas ? "_zacas" : "", vp_zfhmin ? "_zfhmin" : "");
-   const char *mabi    = is64 ? "lp64d"     : "ilp32f";
+   /* The FPU computes on the x registers: Zfinx (Zdinx on RV64), and the half
+    * conversions of VX_ISA_EXT_ZFHMIN are Zhinxmin. No f registers, so the
+    * ABI is ilp32 / lp64. */
+   char march[64];
+   snprintf(march, sizeof march, "%s%s%s%s", is64 ? "rv64ima" : "rv32ima",
+            vp_zacas ? "_zacas" : "", is64 ? "_zdinx" : "_zfinx",
+            vp_zfhmin ? "_zhinxmin" : "");
+   const char *mabi    = is64 ? "lp64"      : "ilp32";
+   /* Shaders use every register the device has, through the register windows;
+    * the image records the count and the loader refuses a device with fewer. */
+   char max_regs[48] = "";
+   if (vp_rv_regs > 32)
+      snprintf(max_regs, sizeof max_regs, "-mllvm -riscv-vortex-max-regs=%u ",
+               vp_rv_regs);
    const char *linker  = is64 ? "link64.ld" : "link32.ld";
    const char *libc    = is64 ? "libc64"    : "libc32";
    const char *libcrt  = is64 ? "libcrt64"  : "libcrt32";
@@ -702,15 +720,15 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
    /* Cache lookup. The key covers the IR and every input that shapes the
     * toolchain invocation; VP_CACHE_VERSION is bumped whenever the command
     * built below changes in a way the listed inputs do not capture. */
-   enum { VP_CACHE_VERSION = 4 };
+   enum { VP_CACHE_VERSION = 5 };
    char cache_path[640];
    bool cache_enabled = !getenv("VORTEXPIPE_NO_CACHE");
    cache_path[0] = '\0';
    if (cache_enabled) {
       char cfg[1024];
-      snprintf(cfg, sizeof cfg, "%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%llx|%d|%s|%s",
+      snprintf(cfg, sizeof cfg, "%d|%s|%s|%s|%s|%s|%s|%s|%u|%s|%s|%s|%llx|%d|%s|%s",
                VP_CACHE_VERSION, td, vh, bd, target, gnu_dir, march, mabi,
-               linker, libc, libcrt, startup_addr, (int)link,
+               vp_rv_regs, linker, libc, libcrt, startup_addr, (int)link,
                stage_src ? stage_src : "", defs ? defs : "");
       uint64_t key = vp_hash(0xcbf29ce484222325ull, cfg, strlen(cfg));
       /* The feature that dev_flags adds for a TFU device: alone it changes no
@@ -824,13 +842,14 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
       snprintf(dev_flags, sizeof dev_flags,
             "-Xclang -target-feature -Xclang +xvortex "
             "-Xclang -target-feature -Xclang +zicond "
-            "%s"
+            "%s%s"
             "-mllvm -disable-loop-idiom-all "
             "-mllvm -vortex-divergence-max-bbs=65536 "
             "-Wno-unused-command-line-argument -Wno-override-module "
             "-O3 -mcmodel=medany -fdata-sections -ffunction-sections "
             "-fstack-size-section",
-            vp_tfu ? "-Xclang -target-feature -Xclang +xvortextfu " : "");
+            vp_tfu ? "-Xclang -target-feature -Xclang +xvortextfu " : "",
+            max_regs);
       /* The typeless image helpers (gfx_image_abi.cpp) join the kernel's IR
        * rather than its link, so they inline: as calls, every texel access
        * pays the frame of a helper that decodes any format. They are compiled
@@ -888,6 +907,7 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
             "-Xclang -target-feature -Xclang +zicond "
             "-mllvm -disable-loop-idiom-all "
             "-mllvm -vortex-divergence-max-bbs=65536 "
+            "%s"
             "-Wno-unused-command-line-argument -Wno-override-module "
             "-O3 -mcmodel=medany -nostartfiles -nostdlib "
             "-fdata-sections -ffunction-sections -fuse-ld=lld "
@@ -903,6 +923,7 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
             td, gnu_dir, target,
             td, gnu_dir,
             march, mabi,
+            max_regs,
             p_obj, gfx_seg, stage_seg,
             vh, linker,
             startup_addr,

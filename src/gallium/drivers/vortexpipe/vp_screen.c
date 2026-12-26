@@ -2076,18 +2076,27 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vps->hw_max_block_size = (uint32_t)(nt * nw);
          vps->hw_isa_flags      = isa;
          /* Every kernel vortexpipe builds -- the shaders and the graphics front
-          * end alike -- is compiled for rv32imaf / rv64imafd: the toolchain
+          * end alike -- is compiled for rv32ima_zfinx / rv64ima_zdinx: the toolchain
           * emits AMOs and LR/SC for atomics, the front end's binning and its
           * descriptor allocator. A device configured without the A extension
           * cannot execute them: SimX stops at the first one, and the RTL
           * retires it as something else and renders wrong pixels without a
-          * word (vortexgpgpu/vortex#440). So no device is offered at all. */
-         if (!(isa & VX_ISA_STD_A)) {
-            mesa_loge("vortexpipe: the Vortex device has no RISC-V A extension "
-                      "(VX_CFG_EXT_A_ENABLE), which every vortexpipe kernel is "
+          * word (vortexgpgpu/vortex#440). So no device is offered at all. The
+          * same holds for a device without the FPU (Zfinx): every shader
+          * computes in float. */
+#ifdef VX_ISA_EXT_ZFINX
+         const bool has_zfinx = (isa & VX_ISA_EXT_ZFINX) != 0;
+#else
+         const bool has_zfinx = true;
+#endif
+         if (!(isa & VX_ISA_STD_A) || !has_zfinx) {
+            const char *ext = has_zfinx ? "A" : "Zfinx";
+            mesa_loge("vortexpipe: the Vortex device has no RISC-V %s extension "
+                      "(%s), which every vortexpipe kernel is "
                       "compiled to use (%s); refusing the device -- rebuild "
-                      "the hardware with the A extension enabled",
-                      vp_xlen_is_64() ? "rv64imafd" : "rv32imaf");
+                      "the hardware with the %s extension enabled",
+                      ext, has_zfinx ? "VX_CFG_EXT_A_ENABLE" : "VX_CFG_EXT_F_ENABLE",
+                      vp_xlen_is_64() ? "rv64ima_zdinx" : "rv32ima_zfinx", ext);
             vp_device_put(vps->dev);
             vps->dev = NULL;
             _mesa_hash_table_destroy(vps->dev_nir, NULL);
@@ -2181,6 +2190,14 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
          vp_compile_set_tfu(isa & VX_ISA_EXT_TFU, isa & VP_ISA_TFU_RCP_FAST,
                             isa & VP_ISA_TFU_RSQRT_FAST);
          vp_compile_set_zacas(zacas);
+         /* Shaders are compiled for the device's x registers per thread; a
+          * runtime that predates VX_CAPS_NUM_RV_REGS has 32. */
+         uint64_t rv_regs = 32;
+#ifdef VX_CAPS_NUM_RV_REGS
+         if (vx_device_query(vps->dev, VX_CAPS_NUM_RV_REGS, &rv_regs) != VX_SUCCESS)
+            rv_regs = 32;
+#endif
+         vp_compile_set_rv_regs((unsigned)rv_regs);
 #ifdef VX_ISA_EXT_ZFHMIN
          vp_compile_set_zfhmin((isa & VX_ISA_EXT_ZFHMIN) != 0);
 #endif

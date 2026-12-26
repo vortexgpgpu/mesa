@@ -78,6 +78,9 @@ void vp_compile_set_zacas(bool zacas);
  * it, so a half converts to and from f32 in one fcvt rather than an integer
  * sequence or a library call. Set once, when the screen opens the device. */
 void vp_compile_set_zfhmin(bool on);
+/* The device's x registers per thread (VX_CAPS_NUM_RV_REGS): shaders are
+ * compiled to use them all (-riscv-vortex-max-regs). 32 leaves the flag off. */
+void vp_compile_set_rv_regs(unsigned regs);
 bool vp_compile_zfhmin(void);
 /* The TEX unit decodes the extended formats (VX_ISA_EXT_TEX_FMT); without it no
  * shader emits the wide-format sampling arm. */
