@@ -74,6 +74,11 @@ bool vp_xlen_is_64(void);
  * toolchain expands after its divergence passes, which breaks it whenever more
  * than one lane runs it. Set once, when the screen opens the device. */
 void vp_compile_set_zacas(bool zacas);
+/* The device implements Zfhmin (VX_ISA_EXT_ZFHMIN): kernels then compile with
+ * it, so a half converts to and from f32 in one fcvt rather than an integer
+ * sequence or a library call. Set once, when the screen opens the device. */
+void vp_compile_set_zfhmin(bool on);
+bool vp_compile_zfhmin(void);
 /* The TEX unit decodes the extended formats (VX_ISA_EXT_TEX_FMT); without it no
  * shader emits the wide-format sampling arm. */
 void vp_compile_set_tex_fmt(bool on);

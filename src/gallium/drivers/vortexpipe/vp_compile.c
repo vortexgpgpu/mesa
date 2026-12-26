@@ -506,6 +506,20 @@ vp_compile_set_zacas(bool zacas)
    vp_zacas = zacas;
 }
 
+static bool vp_zfhmin;
+
+void
+vp_compile_set_zfhmin(bool on)
+{
+   vp_zfhmin = on;
+}
+
+bool
+vp_compile_zfhmin(void)
+{
+   return vp_zfhmin;
+}
+
 void
 vp_compile_set_int64_atomics(bool enable)
 {
@@ -667,8 +681,9 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
    const bool is64 = vp_xlen_is_64();
    const char *target  = is64 ? "riscv64-unknown-elf" : "riscv32-unknown-elf";
    const char *gnu_dir = is64 ? "riscv64-gnu-toolchain" : "riscv32-gnu-toolchain";
-   const char *march   = is64 ? (vp_zacas ? "rv64imafd_zacas" : "rv64imafd")
-                              : (vp_zacas ? "rv32imaf_zacas"  : "rv32imaf");
+   char march[48];
+   snprintf(march, sizeof march, "%s%s%s", is64 ? "rv64imafd" : "rv32imaf",
+            vp_zacas ? "_zacas" : "", vp_zfhmin ? "_zfhmin" : "");
    const char *mabi    = is64 ? "lp64d"     : "ilp32f";
    const char *linker  = is64 ? "link64.ld" : "link32.ld";
    const char *libc    = is64 ? "libc64"    : "libc32";
