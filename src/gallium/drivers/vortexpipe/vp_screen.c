@@ -2127,10 +2127,10 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 #endif
 #ifdef VX_ISA_EXT_TEX_DESC
          /* Descriptor-mode TEX uses the format extension's formats and layout;
-          * its handle is a 32-bit device address (the unit exists at XLEN=32
-          * only, where its misa bit is set). */
+          * its handle is an XLEN-bit device address (VX_CSR_TEX_DESC is XLEN
+          * bits wide). */
          vps->has_tex_desc = vps->has_tex_fmt && (isa & VX_ISA_EXT_TEX_DESC) != 0 &&
-                             !vp_xlen_is_64() && !getenv("VORTEXPIPE_NO_TEX_DESC");
+                             !getenv("VORTEXPIPE_NO_TEX_DESC");
 #else
          vps->has_tex_desc = false;
 #endif

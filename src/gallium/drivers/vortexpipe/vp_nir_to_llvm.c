@@ -8518,7 +8518,8 @@ emit_tex_desc_csrw(struct vp_tr *t, LLVMValueRef h)
 {
    char s[48];
    snprintf(s, sizeof s, "csrw %u, $0", (unsigned)VX_CSR_TEX_DESC);
-   LLVMTypeRef at[1] = { t->i32 };
+   /* VX_CSR_TEX_DESC is XLEN bits wide: the handle is a full device address */
+   LLVMTypeRef at[1] = { LLVMTypeOf(h) };
    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), at, 1, false);
    LLVMValueRef ia = LLVMGetInlineAsm(fty, s, strlen(s), "r", 1, true, false,
                                       LLVMInlineAsmDialectATT, false);
@@ -8548,7 +8549,7 @@ emit_tex_desc_take(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef h)
    LLVMValueRef saved_ts = t->fs_texstate;
    const bool saved_sw = t->sw_tex, saved_wide = t->tex_wide;
    const unsigned saved_stage = t->tex_stage;
-   t->fs_texstate = LLVMBuildIntToPtr(t->b, LLVMBuildZExt(t->b, h, t->i64, ""), t->ptr,
+   t->fs_texstate = LLVMBuildIntToPtr(t->b, LLVMBuildZExtOrBitCast(t->b, h, t->i64, ""), t->ptr,
                                       "desc_texstate");
    t->sw_tex = false;
    t->tex_wide = true;
@@ -8578,7 +8579,8 @@ emit_tex_desc(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef ts_addr)
    const unsigned nc = tex->def.num_components;
    LLVMTypeRef i1 = LLVMInt1TypeInContext(t->ctx);
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
-   LLVMValueRef h32 = LLVMBuildTrunc(t->b, ts_addr, t->i32, "desc_h");
+   /* the handle at XLEN bits: at XLEN 64 a descriptor's address needs 64 */
+   LLVMValueRef h = LLVMBuildIntCast2(t->b, ts_addr, t->iptr, false, "desc_h");
    /* Every op takes the loop, a dynamically uniform handle one trip: NIR's own
     * non-uniform lowering (nir_lower_non_uniform_access, which clears
     * texture_non_uniform) wraps the op in a readfirstlane loop whose body the
@@ -8600,7 +8602,7 @@ emit_tex_desc(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef ts_addr)
    }
    if (emit_tex_desc_bad_csrw()) {
       LLVMValueRef all = emit_ballot(t, LLVMConstInt(t->i32, 1, false));
-      emit_tex_desc_csrw(t, emit_shfl_idx(t, h32, emit_int_intrin(t, "cttz", all)));
+      emit_tex_desc_csrw(t, emit_shfl_idx(t, h, emit_int_intrin(t, "cttz", all)));
    }
    LLVMBasicBlockRef bb_pre = LLVMGetInsertBlock(t->b);
    LLVMBasicBlockRef bb_loop = LLVMAppendBasicBlockInContext(t->ctx, fn, "desc_loop");
@@ -8615,9 +8617,9 @@ emit_tex_desc(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef ts_addr)
    LLVMValueRef todo = emit_ballot(t, LLVMBuildZExt(t->b, LLVMBuildNot(t->b, done, ""),
                                                    t->i32, ""));
    LLVMValueRef low = emit_int_intrin(t, "cttz", todo);
-   LLVMValueRef h0 = emit_shfl_idx(t, h32, low);
+   LLVMValueRef h0 = emit_shfl_idx(t, h, low);
    LLVMValueRef take = LLVMBuildAnd(t->b, LLVMBuildNot(t->b, done, ""),
-                                    LLVMBuildICmp(t->b, LLVMIntEQ, h32, h0, ""), "desc_take");
+                                    LLVMBuildICmp(t->b, LLVMIntEQ, h, h0, ""), "desc_take");
    LLVMBuildCondBr(t->b, take, bb_take, bb_next);
 
    LLVMPositionBuilderAtEnd(t->b, bb_take);
