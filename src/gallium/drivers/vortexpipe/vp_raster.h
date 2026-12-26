@@ -648,6 +648,7 @@ bool vp_raster_texel_copy(vx_device_h dev, struct vp_raster_pool *pool,
  * in, and the VX_DCR_TEX_LAYOUT that reproduces a texture's pitches. */
 uint32_t vp_tex_fmt_class(uint32_t vx_format);
 void vp_tex_fmt_set_bptc(bool on);
+void vp_tex_fmt_set_unorm(bool on);
 bool vp_tex_fmt_layout(const struct vp_tex_params *tp, uint32_t levels, uint32_t bytes, bool block,
                        uint32_t *layout);
 
