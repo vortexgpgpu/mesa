@@ -113,6 +113,9 @@ struct vp_screen {
                             * formats in the canonical layout (in place). */
    bool     has_tex_desc;  /* VX_ISA_EXT_TEX_DESC: a vx_tex may name its texture
                             * by descriptor address (any stage, bindless). */
+   bool     has_tex_desc_cmp; /* VX_ISA_EXT_TEX_DESC_CMP: a vx_tex_cmp may name
+                            * the warp's descriptor too, which then carries the
+                            * compare function (descriptor-mode depth compare). */
    bool     has_zacas;     /* VX_ISA_EXT_ZACAS: compare-and-swap is one AMO. */
    bool     has_geom;      /* VX_ISA_EXT_GEOM: the rasterizer sets up a pass's
                             * primitives itself from its pipe_arg_t

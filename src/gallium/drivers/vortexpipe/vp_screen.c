@@ -2154,6 +2154,19 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 #else
          vps->has_tex_desc = false;
 #endif
+#ifdef VX_ISA_EXT_TEX_DESC_CMP
+         /* Descriptor-mode depth compare: vx_tex_cmp may name the warp's
+          * descriptor, whose filter word carries the compare function.
+          * VORTEXPIPE_TEX_T4=0 keeps such shadow samples off it (A/B runs). */
+         {
+            const char *t4 = getenv("VORTEXPIPE_TEX_T4");
+            vps->has_tex_desc_cmp = vps->has_tex_desc &&
+                                    (isa & VX_ISA_EXT_TEX_DESC_CMP) != 0 &&
+                                    !(t4 && t4[0] == '0');
+         }
+#else
+         vps->has_tex_desc_cmp = false;
+#endif
          uint64_t depth = 1;
          vps->hw_rtu_trace_depth =
             (vx_device_query(vps->dev, VX_CAPS_RTU_TRACE_DEPTH, &depth) == VX_SUCCESS && depth)
@@ -2204,6 +2217,7 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 #endif
          vp_compile_set_tex_fmt(vps->has_tex_fmt);
          vp_compile_set_tex_desc(vps->has_tex_desc);
+         vp_compile_set_tex_desc_cmp(vps->has_tex_desc_cmp);
          /* 64-bit integer atomics: the .D atomics, native on a 64-bit device and
           * register-pair atomics (AMO64) on a 32-bit one; compare-and-swap is
           * amocas.d either way. */

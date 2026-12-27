@@ -87,6 +87,10 @@ bool vp_compile_tex_fmt(void);
  * unit-readable descriptor go to the TEX unit by descriptor address. */
 void vp_compile_set_tex_desc(bool on);
 bool vp_compile_tex_desc(void);
+/* Descriptor-mode depth compare (VX_ISA_EXT_TEX_DESC_CMP): 2D shadow textureLod
+ * samples of such a descriptor take the unit's compare by descriptor too. */
+void vp_compile_set_tex_desc_cmp(bool on);
+bool vp_compile_tex_desc_cmp(void);
 
 /* The device has a TFU (`math`; vp_screen.c): shaders compile with xvortextfu
  * and take exp2, log2, pow, sin and cos from it. With `div`, its rcp keeps up

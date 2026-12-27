@@ -4895,7 +4895,10 @@ emit_tex_cmp_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef re
       ".insn r4 43, 1, 0, $0, $1, $2, $3",
       ".insn r4 43, 1, 1, $0, $1, $2, $3",
    };
-   const char *s = insn[t->tex_stage];
+   /* in descriptor mode, funct2 bit VX_TEX_FUNCT2_DESC names the warp's
+    * VX_CSR_TEX_DESC descriptor, as for vx_tex (emit_tex_hw). */
+   const bool desc = t->tex_desc_mode;
+   const char *s = desc ? ".insn r4 43, 1, 2, $0, $1, $2, $3" : insn[t->tex_stage];
    LLVMTypeRef args[3] = { t->i32, t->i32, t->i32 };
    LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 3, false);
    LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), "=r,r,r,r", 8,
@@ -4904,7 +4907,8 @@ emit_tex_cmp_hw(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef re
                                       LLVMInlineAsmDialectATT,
                                       /*CanThrow*/ false);
    LLVMValueRef a[3] = { u, v, ref };
-   return LLVMBuildCall2(t->b, fnty, ia, a, 3, "cmp");
+   LLVMValueRef c = LLVMBuildCall2(t->b, fnty, ia, a, 3, "cmp");
+   return desc ? vp_convergent(t, c) : c;
 }
 
 /* A shadow sample on the TEX unit, as tex_shadow_sw computes it: one compare at
@@ -7580,7 +7584,16 @@ emit_tex_shadow_use_sw(struct vp_tr *t, LLVMValueRef layer)
          ""), "depth_fmt");
    LLVMValueRef fits = LLVMBuildICmp(t->b, LLVMIntULT, layer,
       LLVMConstInt(t->i32, 1u << VX_TEX_CMP_LAYER_BITS, false), "layer_fits");
-   return LLVMBuildNot(t->b, LLVMBuildAnd(t->b, depth, fits, ""), "shadow_sw");
+   LLVMValueRef hw = LLVMBuildAnd(t->b, depth, fits, "");
+   if (t->tex_desc_mode) {
+      /* the unit reads only a descriptor the driver marked, which then
+       * carries the compare function (vp_texstate_desc_mark) */
+      hw = LLVMBuildAnd(t->b, hw, LLVMBuildICmp(t->b, LLVMIntNE,
+         LLVMBuildAnd(t->b, emit_tex_filter_word(t),
+                      LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_DESC, false), ""),
+         LLVMConstInt(t->i32, 0, false), ""), "hw_desc");
+   }
+   return LLVMBuildNot(t->b, hw, "shadow_sw");
 }
 
 /* Open a shadow op's choice of arm: branch on emit_tex_shadow_use_sw and leave
@@ -9377,6 +9390,11 @@ emit_tex_desc_eligible(struct vp_tr *t, nir_tex_instr *tex)
    }
    if (!env || !vp_compile_tex_desc() || t->is_fs)
       return false;
+   /* a 2D shadow textureLod, compared on the unit against the descriptor's
+    * compare function (VX_ISA_EXT_TEX_DESC_CMP: a vx_tex_cmp naming the warp's
+    * VX_CSR_TEX_DESC, the function in the filter word, vp_texstate_desc_mark) */
+   const bool shadow = tex->is_shadow && vp_compile_tex_desc_cmp() && tex->op == nir_texop_txl &&
+                       !tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_2D;
    const bool tg4 = tex->op == nir_texop_tg4 && !tex->is_array;
    const bool txf = tex->op == nir_texop_txf && !tex->is_array &&
                     tex->sampler_dim == GLSL_SAMPLER_DIM_2D;
@@ -9384,13 +9402,13 @@ emit_tex_desc_eligible(struct vp_tr *t, nir_tex_instr *tex)
     * footprint takes the anisotropic route (emit_tex_2d_ff_aniso) */
    const bool txd = tex->op == nir_texop_txd && !tex->is_array &&
                     tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE;
-   if ((tex->op != nir_texop_txl && !tg4 && !txf && !txd) || tex->is_shadow || tex->is_sparse ||
+   if ((tex->op != nir_texop_txl && !tg4 && !txf && !txd) || (tex->is_shadow && !shadow) || tex->is_sparse ||
        tex->def.bit_size != 32)
       return false;
    if (nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
       return false;
    if (nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
-       nir_tex_instr_src_index(tex, nir_tex_src_comparator) >= 0)
+       (nir_tex_instr_src_index(tex, nir_tex_src_comparator) >= 0 && !shadow))
       return false;
    switch (tex->sampler_dim) {
    case GLSL_SAMPLER_DIM_1D:

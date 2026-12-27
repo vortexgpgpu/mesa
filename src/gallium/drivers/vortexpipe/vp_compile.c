@@ -468,6 +468,24 @@ vp_compile_tex_desc(void)
    return vp_tex_desc;
 }
 
+/* Descriptor-mode depth compare (VX_ISA_EXT_TEX_DESC_CMP): a 2D shadow
+ * textureLod of a non-fragment stage samples in descriptor mode too, a
+ * vx_tex_cmp naming the warp's descriptor (vp_nir_to_llvm.c
+ * emit_tex_desc_eligible). */
+static bool vp_tex_desc_cmp;
+
+void
+vp_compile_set_tex_desc_cmp(bool on)
+{
+   vp_tex_desc_cmp = on;
+}
+
+bool
+vp_compile_tex_desc_cmp(void)
+{
+   return vp_tex_desc_cmp;
+}
+
 static bool vp_tfu;
 static bool vp_tfu_div;
 static bool vp_tfu_rsq;
