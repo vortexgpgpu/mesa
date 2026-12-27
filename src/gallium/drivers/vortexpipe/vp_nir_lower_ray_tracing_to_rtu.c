@@ -44,6 +44,7 @@
 #include "nir_builder.h"
 #include "util/hash_table.h"
 #include "util/set.h"
+#include "util/u_dynarray.h"
 
 /* The RTU window slot numbers and wait status codes are ABI, owned by
  * VX_types.toml and generated into VX_types.h. */
@@ -113,6 +114,11 @@ struct rq_ctx {
    bool lazy;
    void *mem;
    struct hash_table *queries;   /* nir_variable * -> struct rq_state * */
+   /* The same states in the order the queries were found. Code emitted once
+    * per query walks this, never the table: the table's order is that of
+    * the variables' heap addresses, which differ from run to run, and the
+    * shader built from it with them. */
+   struct util_dynarray states;  /* struct rq_state * */
    unsigned committed_used;
    /* candidate values read, as candidates or by a later confirm */
    unsigned candidate_used;
@@ -187,6 +193,7 @@ rq_state_create(struct rq_ctx *c, nir_variable *query)
    s->c_inst     = rq_var_create(c, len, u, n, "c_inst");
    s->c_custom   = rq_var_create(c, len, u, n, "c_custom");
    _mesa_hash_table_insert(c->queries, query, s);
+   util_dynarray_append(&c->states, struct rq_state *, s);
 }
 
 static nir_def *
@@ -878,8 +885,8 @@ static void
 drain_at_end(nir_builder *b, struct rq_ctx *c, nir_function_impl *impl)
 {
    b->cursor = nir_after_impl(impl);
-   hash_table_foreach(c->queries, entry) {
-      struct rq_state *s = entry->data;
+   util_dynarray_foreach(&c->states, struct rq_state *, sp) {
+      struct rq_state *s = *sp;
       unsigned len = s->status.array_length;
       for (unsigned i = 0; i < len; i++)
          drain(b, c, nir_imm_int(b, i), s);
@@ -1669,6 +1676,7 @@ vp_nir_lower_ray_tracing_to_rtu(nir_shader *shader, bool lazy)
    /* a confirm commits the candidate's values the committed record holds */
    c.candidate_used = record_values_used(impl, false) | c.committed_used;
    c.queries = _mesa_pointer_hash_table_create(c.mem);
+   util_dynarray_init(&c.states, c.mem);
 
    nir_foreach_variable_in_list(var, &shader->variables) {
       if (var->data.ray_query)
@@ -1718,8 +1726,8 @@ vp_nir_lower_ray_tracing_to_rtu(nir_shader *shader, bool lazy)
 
    /* No query owns a trace until it is initialized. */
    nir_builder b = nir_builder_at(nir_before_impl(impl));
-   hash_table_foreach(c.queries, entry) {
-      struct rq_state *s = entry->data;
+   util_dynarray_foreach(&c.states, struct rq_state *, sp) {
+      struct rq_state *s = *sp;
       for (unsigned i = 0; i < s->status.array_length; i++)
          rq_store(&b, nir_imm_int(&b, i), &s->status, nir_imm_int(&b, VX_RT_STS_DONE_MISS));
    }
