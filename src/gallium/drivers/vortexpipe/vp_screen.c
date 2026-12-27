@@ -1532,6 +1532,20 @@ vp_nir_call_cycle(struct nir_shader *nir)
    return cycle;
 }
 
+/* llvmpipe's finalize, on the form llvmpipe runs. lavapipe keeps textureGrad
+ * (txd) for a vortexpipe screen (lvp_shader_lower), but llvmpipe's
+ * descriptor-indexed sample functions take no gradients (lp_bld_jit_sample
+ * passes none): a txd would sample at the quad-derivative LOD. Lower it to
+ * txl here, as lavapipe does for plain llvmpipe; the device copy, taken
+ * before, keeps the txd. */
+static char *
+vp_lp_finalize(struct vp_screen *vps, struct pipe_screen *screen, struct nir_shader *nir)
+{
+   const nir_lower_tex_options txd = { .lower_txd = true };
+   NIR_PASS(_, nir, nir_lower_tex, &txd);
+   return vps->lp_finalize_nir(screen, nir);
+}
+
 /* NIR finalize hook. lavapipe leaves Vulkan ray queries intact in the stages
  * of driver_ray_query_stages (RTU present); lower them here for the device.
  * llvmpipe never runs this form of such a shader: it gets the shader state's
@@ -1558,7 +1572,7 @@ vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
                                  (void *)(uintptr_t)VP_CPU_RECURSION);
          simple_mtx_unlock(&vps->dev_nir_lock);
       }
-      return vps->lp_finalize_nir(screen, nir);
+      return vp_lp_finalize(vps, screen, nir);
    }
    if (exec_list_length(&nir->functions) > 1) {
       /* nir_inline_functions with driver_functions set only inlines functions
@@ -1647,7 +1661,7 @@ vp_finalize_nir(struct pipe_screen *screen, struct nir_shader *nir)
       vp_nir_lower_fdiv_to_tfu(dev);
    }
 
-   char *err = vps->lp_finalize_nir(screen, nir);
+   char *err = vp_lp_finalize(vps, screen, nir);
 
    if (dev) {
       simple_mtx_lock(&vps->dev_nir_lock);
@@ -1676,7 +1690,7 @@ void
 vp_screen_finalize_fallback(struct pipe_screen *screen, struct nir_shader *nir)
 {
    struct vp_screen *vps = vp_reg_get(screen);
-   free(vps->lp_finalize_nir(screen, nir));
+   free(vp_lp_finalize(vps, screen, nir));
 }
 
 bool

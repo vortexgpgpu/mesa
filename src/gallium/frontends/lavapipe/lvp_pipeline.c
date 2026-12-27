@@ -464,14 +464,29 @@ lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_pipelin
 
    /* Lower texture OPs llvmpipe supports to reduce the amount of sample
     * functions that need to be pre-compiled.
+    *
+    * vortexpipe samples textureGrad itself (1D/2D, not arrayed, shadow or
+    * min-LOD clamped): it takes the footprint of the explicit gradients,
+    * anisotropic when the sampler asks for it (lambda = log2(rho_max / N),
+    * N probes), which the generic txd -> txl lowering (an isotropic
+    * lambda = log2(rho_max)) cannot. Detected by device-name prefix, as in
+    * lvp_device.c.
     */
+   const char *scr_name = pdevice->pscreen->get_name ?
+      pdevice->pscreen->get_name(pdevice->pscreen) : NULL;
+   const bool keep_txd = scr_name && !strncmp(scr_name, "vortexpipe", 10);
    const nir_lower_tex_options tex_options = {
       /* lower_tg4_offsets can introduce new sparse residency intrinsics
        * which is why we have to lower everything before calling
        * lvp_nir_lower_sparse_residency.
        */
       .lower_tg4_offsets = true,
-      .lower_txd = true,
+      .lower_txd = !keep_txd,
+      .lower_txd_cube_map = true,
+      .lower_txd_3d = true,
+      .lower_txd_array = true,
+      .lower_txd_shadow = true,
+      .lower_txd_clamp = true,
    };
    NIR_PASS(_, nir, nir_lower_tex, &tex_options);
 

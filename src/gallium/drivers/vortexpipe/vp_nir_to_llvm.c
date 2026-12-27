@@ -345,6 +345,12 @@ struct vp_tr {
    /* nir_divergence_analysis ran on this shader, so nir_src_is_divergent is
     * meaningful (the uniform-handle descriptor path relies on it) */
    bool           divergence_valid;
+   /* textureGrad (txd), which lavapipe keeps for vortexpipe: the explicit
+    * gradients of the op being emitted, normalized units, [x/y][u/v]. The
+    * footprint (lambda, anisotropy) is computed from them as from quad
+    * derivatives. */
+   bool           tex_has_grad;
+   LLVMValueRef   tex_grad[2][2];
    /* The channels of the sample being emitted the shader reads (bit c), for
     * emit_tex_hw_f32 to skip a wide format's B,A op nobody reads; 0xf when
     * unknown. */
@@ -6542,9 +6548,14 @@ emit_tex_lambda_coords(struct vp_tr *t, unsigned n, LLVMValueRef c[3], LLVMValue
    for (unsigned dir = 0; dir < 2; dir++) {
       len2[dir] = LLVMConstReal(t->f32, 0.0);
       for (unsigned k = 0; k < n; k++) {
-         LLVMValueRef nb = LLVMBuildBitCast(t->b,
-            emit_shfl(t, 6, LLVMBuildBitCast(t->b, c[k], t->i32, ""), bc[dir]), t->f32, "");
-         LLVMValueRef d = LLVMBuildFMul(t->b, LLVMBuildFSub(t->b, nb, c[k], ""), dims[k], "");
+         /* textureGrad: the op's own gradient (n <= 2 for the 1D/2D txd kept) */
+         LLVMValueRef dd = (t->tex_has_grad && k < 2) ? t->tex_grad[dir][k] : NULL;
+         if (!dd) {
+            LLVMValueRef nb = LLVMBuildBitCast(t->b,
+               emit_shfl(t, 6, LLVMBuildBitCast(t->b, c[k], t->i32, ""), bc[dir]), t->f32, "");
+            dd = LLVMBuildFSub(t->b, nb, c[k], "");
+         }
+         LLVMValueRef d = LLVMBuildFMul(t->b, dd, dims[k], "");
          len2[dir] = LLVMBuildFAdd(t->b, len2[dir], LLVMBuildFMul(t->b, d, d, ""), "");
       }
    }
@@ -6649,12 +6660,18 @@ emit_tex_aniso(struct vp_tr *t, LLVMValueRef uf, LLVMValueRef vf, LLVMValueRef b
    };
    LLVMValueRef du[2], dv[2], len2[2];
    for (unsigned dir = 0; dir < 2; dir++) {
-      LLVMValueRef nu = LLVMBuildBitCast(t->b,
-         emit_shfl(t, 6, LLVMBuildBitCast(t->b, uf, t->i32, ""), bc[dir]), t->f32, "");
-      LLVMValueRef nv = LLVMBuildBitCast(t->b,
-         emit_shfl(t, 6, LLVMBuildBitCast(t->b, vf, t->i32, ""), bc[dir]), t->f32, "");
-      du[dir] = LLVMBuildFSub(t->b, nu, uf, "");
-      dv[dir] = LLVMBuildFSub(t->b, nv, vf, "");
+      if (t->tex_has_grad) {
+         /* textureGrad: the op's explicit gradients */
+         du[dir] = t->tex_grad[dir][0];
+         dv[dir] = t->tex_grad[dir][1];
+      } else {
+         LLVMValueRef nu = LLVMBuildBitCast(t->b,
+            emit_shfl(t, 6, LLVMBuildBitCast(t->b, uf, t->i32, ""), bc[dir]), t->f32, "");
+         LLVMValueRef nv = LLVMBuildBitCast(t->b,
+            emit_shfl(t, 6, LLVMBuildBitCast(t->b, vf, t->i32, ""), bc[dir]), t->f32, "");
+         du[dir] = LLVMBuildFSub(t->b, nu, uf, "");
+         dv[dir] = LLVMBuildFSub(t->b, nv, vf, "");
+      }
       LLVMValueRef tu = LLVMBuildFMul(t->b, du[dir], wf, "");
       LLVMValueRef tv = LLVMBuildFMul(t->b, dv[dir], hf, "");
       len2[dir] = LLVMBuildFAdd(t->b, LLVMBuildFMul(t->b, tu, tu, ""),
@@ -8147,7 +8164,7 @@ emit_tex_resolve_lod_for(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa
       return;
    }
    LLVMValueRef lam_q = LLVMConstInt(t->i32, 0, false);
-   if (t->derivs) {
+   if (t->derivs || (t->tex_has_grad && tex->op == nir_texop_txd)) {
       lam_q = LLVMBuildFPToSI(t->b, LLVMBuildFMul(t->b, emit_tex_implicit_lambda(t, tex, coord_ssa),
          LLVMConstReal(t->f32, (double)(1u << VX_TEX_LOD_FRAC_BITS)), ""), t->i32, "lambda_q");
       if (tex->op == nir_texop_txb && bias_q8) {
@@ -8508,6 +8525,16 @@ emit_tex_fetch_desc_f32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y, LLVMVal
  * explicit one from the op, and both take the sampler's bias and LOD clamp. The
  * result is four 32-bit lanes; a shadow op returns a single depth-compare float
  * (emit_tex_shadow). */
+/* An op whose level comes from a footprint: an implicit-LOD sample with quad
+ * derivatives, or a textureGrad with its own gradients. Such an op may take an
+ * anisotropic footprint (N probes at the level of Pmax / N). */
+static bool
+vp_tex_footprint_op(const struct vp_tr *t, const nir_tex_instr *tex)
+{
+   return (t->derivs && (tex->op == nir_texop_tex || tex->op == nir_texop_txb)) ||
+          (t->tex_has_grad && tex->op == nir_texop_txd);
+}
+
 static void
 emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
 {
@@ -8523,6 +8550,7 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
    LLVMValueRef off_x = NULL, off_y = NULL, off_z = NULL, cmp = NULL, ms_index = NULL;
    t->tex_off_bits = NULL;
    t->cur_tex = tex;
+   t->tex_has_grad = false;
    unsigned coord_ssa = 0;
    for (unsigned i = 0; i < tex->num_srcs; i++) {
       if (tex->src[i].src_type == nir_tex_src_coord) {
@@ -8543,6 +8571,16 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
          cmp = ssa_get(t, tex->src[i].src.ssa->index, 0);
       } else if (tex->src[i].src_type == nir_tex_src_ms_index) {
          ms_index = ssa_get(t, tex->src[i].src.ssa->index, 0);
+      } else if (tex->op == nir_texop_txd &&
+                 (tex->src[i].src_type == nir_tex_src_ddx ||
+                  tex->src[i].src_type == nir_tex_src_ddy)) {
+         const unsigned dir = tex->src[i].src_type == nir_tex_src_ddy;
+         const unsigned nc = nir_src_num_components(tex->src[i].src);
+         for (unsigned k = 0; k < 2; k++)
+            t->tex_grad[dir][k] = k < nc
+               ? LLVMBuildBitCast(t->b, ssa_get(t, tex->src[i].src.ssa->index, k), t->f32, "grad")
+               : LLVMConstReal(t->f32, 0.0);
+         t->tex_has_grad = true;
       }
    }
    /* An unnormalized-coordinate sampler (1D/2D, not arrayed) takes texel
@@ -8985,7 +9023,8 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
    /* Accept auto-LOD (tex) and explicit-LOD/bias (txl/txb) sampling. Ray-tracing
     * and compute shaders emit txl since they have no implicit derivatives. */
    if (tex->op != nir_texop_tex && tex->op != nir_texop_txl &&
-       tex->op != nir_texop_txb) {
+       tex->op != nir_texop_txb &&
+       !(tex->op == nir_texop_txd && t->tex_has_grad)) {
       mesa_logw("vortexpipe: vp_nir_to_llvm: unsupported texture op %d", tex->op);
       VP_FAIL(t);
       return;
@@ -9047,7 +9086,7 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
        * (a non-mipmapped sampler falls out as magnified -> base level). An
        * anisotropic sampler walks its footprint in software (the sw route's
        * gfx_tex_sample_aniso_f32), as on a TEX device. */
-      if (t->derivs && (tex->op == nir_texop_tex || tex->op == nir_texop_txb)) {
+      if (vp_tex_footprint_op(t, tex)) {
          LLVMValueRef an_n, an_du, an_dv, an_lod, an_filter;
          LLVMValueRef an_on = emit_tex_aniso(t, uf, vf, tex->op == nir_texop_txb ? bias_q8 : NULL,
                                              &an_n, &an_du, &an_dv, &an_lod, &an_filter);
@@ -9091,7 +9130,7 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
    /* An implicit-LOD 2D sample without a texel offset may walk an anisotropic
     * footprint on the TEX unit (VORTEXPIPE_TEX_ANISO, emit_tex_2d_ff_aniso). */
    const enum vp_aniso_mode amode =
-      (t->derivs && !t->tex_off_bits && (tex->op == nir_texop_tex || tex->op == nir_texop_txb))
+      (!t->tex_off_bits && vp_tex_footprint_op(t, tex))
       ? vp_aniso_mode() : VP_ANISO_SW;
    if (amode != VP_ANISO_SW) {
       emit_tex_2d_ff_aniso(t, tex, coord_ssa, amode, uf, vf, ux, vx, ux_hw, vx_hw, lod_bits,
@@ -9107,7 +9146,7 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
    /* An anisotropic sampler walks its footprint in software; it is a descriptor
     * property, so the branch below stays uniform. */
    LLVMValueRef an_on = NULL, an_n = NULL, an_du = NULL, an_dv = NULL, an_lod = NULL, an_filter = NULL;
-   if (t->derivs && (tex->op == nir_texop_tex || tex->op == nir_texop_txb)) {
+   if (vp_tex_footprint_op(t, tex)) {
       an_on = emit_tex_aniso(t, uf, vf, tex->op == nir_texop_txb ? bias_q8 : NULL,
                              &an_n, &an_du, &an_dv, &an_lod, &an_filter);
       use_sw = LLVMBuildOr(t->b, use_sw, an_on, "");
@@ -9341,7 +9380,11 @@ emit_tex_desc_eligible(struct vp_tr *t, nir_tex_instr *tex)
    const bool tg4 = tex->op == nir_texop_tg4 && !tex->is_array;
    const bool txf = tex->op == nir_texop_txf && !tex->is_array &&
                     tex->sampler_dim == GLSL_SAMPLER_DIM_2D;
-   if ((tex->op != nir_texop_txl && !tg4 && !txf) || tex->is_shadow || tex->is_sparse ||
+   /* textureGrad kept by lavapipe (1D/2D, not arrayed or shadow): its
+    * footprint takes the anisotropic route (emit_tex_2d_ff_aniso) */
+   const bool txd = tex->op == nir_texop_txd && !tex->is_array &&
+                    tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE;
+   if ((tex->op != nir_texop_txl && !tg4 && !txf && !txd) || tex->is_shadow || tex->is_sparse ||
        tex->def.bit_size != 32)
       return false;
    if (nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
@@ -9593,7 +9636,7 @@ emit_tex(struct vp_tr *t, nir_tex_instr *tex)
    if (!handle ||
        (!t->derivs &&
         tex->op != nir_texop_txl && tex->op != nir_texop_txf &&
-        tex->op != nir_texop_txf_ms &&
+        tex->op != nir_texop_txf_ms && tex->op != nir_texop_txd &&
         tex->op != nir_texop_txs && tex->op != nir_texop_tg4 &&
         tex->op != nir_texop_query_levels && tex->op != nir_texop_texture_samples)) {
       mesa_logw("vortexpipe: vp_nir_to_llvm: texture op %d in a stage without "
