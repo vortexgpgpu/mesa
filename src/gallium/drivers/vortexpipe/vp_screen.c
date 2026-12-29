@@ -2098,19 +2098,26 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
           * retires it as something else and renders wrong pixels without a
           * word (vortexgpgpu/vortex#440). So no device is offered at all. The
           * same holds for a device without the FPU (Zfinx): every shader
-          * computes in float. */
+          * computes in float, and on RV64 for one without Zdinx (D), which
+          * rv64ima_zdinx kernels use for every double. A vortex2.h without
+          * the Zfinx bit belongs to an F/D device, whose f registers these
+          * kernels never use: that device is refused too. */
 #ifdef VX_ISA_EXT_ZFINX
          const bool has_zfinx = (isa & VX_ISA_EXT_ZFINX) != 0;
+         const bool has_zdinx = !vp_xlen_is_64() || (isa & VX_ISA_EXT_ZDINX) != 0;
 #else
-         const bool has_zfinx = true;
+         const bool has_zfinx = false;
+         const bool has_zdinx = false;
 #endif
-         if (!(isa & VX_ISA_STD_A) || !has_zfinx) {
-            const char *ext = has_zfinx ? "A" : "Zfinx";
+         if (!(isa & VX_ISA_STD_A) || !has_zfinx || !has_zdinx) {
+            const char *ext = !has_zfinx ? "Zfinx" : !has_zdinx ? "Zdinx" : "A";
+            const char *cfg = !has_zfinx ? "VX_CFG_EXT_F_ENABLE"
+                            : !has_zdinx ? "VX_CFG_EXT_D_ENABLE" : "VX_CFG_EXT_A_ENABLE";
             mesa_loge("vortexpipe: the Vortex device has no RISC-V %s extension "
                       "(%s), which every vortexpipe kernel is "
                       "compiled to use (%s); refusing the device -- rebuild "
                       "the hardware with the %s extension enabled",
-                      ext, has_zfinx ? "VX_CFG_EXT_A_ENABLE" : "VX_CFG_EXT_F_ENABLE",
+                      ext, cfg,
                       vp_xlen_is_64() ? "rv64ima_zdinx" : "rv32ima_zfinx", ext);
             vp_device_put(vps->dev);
             vps->dev = NULL;
