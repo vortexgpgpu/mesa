@@ -39,7 +39,17 @@
 #else
 #define VP_ISA_TFU_RSQRT_FAST 0
 #endif
-#include "VX_types.h"            /* VX_TEX_LOD_MAX */
+/* The TEX unit's optional decoders (T14), a caps query rather than a misa bit:
+ * misa ext bits 27 and 28 are Zfinx and Zdinx. The values are the Vortex
+ * runtime's; a build against a vortex2.h from before the query still asks, and
+ * a runtime that does not know it refuses it, which reads as no decoder. */
+#ifndef VX_CAPS_TEX_FEATURES
+#define VX_CAPS_TEX_FEATURES 0x1B
+#endif
+#ifndef VX_TEX_FEATURE_FMT_UNORM
+#define VX_TEX_FEATURE_FMT_UNORM (1ull << 0)   /* RGB10A2 and RGBA16 unorm */
+#endif
+#include "VX_types.h"           /* VX_TEX_LOD_MAX */
 #include "vp_nir_to_llvm.h"      /* struct vp_vs_layout */
 #include "gfx_fs_desc_abi.h"     /* GFX_OM_MAX_RT */
 #include "gallivm/lp_bld_jit_types.h" /* struct lp_jit_texture */

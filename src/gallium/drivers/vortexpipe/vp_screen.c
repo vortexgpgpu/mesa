@@ -2151,9 +2151,15 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 #ifdef VX_ISA_EXT_TEX_BPTC
          vp_tex_fmt_set_bptc((isa & VX_ISA_EXT_TEX_BPTC) != 0 || getenv("VORTEXPIPE_IGNORE_TEX_BPTC"));
 #endif
-#ifdef VX_ISA_EXT_TEX_UNORM
-         vp_tex_fmt_set_unorm((isa & VX_ISA_EXT_TEX_UNORM) != 0 || getenv("VORTEXPIPE_IGNORE_TEX_UNORM"));
-#endif
+         {
+            /* RGB10A2 / RGBA16 unorm on the unit: VX_CAPS_TEX_FEATURES, which
+             * a device or runtime without the decoder reads as 0 or refuses. */
+            uint64_t tex_features = 0;
+            if (vx_device_query(vps->dev, VX_CAPS_TEX_FEATURES, &tex_features) != VX_SUCCESS)
+               tex_features = 0;
+            vp_tex_fmt_set_unorm((tex_features & VX_TEX_FEATURE_FMT_UNORM) != 0 ||
+                                 getenv("VORTEXPIPE_IGNORE_TEX_UNORM"));
+         }
 #ifdef VX_ISA_EXT_TEX_DESC
          /* Descriptor-mode TEX uses the format extension's formats and layout;
           * its handle is an XLEN-bit device address (VX_CSR_TEX_DESC is XLEN

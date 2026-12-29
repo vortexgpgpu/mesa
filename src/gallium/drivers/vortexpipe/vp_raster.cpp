@@ -152,7 +152,8 @@ vp_tex_fmt_set_bptc(bool on)
 
 static bool vp_tex_unorm = false;
 
-/* Whether the unit decodes RGB10A2 and RGBA16 unorm (VX_ISA_EXT_TEX_UNORM);
+/* Whether the unit decodes RGB10A2 and RGBA16 unorm (VX_CAPS_TEX_FEATURES bit
+ * VX_TEX_FEATURE_FMT_UNORM);
  * without it those formats have no class and sample in software. */
 extern "C" void
 vp_tex_fmt_set_unorm(bool on)
