@@ -766,6 +766,40 @@ vp_convergent(struct vp_tr *t, LLVMValueRef call)
    return call;
 }
 
+/* A conditional branch whose taken arm (`cold`) is rare: branch_weights 1 to
+ * 2000 let the register allocator place the spills and reloads around the
+ * cold arm's calls inside that arm, not on the hot path. */
+static LLVMValueRef
+emit_cold_branch(struct vp_tr *t, LLVMValueRef c, LLVMBasicBlockRef cold, LLVMBasicBlockRef hot)
+{
+   LLVMValueRef br = LLVMBuildCondBr(t->b, c, cold, hot);
+   LLVMMetadataRef md[3] = {
+      LLVMMDStringInContext2(t->ctx, "branch_weights", 14),
+      LLVMValueAsMetadata(LLVMConstInt(t->i32, 1, false)),
+      LLVMValueAsMetadata(LLVMConstInt(t->i32, 2000, false)),
+   };
+   LLVMSetMetadata(br, LLVMGetMDKindIDInContext(t->ctx, "prof", 4),
+                   LLVMMetadataAsValue(t->ctx, LLVMMDNodeInContext2(t->ctx, md, 3)));
+   return br;
+}
+
+/* vx vote.any (custom-0, funct3=1, funct7=1): rd = 1 when the predicate is set
+ * in any ACTIVE lane (the warp's thread mask; an inactive lane does not vote),
+ * whatever the warp size -- unlike a ballot, whose bits stop at XLEN. */
+static LLVMValueRef
+emit_vote_any(struct vp_tr *t, LLVMValueRef pred_i32)
+{
+   char s[48];
+   int n = snprintf(s, sizeof s, ".insn r %u, 1, 1, $0, $1, x0", VP_RISCV_CUSTOM0);
+   LLVMTypeRef args[1] = { t->i32 };
+   LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 1, false);
+   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, (size_t)n, "=r,r", 4,
+                                      /*HasSideEffects*/ true, false,
+                                      LLVMInlineAsmDialectATT, false);
+   LLVMValueRef a[1] = { pred_i32 };
+   return vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 1, "vote_any"));
+}
+
 /* vx ballot (custom-0, funct3=3, funct7=1): rd = per-lane predicate reduced to
  * a warp bitmask (bit i = lane i's predicate). Side-effecting so the optimizer
  * cannot hoist it across the divergent control flow whose mask it reports. */
@@ -8486,9 +8520,14 @@ emit_tex_sample_desc_f32(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef use_s
 /* Descriptor-mode texelFetch of a 2D, non-array view through the unit: the
  * texel centre of integer (x, y) at integer level `lod` as a normalized Q9.23
  * coordinate, (2x + 1) << (22 - log2(level width)), sampled with the lane's
- * filter forced to point at that level. Wide formats and descriptors the unit
- * does not read (NPOT, foreign formats: emit_tex_use_sw) keep the software
- * fetch. Both arms fill the float scratch slot, which is returned. */
+ * filter forced to point at that level. The software fetch keeps what that
+ * cannot express: wide formats and descriptors the unit does not read
+ * (emit_tex_use_sw); an NPOT view, whose texel centres are no shift of the
+ * level's log2 size (a uniform test: the descriptor's integer width or height
+ * is not the power of two its logdim names); and a warp with any lane fetching
+ * outside the view -- past the level's last row or column, at a negative
+ * coordinate (unsigned compare) or past the last level -- which robust image
+ * access reads as zero where the unit would wrap. */
 static LLVMValueRef
 emit_tex_fetch_desc_f32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y, LLVMValueRef lod)
 {
@@ -8499,7 +8538,58 @@ emit_tex_fetch_desc_f32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y, LLVMVal
    LLVMBasicBlockRef bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "txf_merge");
    LLVMValueRef wide = LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, emit_tex_filter_word(t),
       LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE, false), ""), zero, "txf_wide");
-   LLVMBuildCondBr(t->b, LLVMBuildOr(t->b, emit_tex_use_sw(t), wide, ""), bb_sw, bb_hw);
+   LLVMValueRef ow = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, width), false);
+   LLVMValueRef oh = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, height), false);
+   LLVMValueRef on = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, levels), false);
+   LLVMValueRef od = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, logdim), false);
+   /* NPOT: the integer mip-0 size is not the power of two of logdim (which
+    * rounds up, vp_log2u); a 0 size names a POT view by logdim alone */
+   LLVMValueRef ld = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &od, 1, ""), "logdim0");
+   LLVMValueRef one = LLVMConstInt(t->i32, 1, false), c15 = LLVMConstInt(t->i32, 15, false);
+   LLVMValueRef p2w = LLVMBuildShl(t->b, one,
+      LLVMBuildAnd(t->b, ld, LLVMConstInt(t->i32, 0xffff, false), ""), "");
+   LLVMValueRef p2h = LLVMBuildShl(t->b, one,
+      LLVMBuildLShr(t->b, ld, LLVMConstInt(t->i32, 16, false), ""), "");
+   LLVMValueRef w0 = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &ow, 1, ""), "w0");
+   LLVMValueRef h0 = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &oh, 1, ""), "h0");
+   LLVMValueRef npot = LLVMBuildOr(t->b,
+      LLVMBuildAnd(t->b, LLVMBuildICmp(t->b, LLVMIntNE, w0, zero, ""),
+                   LLVMBuildICmp(t->b, LLVMIntNE, w0, p2w, ""), ""),
+      LLVMBuildAnd(t->b, LLVMBuildICmp(t->b, LLVMIntNE, h0, zero, ""),
+                   LLVMBuildICmp(t->b, LLVMIntNE, h0, p2h, ""), ""), "txf_npot");
+   /* the level's size from the mip-0 log2 size; a level past 15 is outside
+    * every view (VX_TEX_LOD_MAX) and is caught by the level test */
+   LLVMValueRef lc = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntULT, lod, c15, ""), lod, c15, "");
+   LLVMValueRef wl = LLVMBuildLShr(t->b, p2w, lc, "");
+   LLVMValueRef hl = LLVMBuildLShr(t->b, p2h, lc, "");
+   LLVMValueRef nlev = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &on, 1, ""), "levels");
+   /* x >= max(1, wl) is x >= wl except at wl = 0, where only x = 0 is inside */
+   LLVMValueRef oob = LLVMBuildOr(t->b,
+      LLVMBuildOr(t->b,
+         LLVMBuildICmp(t->b, LLVMIntUGT, x, LLVMBuildSub(t->b,
+            LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, wl, zero, ""), one, wl, ""), one, ""), ""),
+         LLVMBuildICmp(t->b, LLVMIntUGT, y, LLVMBuildSub(t->b,
+            LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, hl, zero, ""), one, hl, ""), one, ""), ""),
+         ""),
+      LLVMBuildICmp(t->b, LLVMIntUGE, lod, nlev, ""), "txf_oob");
+   /* A warp with any active lane outside the view takes the software fetch
+    * whole (it fetches the inside lanes too): vote.any counts the active lanes
+    * only, so an inactive lane's stale coordinates move nothing, and the warp
+    * never diverges here. The branch takes no tex_uni hint all the same: the
+    * split/join the divergence pass then puts around it measured 2.5 % fewer
+    * texbench op=fetch cycles than the hinted plain branch (115,971 against
+    * 118,848). The software arm is cold (emit_cold_branch): without that weight
+    * the register allocator saves the values live across its calls on the hot
+    * path too, and op=fetch ran +86 % cycles on stack spills. */
+   LLVMValueRef any_oob = LLVMBuildICmp(t->b, LLVMIntNE,
+      emit_vote_any(t, LLVMBuildZExt(t->b, oob, t->i32, "")), zero, "txf_any_oob");
+   LLVMValueRef sw = LLVMBuildOr(t->b, LLVMBuildOr(t->b, emit_tex_use_sw(t), wide, ""),
+                                 LLVMBuildOr(t->b, npot, any_oob, ""), "txf_sw");
+   emit_cold_branch(t, sw, bb_sw, bb_hw);
 
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
    LLVMValueRef out = emit_tex_fetch_f32(t, x, y, lod);
@@ -8515,7 +8605,7 @@ emit_tex_fetch_desc_f32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y, LLVMVal
       LLVMConstInt(t->i32, 16, false), ""), lod, "");
    lw = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, lw, zero, ""), zero, lw, "");
    lh = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, lh, zero, ""), zero, lh, "");
-   LLVMValueRef c22 = LLVMConstInt(t->i32, 22, false), one = LLVMConstInt(t->i32, 1, false);
+   LLVMValueRef c22 = LLVMConstInt(t->i32, 22, false);
    LLVMValueRef u = LLVMBuildShl(t->b, LLVMBuildOr(t->b, LLVMBuildShl(t->b, x, one, ""), one, ""),
                                  LLVMBuildSub(t->b, c22, lw, ""), "txf_u");
    LLVMValueRef v = LLVMBuildShl(t->b, LLVMBuildOr(t->b, LLVMBuildShl(t->b, y, one, ""), one, ""),
