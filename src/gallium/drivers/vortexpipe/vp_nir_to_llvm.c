@@ -6064,14 +6064,17 @@ emit_vx_rt_get(struct vp_tr *t, unsigned slot, LLVMValueRef status)
    return LLVMBuildCall2(t->b, fnty, ia, a, 1, "rtget");
 }
 
-/* vx_rt_trace: rd = handle <- trace(rs1 = lane-packed config; f0..f7 = ray).
+/* vx_rt_trace: rd = handle <- trace(rs1 = lane-packed config; a0..a7 = ray).
  * config = wgather(0, scene, 0, flags|cull): lane1=scene, lane2=payload(0),
  * lane3=flags|cull (the RTU reads rs1 lanes 1/2/3). The config register is XLEN
  * wide, so the scene address reaches the RTU whole on rv64. The eight ray floats
- * are bound to f0..f7 — read by HW convention, like the tensor unit's fragment
- * window; the encoding itself only names rd/rs1, so the window operands ride
- * the operand list unreferenced. SSA values are i32 bit-patterns, so the ray
- * geometry is bitcast to float to land in the FP registers. */
+ * are bound to a0..a7 (x10..x17; Zfinx has no f registers) — read by HW
+ * convention, like the tensor unit's fragment window; the encoding itself only
+ * names rd/rs1, so the window operands ride the operand list unreferenced. The
+ * RTU reads each as the 32-bit pattern of the float (the low word on rv64), and
+ * SSA values are i32 bit-patterns already. The handle is early-clobber: its
+ * beat writes it before the later beats read the ray, so it must not land in
+ * a0..a7 (vx_raytrace.h). */
 static LLVMValueRef
 emit_vx_rt_wtrace(struct vp_tr *t, LLVMValueRef scene, LLVMValueRef flags_cull,
                   LLVMValueRef ray[8])
@@ -6084,10 +6087,10 @@ emit_vx_rt_wtrace(struct vp_tr *t, LLVMValueRef scene, LLVMValueRef flags_cull,
    const char *s = ".insn r 43, 7, 0, $0, $1, x0";
    /* cfg is read straight from the gather register: a copy elsewhere would be
     * written on active lanes only, leaving the packed lanes the RTU reads stale. */
-   const char *c = "=r,{x31},{f0},{f1},{f2},{f3},{f4},{f5},{f6},{f7}";
+   const char *c = "=&r,{x31},{x10},{x11},{x12},{x13},{x14},{x15},{x16},{x17}";
    LLVMTypeRef args[9];
    args[0] = t->iptr;                             /* cfg (rs1) */
-   for (int i = 0; i < 8; i++) args[1 + i] = t->f32;  /* f0..f7 */
+   for (int i = 0; i < 8; i++) args[1 + i] = t->i32;  /* a0..a7 */
    LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 9, false);
    LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), c, strlen(c),
                                       /*HasSideEffects*/ true, false,
@@ -6095,7 +6098,7 @@ emit_vx_rt_wtrace(struct vp_tr *t, LLVMValueRef scene, LLVMValueRef flags_cull,
    LLVMValueRef a[9];
    a[0] = cfg;
    for (int i = 0; i < 8; i++)
-      a[1 + i] = LLVMBuildBitCast(t->b, ray[i], t->f32, "");
+      a[1 + i] = LLVMBuildBitCast(t->b, ray[i], t->i32, "");
    return vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 9, "rttrace"));
 }
 
@@ -6108,11 +6111,11 @@ emit_vx_rt_wtrace_pl(struct vp_tr *t, LLVMValueRef scene, LLVMValueRef flags_cul
                      LLVMValueRef ray[8])
 {
    const char *s = ".insn r4 43, 7, 2, $0, x0, $1, $2";
-   const char *c = "=r,r,r,{f0},{f1},{f2},{f3},{f4},{f5},{f6},{f7}";
+   const char *c = "=&r,r,r,{x10},{x11},{x12},{x13},{x14},{x15},{x16},{x17}";
    LLVMTypeRef args[10];
    args[0] = t->iptr;                             /* flags|cull (rs2) */
    args[1] = t->iptr;                             /* scene (rs3) */
-   for (int i = 0; i < 8; i++) args[2 + i] = t->f32;  /* f0..f7 */
+   for (int i = 0; i < 8; i++) args[2 + i] = t->i32;  /* a0..a7 */
    LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 10, false);
    LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), c, strlen(c),
                                       /*HasSideEffects*/ true, false,
@@ -6121,7 +6124,7 @@ emit_vx_rt_wtrace_pl(struct vp_tr *t, LLVMValueRef scene, LLVMValueRef flags_cul
    a[0] = LLVMBuildIntCast2(t->b, flags_cull, t->iptr, false, "");
    a[1] = LLVMBuildIntCast2(t->b, scene, t->iptr, false, "");
    for (int i = 0; i < 8; i++)
-      a[2 + i] = LLVMBuildBitCast(t->b, ray[i], t->f32, "");
+      a[2 + i] = LLVMBuildBitCast(t->b, ray[i], t->i32, "");
    return vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 10, "rttrace_pl"));
 }
 
@@ -6164,15 +6167,15 @@ emit_vx_rt_continue(struct vp_tr *t, LLVMValueRef action, LLVMValueRef tval,
                     LLVMValueRef attr)
 {
    const char *s = ".insn r4 43, 6, 0, x0, $0, $1, $2";
-   LLVMTypeRef args[3] = { t->i32, t->f32, t->i32 };
+   LLVMTypeRef args[3] = { t->i32, t->i32, t->i32 };
    LLVMTypeRef fnty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), args, 3, false);
-   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), "r,f,r", 5,
+   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), "r,r,r", 5,
                                       /*HasSideEffects*/ true, false,
                                       LLVMInlineAsmDialectATT, false);
-   /* The hit window is read as untyped 32-bit words, so a distance arrives as
-    * an integer-shaped value and has to be reinterpreted for the FP operand. */
-   if (LLVMTypeOf(tval) != t->f32)
-      tval = LLVMBuildBitCast(t->b, tval, t->f32, "rtcont_t");
+   /* The FP operand is an x register under Zfinx and the RTU reads the
+    * float's 32-bit pattern, so a distance passes as its bits. */
+   if (LLVMTypeOf(tval) != t->i32)
+      tval = LLVMBuildBitCast(t->b, tval, t->i32, "rtcont_t");
    LLVMValueRef a[3] = { action, tval, attr };
    vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 3, ""));
 }

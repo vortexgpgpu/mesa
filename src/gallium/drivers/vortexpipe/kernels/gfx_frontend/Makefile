@@ -10,8 +10,11 @@
 #   VORTEX_HOME    Vortex source tree   (sw/kernel/{scripts,include})
 #   VORTEX_BUILD   Vortex build tree    (sw/kernel/libvortex2.a); default $(VORTEX_HOME)/build
 #   VORTEX_TOOLDIR llvm-vortex + GNU toolchain + libc/libcrt
-# XLEN selects the target ISA (32 -> rv32imaf/ilp32f, 64 -> rv64imafd/lp64d);
-# the driver embeds one image per XLEN and loads the device-matched one.
+# XLEN selects the target ISA (32 -> rv32ima_zfinx/ilp32, 64 -> rv64ima_zdinx/lp64:
+# Vortex's FPU computes on the x registers); the driver embeds one image per
+# XLEN and loads the device-matched one. The image is built without
+# -riscv-vortex-max-regs, so it stays in x0-x31 and runs on every register
+# count a device has.
 
 XLEN          ?= 32
 VORTEX_HOME   ?= $(HOME)/dev/vortex_v3/prism_v3
@@ -25,11 +28,11 @@ OUTDIR        ?= .
 TARGET   := riscv$(XLEN)-unknown-elf
 GNU_DIR  := riscv$(XLEN)-gnu-toolchain
 ifeq ($(XLEN),64)
-MARCH    := rv64imafd
-MABI     := lp64d
+MARCH    := rv64ima_zdinx
+MABI     := lp64
 else
-MARCH    := rv32imaf
-MABI     := ilp32f
+MARCH    := rv32ima_zfinx
+MABI     := ilp32
 endif
 LINKER   := link$(XLEN).ld
 LIBC     := libc$(XLEN)
