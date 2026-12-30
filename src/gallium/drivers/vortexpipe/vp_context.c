@@ -4819,11 +4819,12 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
       bool aligned = (src_dev & 15u) == 0;
       for (uint32_t l = 0; aligned && l <= last; l++)
          aligned = (src.mip_off[l] & 15u) == 0;
-      /* A sampler every sample of which takes the software sampler anyway --
-       * seamless linear cube filtering, anisotropy under VORTEXPIPE_TEX_ANISO=sw
-       * -- reads an 8-bit format faster from the A8R8G8B8 pack (the 8-bit
-       * software path) than in place (the float path), so a narrow format keeps
-       * the pack there. In the composed anisotropic modes (a, a_lazy, the
+      /* A sampler whose samples take the software sampler always --
+       * anisotropy under VORTEXPIPE_TEX_ANISO=sw -- or often -- seamless
+       * linear cube filtering, for every warp with a footprint across a face
+       * edge -- reads an 8-bit format faster from the A8R8G8B8 pack (the 8-bit
+       * software path) than in place (the float path), and the TEX unit reads
+       * the pack as well, so a narrow format keeps the pack there. In the composed anisotropic modes (a, a_lazy, the
        * default) the TEX unit samples the footprint, so anisotropy alone keeps
        * no pack. A border
        * wrap stays on the unit (it substitutes the border colour itself). A
