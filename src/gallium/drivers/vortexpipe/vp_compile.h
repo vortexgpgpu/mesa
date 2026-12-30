@@ -99,11 +99,13 @@ void vp_compile_set_rv_regs(unsigned regs);
  * the device does not report it. */
 void vp_compile_set_reg_file(unsigned threads, unsigned rows, unsigned parts,
                              unsigned align);
-/* Launch bounds: the registers a kernel of `block_threads`-thread workgroups is
- * compiled for. The device's count when the workgroup's warps all fit the
- * register file at it (else the launch is refused, VX_ERR_OUT_OF_RESOURCES),
- * else the largest count -riscv-vortex-max-regs takes at which they do; the
- * device's count when none does, or for 0 threads (not known at compile time). */
+/* Launch bounds: the registers to compile a kernel of `block_threads`-thread
+ * workgroups for. A launch whose workgroup's warps do not all fit the register
+ * file is refused (VX_ERR_OUT_OF_RESOURCES), so the count is:
+ *  - the device's, when they fit at it;
+ *  - else the largest count -riscv-vortex-max-regs takes at which they fit;
+ *  - else the device's (no count fits), as also for 0 threads (the size is not
+ *    known at compile time). */
 unsigned vp_compile_regs_for_block(unsigned block_threads);
 /* The TEX unit decodes the extended formats (VX_ISA_EXT_TEX_FMT); without it no
  * shader emits the wide-format sampling arm. */
