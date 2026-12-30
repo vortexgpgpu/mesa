@@ -61,6 +61,18 @@ bool vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
                            unsigned link, const char *stage_src, const char *defs,
                            void **out_blob, size_t *out_size);
 
+/* vp_compile_vxbin_linked for a kernel launched as CTAs of `block_threads`
+ * threads -- a compute or ray-tracing workgroup, a task or mesh workgroup:
+ * compiled for vp_compile_regs_for_block of them, so the launch fits the
+ * register file. */
+bool vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
+                            unsigned link, const char *stage_src, unsigned block_threads,
+                            void **out_blob, size_t *out_size);
+
+/* The x registers per thread a .vxbin's code names (its VXREGS trailer), which
+ * the loader runs it with; 32 for an image without the trailer. */
+unsigned vp_vxbin_regs_named(const void *blob, size_t size);
+
 void vp_free_blob(void *blob);
 
 /* True when $MESA_VORTEX_XLEN selects rv64 (otherwise rv32). Single
@@ -82,6 +94,17 @@ bool vp_compile_zfhmin(void);
 /* The device's x registers per thread (VX_CAPS_NUM_RV_REGS): shaders are
  * compiled to use them all (-riscv-vortex-max-regs). 32 leaves the flag off. */
 void vp_compile_set_rv_regs(unsigned regs);
+/* The register file a core places a kernel's warps in: threads per warp
+ * (VX_CAPS_NUM_THREADS), and VX_CAPS_REG_FILE_ROWS / _PARTS / _ALIGN; 0 where
+ * the device does not report it. */
+void vp_compile_set_reg_file(unsigned threads, unsigned rows, unsigned parts,
+                             unsigned align);
+/* Launch bounds: the registers a kernel of `block_threads`-thread workgroups is
+ * compiled for. The device's count when the workgroup's warps all fit at it
+ * (the CTA dispatcher's rule, the runtime's vx::gpr_fit_warps), else the largest
+ * count -riscv-vortex-max-regs takes at which they do, 32 at the least. 0
+ * threads (not known at compile time) means the device's count. */
+unsigned vp_compile_regs_for_block(unsigned block_threads);
 /* The TEX unit decodes the extended formats (VX_ISA_EXT_TEX_FMT); without it no
  * shader emits the wide-format sampling arm. */
 void vp_compile_set_tex_fmt(bool on);

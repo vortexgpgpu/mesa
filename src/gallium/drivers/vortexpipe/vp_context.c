@@ -240,10 +240,19 @@ vp_create_compute_state(struct pipe_context *pipe,
       cso->wg_pack          = !cso->rt_launch && vp_nir_wg_packable(cs_nir);
       if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24, 0,
                          cso->rt_launch, 0)) {
-         if (vp_compile_vxbin(ir, VP_STARTUP_FS, vp_nir_uses_sw_abi(cs_nir),
-                              &cso->vxbin, &cso->vxbin_size))
-            vp_dbg("vortexpipe: compiled shader -> %zu-byte .vxbin",
-                      cso->vxbin_size);
+         /* Launch bounds: a workgroup's warps must fit the register file
+          * together, so a large one compiles for fewer registers. A packed
+          * dispatch (wg_pack) runs single-invocation workgroups, one warp a
+          * CTA; a variable size is not known here. */
+         const unsigned wg_threads = si->workgroup_size_variable ? 0u :
+            (unsigned)si->workgroup_size[0] * si->workgroup_size[1] *
+            si->workgroup_size[2];
+         if (vp_compile_vxbin_block(ir, VP_STARTUP_FS,
+                                    vp_nir_uses_sw_abi(cs_nir) ? VP_LINK_GFX_SW : 0u, NULL,
+                                    wg_threads, &cso->vxbin, &cso->vxbin_size))
+            vp_dbg("vortexpipe: compiled shader %s (%u threads) -> %zu-byte .vxbin, "
+                   "%u registers", si->name ? si->name : "(unnamed)", wg_threads,
+                   cso->vxbin_size, vp_vxbin_regs_named(cso->vxbin, cso->vxbin_size));
          else
             /* The toolchain ran but failed — hard error (broken install,
              * clang/link error, vxbin.py error). Programs run on llvmpipe
@@ -1657,16 +1666,20 @@ vp_create_mesh_stage(struct pipe_context *pipe, const struct pipe_shader_state *
       cso->tex_handle_blobs = vp_nir_tex_handle_blobs(dev_nir);
       char *ir = NULL;
       if (vp_nir_to_llvm_mesh(dev_nir, &ir, &cso->ms_info)) {
-         cso->ms_ok = vp_compile_vxbin_linked(ir, task ? VP_STARTUP_GS : VP_STARTUP_VS,
-                                              vp_nir_uses_sw_abi(dev_nir) ? VP_LINK_GFX_SW : 0u,
-                                              task ? "gfx_task_k.cpp" : "gfx_mesh_k.cpp",
-                                              &cso->vxbin, &cso->vxbin_size);
+         /* A workgroup runs as one CTA of its invocations (vp_raster's
+          * ms_arg / ts_arg block): launch bounds as for compute. */
+         cso->ms_ok = vp_compile_vxbin_block(ir, task ? VP_STARTUP_GS : VP_STARTUP_VS,
+                                             vp_nir_uses_sw_abi(dev_nir) ? VP_LINK_GFX_SW : 0u,
+                                             task ? "gfx_task_k.cpp" : "gfx_mesh_k.cpp",
+                                             cso->ms_info.invocations,
+                                             &cso->vxbin, &cso->vxbin_size);
          if (!cso->ms_ok)
             mesa_loge("vortexpipe: %s shader .vxbin compile failed; its draws run on llvmpipe",
                       task ? "task" : "mesh");
          else
-            vp_dbg("vortexpipe: compiled %s shader -> %zu bytes (%u invocations, %s)",
+            vp_dbg("vortexpipe: compiled %s shader -> %zu bytes (%u invocations, %u registers, %s)",
                    task ? "task" : "mesh", cso->vxbin_size, cso->ms_info.invocations,
+                   vp_vxbin_regs_named(cso->vxbin, cso->vxbin_size),
                    task ? (cso->ms_info.fanout_fixed ? "static grid" : "dynamic grid")
                         : (cso->ms_info.static_prims >= 0 ? "static count" : "dynamic count"));
       } else {
