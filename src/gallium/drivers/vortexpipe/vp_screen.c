@@ -2240,6 +2240,18 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
             rv_regs = 32;
 #endif
          vp_compile_set_rv_regs((unsigned)rv_regs);
+         /* The register file the dispatcher fits a CTA's warps in; a runtime
+          * that predates the queries, or a device that does not report it,
+          * leaves every kernel at rv_regs. */
+         uint64_t rf_rows = 0, rf_parts = 0, rf_align = 0;
+#ifdef VX_CAPS_REG_FILE_ALIGN
+         if (vx_device_query(vps->dev, VX_CAPS_REG_FILE_ROWS, &rf_rows) != VX_SUCCESS ||
+             vx_device_query(vps->dev, VX_CAPS_REG_FILE_PARTS, &rf_parts) != VX_SUCCESS ||
+             vx_device_query(vps->dev, VX_CAPS_REG_FILE_ALIGN, &rf_align) != VX_SUCCESS)
+            rf_rows = rf_parts = rf_align = 0;
+#endif
+         vp_compile_set_reg_file((unsigned)nt, (unsigned)rf_rows, (unsigned)rf_parts,
+                                 (unsigned)rf_align);
 #ifdef VX_ISA_EXT_ZFHMIN
          vp_compile_set_zfhmin((isa & VX_ISA_EXT_ZFHMIN) != 0);
 #endif

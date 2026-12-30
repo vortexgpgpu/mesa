@@ -39,6 +39,7 @@
 
 #include "vp_private.h"   /* vp_dbg */
 #include "util/log.h"
+#include "util/u_math.h"  /* util_logbase2 */
 
 #ifndef VP_VORTEX_HOME
 #define VP_VORTEX_HOME ""
@@ -546,6 +547,52 @@ vp_compile_set_rv_regs(unsigned regs)
    vp_rv_regs = regs < 32 ? 32 : regs;
 }
 
+/* The register file the CTA dispatcher places a kernel's warps in; 0 where
+ * the device does not report it. */
+static unsigned vp_rf_threads, vp_rf_rows, vp_rf_parts, vp_rf_align;
+
+void
+vp_compile_set_reg_file(unsigned threads, unsigned rows, unsigned parts,
+                        unsigned align)
+{
+   vp_rf_threads = threads;
+   vp_rf_rows = rows;
+   vp_rf_parts = parts;
+   vp_rf_align = align < 4 ? 4 : align;
+}
+
+/* The CTA dispatcher's rule: a warp of a kernel of `regs` registers, rounded up
+ * to the alignment, takes that many rows of one of the partitions, and warps go
+ * round-robin across them; a CTA whose warps do not all fit is refused
+ * (VX_ERR_OUT_OF_RESOURCES). Mirrors: sw/runtime/common/occupancy.h */
+static bool
+vp_regs_fit(unsigned regs, unsigned warps)
+{
+   const unsigned r = (regs + vp_rf_align - 1) / vp_rf_align * vp_rf_align;
+   return (uint64_t)(vp_rf_rows / r) * vp_rf_parts >= warps;
+}
+
+unsigned
+vp_compile_regs_for_block(unsigned block_threads)
+{
+   if (!block_threads || !vp_rf_threads || !vp_rf_rows || !vp_rf_parts ||
+       vp_rv_regs <= 32)
+      return vp_rv_regs;
+   const unsigned warps = (block_threads + vp_rf_threads - 1) / vp_rf_threads;
+   if (vp_regs_fit(vp_rv_regs, warps))
+      return vp_rv_regs;
+   /* The largest count below the device's whose warps all fit, from the
+    * counts the pinned toolchain's -riscv-vortex-max-regs takes: 32, 64, 128
+    * and 256 (to widen when the toolchain takes finer counts). When not even
+    * 32 fits, the launch refuses the workgroup whatever the count: keep the
+    * device's, and its compile and cache entry. */
+   for (unsigned p = 1u << util_logbase2(vp_rv_regs - 1); p >= 32; p /= 2) {
+      if (vp_regs_fit(p, warps))
+         return p;
+   }
+   return vp_rv_regs;
+}
+
 void
 vp_compile_set_int64_atomics(bool enable)
 {
@@ -688,10 +735,51 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
                                 out_blob, out_size);
 }
 
+static bool
+vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
+                      unsigned link, const char *stage_src, const char *defs,
+                      unsigned regs, void **out_blob, size_t *out_size);
+
 bool
 vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
                       unsigned link, const char *stage_src, const char *defs,
                       void **out_blob, size_t *out_size)
+{
+   return vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, defs,
+                                vp_rv_regs, out_blob, out_size);
+}
+
+unsigned
+vp_vxbin_regs_named(const void *blob, size_t size)
+{
+   /* The VXREGS trailer, 20 bytes last in the image: [named : u32]
+    * [built_for : u32][version : u32]['VXREGS\0\0']. Without it the image names
+    * x0-x31. */
+   const uint8_t *p = blob;
+   if (!p || size < 20 || memcmp(p + size - 8, "VXREGS\0\0", 8) != 0)
+      return 32;
+   return (unsigned)vp_rd(p + size - 20, 4);
+}
+
+bool
+vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
+                       unsigned link, const char *stage_src, unsigned block_threads,
+                       void **out_blob, size_t *out_size)
+{
+   const unsigned regs = vp_compile_regs_for_block(block_threads);
+   if (regs != vp_rv_regs)
+      vp_dbg("vortexpipe: %u-thread workgroup: compiled for %u registers, not %u, "
+             "so its warps fit the register file", block_threads, regs, vp_rv_regs);
+   return vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, NULL,
+                                regs, out_blob, out_size);
+}
+
+/* `regs`: the x registers per thread the kernel is compiled for, at most the
+ * device's (-riscv-vortex-max-regs). */
+static bool
+vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
+                      unsigned link, const char *stage_src, const char *defs,
+                      unsigned regs, void **out_blob, size_t *out_size)
 {
    *out_blob = NULL;
    *out_size = 0;
@@ -715,12 +803,12 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
             vp_zacas ? "_zacas" : "", is64 ? "_zdinx" : "_zfinx",
             vp_zfhmin ? "_zhinxmin" : "");
    const char *mabi    = is64 ? "lp64"      : "ilp32";
-   /* Shaders use every register the device has, through the register windows;
-    * the image records the count and the loader refuses a device with fewer. */
+   /* Shaders use `regs` registers through the register windows; the image
+    * records the count and the loader refuses a device with fewer. */
    char max_regs[48] = "";
-   if (vp_rv_regs > 32)
+   if (regs > 32)
       snprintf(max_regs, sizeof max_regs, "-mllvm -riscv-vortex-max-regs=%u ",
-               vp_rv_regs);
+               regs);
    const char *linker  = is64 ? "link64.ld" : "link32.ld";
    const char *libc    = is64 ? "libc64"    : "libc32";
    const char *libcrt  = is64 ? "libcrt64"  : "libcrt32";
@@ -746,7 +834,7 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
       char cfg[1024];
       snprintf(cfg, sizeof cfg, "%d|%s|%s|%s|%s|%s|%s|%s|%u|%s|%s|%s|%llx|%d|%s|%s",
                VP_CACHE_VERSION, td, vh, bd, target, gnu_dir, march, mabi,
-               vp_rv_regs, linker, libc, libcrt, startup_addr, (int)link,
+               regs, linker, libc, libcrt, startup_addr, (int)link,
                stage_src ? stage_src : "", defs ? defs : "");
       uint64_t key = vp_hash(0xcbf29ce484222325ull, cfg, strlen(cfg));
       /* The feature that dev_flags adds for a TFU device: alone it changes no
