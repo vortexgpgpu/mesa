@@ -2100,15 +2100,13 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
           * same holds for a device without the FPU (Zfinx): every shader
           * computes in float, and on RV64 for one without Zdinx (D), which
           * rv64ima_zdinx kernels use for every double. A vortex2.h without
-          * the Zfinx bit belongs to an F/D device, whose f registers these
-          * kernels never use: that device is refused too. */
-#ifdef VX_ISA_EXT_ZFINX
+          * the Zfinx bit is from a Vortex with f registers, which these
+          * kernels never use: the build stops there. */
+#ifndef VX_ISA_EXT_ZFINX
+#error "vortexpipe needs a Zfinx Vortex: this vortex2.h has no VX_ISA_EXT_ZFINX"
+#endif
          const bool has_zfinx = (isa & VX_ISA_EXT_ZFINX) != 0;
          const bool has_zdinx = !vp_xlen_is_64() || (isa & VX_ISA_EXT_ZDINX) != 0;
-#else
-         const bool has_zfinx = false;
-         const bool has_zdinx = false;
-#endif
          if (!(isa & VX_ISA_STD_A) || !has_zfinx || !has_zdinx) {
             const char *ext = !has_zfinx ? "Zfinx" : !has_zdinx ? "Zdinx" : "A";
             const char *cfg = !has_zfinx ? "VX_CFG_EXT_F_ENABLE"
@@ -2147,7 +2145,7 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
 #endif
          /* VORTEXPIPE_IGNORE_TEX_FMT / _TEX_BPTC / _TEX_UNORM: negative controls
           * for the capability gates (CI) -- take the extension as present
-          * whatever misa says, so a device without it renders wrong. */
+          * whatever misa or the caps say, so a device without it renders wrong. */
 #ifdef VX_ISA_EXT_TEX_FMT
          vps->has_tex_fmt = vps->has_tex &&
                             ((isa & VX_ISA_EXT_TEX_FMT) != 0 || getenv("VORTEXPIPE_IGNORE_TEX_FMT")) &&

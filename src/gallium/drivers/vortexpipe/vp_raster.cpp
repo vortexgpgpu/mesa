@@ -155,9 +155,9 @@ static bool vp_tex_unorm = false;
 /* Whether the unit decodes RGB10A2 and RGBA16 unorm (VX_CAPS_TEX_FEATURES bit
  * VX_TEX_FEATURE_FMT_UNORM); without it those formats have no class and sample
  * in software. With it they are wide four-channel formats (two vx_tex ops),
- * whatever the Vortex headers this driver was built against say: a Vortex tree
- * before the T14 decoders has no class for them in gfx_tex::TexFmtClass, and
- * the device, not the build, decides. */
+ * whatever the Vortex headers this driver was built against say: where their
+ * gfx_tex::TexFmtClass gives these formats no class, the device, not the
+ * build, still decides. */
 extern "C" void
 vp_tex_fmt_set_unorm(bool on)
 {

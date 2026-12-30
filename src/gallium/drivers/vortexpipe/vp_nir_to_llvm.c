@@ -6047,7 +6047,7 @@ emit_tex_gather_cmp(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x,
 /* ── RTU (ray-tracing unit) ops — ISA v2 window ABI ──────────────────
  * CUSTOM1 (opcode 43). vortex_rt_wtrace (funct3=7, funct2=0) issues one ray:
  * the per-trace config lane-packs into rs1 via wgather, the per-thread ray
- * geometry rides the f0..f7 FP register window. vortex_rt_wait (funct3=7,
+ * geometry rides the a0..a7 integer register window (Zfinx). vortex_rt_wait (funct3=7,
  * funct2=1) is a single-op block. vortex_rt_get reads one hit slot post-
  * terminal (GETW, funct3=6 funct2=3, count=1). funct3=6 funct2=0 is cb_ret.
  * Mirrors sw/kernel/include/vx_raytrace.h. */
@@ -8580,11 +8580,10 @@ emit_tex_fetch_desc_f32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y, LLVMVal
     * whole (it fetches the inside lanes too): vote.any counts the active lanes
     * only, so an inactive lane's stale coordinates move nothing, and the warp
     * never diverges here. The branch takes no tex_uni hint all the same: the
-    * split/join the divergence pass then puts around it measured 2.5 % fewer
-    * texbench op=fetch cycles than the hinted plain branch (115,971 against
-    * 118,848). The software arm is cold (emit_cold_branch): without that weight
-    * the register allocator saves the values live across its calls on the hot
-    * path too, and op=fetch ran +86 % cycles on stack spills. */
+    * split/join the divergence pass puts around it is faster than a hinted
+    * plain branch. The software arm is cold (emit_cold_branch), so the register
+    * allocator keeps the saves of the values live across its calls inside that
+    * arm, off the hardware path. */
    LLVMValueRef any_oob = LLVMBuildICmp(t->b, LLVMIntNE,
       emit_vote_any(t, LLVMBuildZExt(t->b, oob, t->i32, "")), zero, "txf_any_oob");
    LLVMValueRef sw = LLVMBuildOr(t->b, LLVMBuildOr(t->b, emit_tex_use_sw(t), wide, ""),
