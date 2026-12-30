@@ -561,9 +561,10 @@ vp_compile_set_reg_file(unsigned threads, unsigned rows, unsigned parts,
    vp_rf_align = align < 4 ? 4 : align;
 }
 
-/* The CTA dispatcher's rule (the runtime's vx::gpr_fit_warps): a warp of a
- * kernel of `regs` registers, rounded up to the alignment, takes that many rows
- * of one of the partitions, and warps go round-robin across them. */
+/* The CTA dispatcher's rule: a warp of a kernel of `regs` registers, rounded up
+ * to the alignment, takes that many rows of one of the partitions, and warps go
+ * round-robin across them; a CTA whose warps do not all fit is refused
+ * (VX_ERR_OUT_OF_RESOURCES). Mirrors: sw/runtime/common/occupancy.h */
 static bool
 vp_regs_fit(unsigned regs, unsigned warps)
 {
@@ -580,14 +581,16 @@ vp_compile_regs_for_block(unsigned block_threads)
    const unsigned warps = (block_threads + vp_rf_threads - 1) / vp_rf_threads;
    if (vp_regs_fit(vp_rv_regs, warps))
       return vp_rv_regs;
-   /* -riscv-vortex-max-regs takes 32, 64, 128 or 256: the largest of them
-    * below the device's count whose warps all fit. 32 when none does; the
-    * launch then refuses the workgroup as before. */
-   for (unsigned p = 1u << util_logbase2(vp_rv_regs - 1); p > 32; p /= 2) {
+   /* The largest count below the device's whose warps all fit, from the
+    * counts the pinned toolchain's -riscv-vortex-max-regs takes: 32, 64, 128
+    * and 256 (to widen when the toolchain takes finer counts). When not even
+    * 32 fits, the launch refuses the workgroup whatever the count: keep the
+    * device's, and its compile and cache entry. */
+   for (unsigned p = 1u << util_logbase2(vp_rv_regs - 1); p >= 32; p /= 2) {
       if (vp_regs_fit(p, warps))
          return p;
    }
-   return 32;
+   return vp_rv_regs;
 }
 
 void
@@ -749,10 +752,11 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
 unsigned
 vp_vxbin_regs_named(const void *blob, size_t size)
 {
-   /* [named : u32][built_for : u32][version : u32]['VXREGS\0\0'], last in the
-    * image (sw/common/vxbin.h); without it the image names x0-x31. */
+   /* The VXREGS trailer, 20 bytes last in the image: [named : u32]
+    * [built_for : u32][version : u32]['VXREGS\0\0']. Without it the image names
+    * x0-x31. */
    const uint8_t *p = blob;
-   if (!p || size < 20 + 6 || memcmp(p + size - 8, "VXREGS\0\0", 8) != 0)
+   if (!p || size < 20 || memcmp(p + size - 8, "VXREGS\0\0", 8) != 0)
       return 32;
    return (unsigned)vp_rd(p + size - 20, 4);
 }
