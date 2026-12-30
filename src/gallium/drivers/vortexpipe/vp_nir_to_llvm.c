@@ -766,6 +766,40 @@ vp_convergent(struct vp_tr *t, LLVMValueRef call)
    return call;
 }
 
+/* A conditional branch whose taken arm (`cold`) is rare: branch_weights 1 to
+ * 2000 let the register allocator place the spills and reloads around the
+ * cold arm's calls inside that arm, not on the hot path. */
+static LLVMValueRef
+emit_cold_branch(struct vp_tr *t, LLVMValueRef c, LLVMBasicBlockRef cold, LLVMBasicBlockRef hot)
+{
+   LLVMValueRef br = LLVMBuildCondBr(t->b, c, cold, hot);
+   LLVMMetadataRef md[3] = {
+      LLVMMDStringInContext2(t->ctx, "branch_weights", 14),
+      LLVMValueAsMetadata(LLVMConstInt(t->i32, 1, false)),
+      LLVMValueAsMetadata(LLVMConstInt(t->i32, 2000, false)),
+   };
+   LLVMSetMetadata(br, LLVMGetMDKindIDInContext(t->ctx, "prof", 4),
+                   LLVMMetadataAsValue(t->ctx, LLVMMDNodeInContext2(t->ctx, md, 3)));
+   return br;
+}
+
+/* vx vote.any (custom-0, funct3=1, funct7=1): rd = 1 when the predicate is set
+ * in any ACTIVE lane (the warp's thread mask; an inactive lane does not vote),
+ * whatever the warp size -- unlike a ballot, whose bits stop at XLEN. */
+static LLVMValueRef
+emit_vote_any(struct vp_tr *t, LLVMValueRef pred_i32)
+{
+   char s[48];
+   int n = snprintf(s, sizeof s, ".insn r %u, 1, 1, $0, $1, x0", VP_RISCV_CUSTOM0);
+   LLVMTypeRef args[1] = { t->i32 };
+   LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 1, false);
+   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, (size_t)n, "=r,r", 4,
+                                      /*HasSideEffects*/ true, false,
+                                      LLVMInlineAsmDialectATT, false);
+   LLVMValueRef a[1] = { pred_i32 };
+   return vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 1, "vote_any"));
+}
+
 /* vx ballot (custom-0, funct3=3, funct7=1): rd = per-lane predicate reduced to
  * a warp bitmask (bit i = lane i's predicate). Side-effecting so the optimizer
  * cannot hoist it across the divergent control flow whose mask it reports. */
@@ -6013,7 +6047,7 @@ emit_tex_gather_cmp(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x,
 /* ── RTU (ray-tracing unit) ops — ISA v2 window ABI ──────────────────
  * CUSTOM1 (opcode 43). vortex_rt_wtrace (funct3=7, funct2=0) issues one ray:
  * the per-trace config lane-packs into rs1 via wgather, the per-thread ray
- * geometry rides the f0..f7 FP register window. vortex_rt_wait (funct3=7,
+ * geometry rides the a0..a7 integer register window (Zfinx). vortex_rt_wait (funct3=7,
  * funct2=1) is a single-op block. vortex_rt_get reads one hit slot post-
  * terminal (GETW, funct3=6 funct2=3, count=1). funct3=6 funct2=0 is cb_ret.
  * Mirrors sw/kernel/include/vx_raytrace.h. */
@@ -6064,14 +6098,17 @@ emit_vx_rt_get(struct vp_tr *t, unsigned slot, LLVMValueRef status)
    return LLVMBuildCall2(t->b, fnty, ia, a, 1, "rtget");
 }
 
-/* vx_rt_trace: rd = handle <- trace(rs1 = lane-packed config; f0..f7 = ray).
+/* vx_rt_trace: rd = handle <- trace(rs1 = lane-packed config; a0..a7 = ray).
  * config = wgather(0, scene, 0, flags|cull): lane1=scene, lane2=payload(0),
  * lane3=flags|cull (the RTU reads rs1 lanes 1/2/3). The config register is XLEN
  * wide, so the scene address reaches the RTU whole on rv64. The eight ray floats
- * are bound to f0..f7 — read by HW convention, like the tensor unit's fragment
- * window; the encoding itself only names rd/rs1, so the window operands ride
- * the operand list unreferenced. SSA values are i32 bit-patterns, so the ray
- * geometry is bitcast to float to land in the FP registers. */
+ * are bound to a0..a7 (x10..x17; Zfinx has no f registers) — read by HW
+ * convention, like the tensor unit's fragment window; the encoding itself only
+ * names rd/rs1, so the window operands ride the operand list unreferenced. The
+ * RTU reads each as the 32-bit pattern of the float (the low word on rv64), and
+ * SSA values are i32 bit-patterns already. The handle is early-clobber: its
+ * beat writes it before the later beats read the ray, so it must not land in
+ * a0..a7 (vx_raytrace.h). */
 static LLVMValueRef
 emit_vx_rt_wtrace(struct vp_tr *t, LLVMValueRef scene, LLVMValueRef flags_cull,
                   LLVMValueRef ray[8])
@@ -6084,10 +6121,10 @@ emit_vx_rt_wtrace(struct vp_tr *t, LLVMValueRef scene, LLVMValueRef flags_cull,
    const char *s = ".insn r 43, 7, 0, $0, $1, x0";
    /* cfg is read straight from the gather register: a copy elsewhere would be
     * written on active lanes only, leaving the packed lanes the RTU reads stale. */
-   const char *c = "=r,{x31},{f0},{f1},{f2},{f3},{f4},{f5},{f6},{f7}";
+   const char *c = "=&r,{x31},{x10},{x11},{x12},{x13},{x14},{x15},{x16},{x17}";
    LLVMTypeRef args[9];
    args[0] = t->iptr;                             /* cfg (rs1) */
-   for (int i = 0; i < 8; i++) args[1 + i] = t->f32;  /* f0..f7 */
+   for (int i = 0; i < 8; i++) args[1 + i] = t->i32;  /* a0..a7 */
    LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 9, false);
    LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), c, strlen(c),
                                       /*HasSideEffects*/ true, false,
@@ -6095,7 +6132,7 @@ emit_vx_rt_wtrace(struct vp_tr *t, LLVMValueRef scene, LLVMValueRef flags_cull,
    LLVMValueRef a[9];
    a[0] = cfg;
    for (int i = 0; i < 8; i++)
-      a[1 + i] = LLVMBuildBitCast(t->b, ray[i], t->f32, "");
+      a[1 + i] = LLVMBuildBitCast(t->b, ray[i], t->i32, "");
    return vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 9, "rttrace"));
 }
 
@@ -6108,11 +6145,11 @@ emit_vx_rt_wtrace_pl(struct vp_tr *t, LLVMValueRef scene, LLVMValueRef flags_cul
                      LLVMValueRef ray[8])
 {
    const char *s = ".insn r4 43, 7, 2, $0, x0, $1, $2";
-   const char *c = "=r,r,r,{f0},{f1},{f2},{f3},{f4},{f5},{f6},{f7}";
+   const char *c = "=&r,r,r,{x10},{x11},{x12},{x13},{x14},{x15},{x16},{x17}";
    LLVMTypeRef args[10];
    args[0] = t->iptr;                             /* flags|cull (rs2) */
    args[1] = t->iptr;                             /* scene (rs3) */
-   for (int i = 0; i < 8; i++) args[2 + i] = t->f32;  /* f0..f7 */
+   for (int i = 0; i < 8; i++) args[2 + i] = t->i32;  /* a0..a7 */
    LLVMTypeRef fnty = LLVMFunctionType(t->i32, args, 10, false);
    LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), c, strlen(c),
                                       /*HasSideEffects*/ true, false,
@@ -6121,7 +6158,7 @@ emit_vx_rt_wtrace_pl(struct vp_tr *t, LLVMValueRef scene, LLVMValueRef flags_cul
    a[0] = LLVMBuildIntCast2(t->b, flags_cull, t->iptr, false, "");
    a[1] = LLVMBuildIntCast2(t->b, scene, t->iptr, false, "");
    for (int i = 0; i < 8; i++)
-      a[2 + i] = LLVMBuildBitCast(t->b, ray[i], t->f32, "");
+      a[2 + i] = LLVMBuildBitCast(t->b, ray[i], t->i32, "");
    return vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 10, "rttrace_pl"));
 }
 
@@ -6164,15 +6201,15 @@ emit_vx_rt_continue(struct vp_tr *t, LLVMValueRef action, LLVMValueRef tval,
                     LLVMValueRef attr)
 {
    const char *s = ".insn r4 43, 6, 0, x0, $0, $1, $2";
-   LLVMTypeRef args[3] = { t->i32, t->f32, t->i32 };
+   LLVMTypeRef args[3] = { t->i32, t->i32, t->i32 };
    LLVMTypeRef fnty = LLVMFunctionType(LLVMVoidTypeInContext(t->ctx), args, 3, false);
-   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), "r,f,r", 5,
+   LLVMValueRef ia = LLVMGetInlineAsm(fnty, s, strlen(s), "r,r,r", 5,
                                       /*HasSideEffects*/ true, false,
                                       LLVMInlineAsmDialectATT, false);
-   /* The hit window is read as untyped 32-bit words, so a distance arrives as
-    * an integer-shaped value and has to be reinterpreted for the FP operand. */
-   if (LLVMTypeOf(tval) != t->f32)
-      tval = LLVMBuildBitCast(t->b, tval, t->f32, "rtcont_t");
+   /* The FP operand is an x register under Zfinx and the RTU reads the
+    * float's 32-bit pattern, so a distance passes as its bits. */
+   if (LLVMTypeOf(tval) != t->i32)
+      tval = LLVMBuildBitCast(t->b, tval, t->i32, "rtcont_t");
    LLVMValueRef a[3] = { action, tval, attr };
    vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 3, ""));
 }
@@ -8483,9 +8520,14 @@ emit_tex_sample_desc_f32(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef use_s
 /* Descriptor-mode texelFetch of a 2D, non-array view through the unit: the
  * texel centre of integer (x, y) at integer level `lod` as a normalized Q9.23
  * coordinate, (2x + 1) << (22 - log2(level width)), sampled with the lane's
- * filter forced to point at that level. Wide formats and descriptors the unit
- * does not read (NPOT, foreign formats: emit_tex_use_sw) keep the software
- * fetch. Both arms fill the float scratch slot, which is returned. */
+ * filter forced to point at that level. The software fetch keeps what that
+ * cannot express: wide formats and descriptors the unit does not read
+ * (emit_tex_use_sw); an NPOT view, whose texel centres are no shift of the
+ * level's log2 size (a uniform test: the descriptor's integer width or height
+ * is not the power of two its logdim names); and a warp with any lane fetching
+ * outside the view -- past the level's last row or column, at a negative
+ * coordinate (unsigned compare) or past the last level -- which robust image
+ * access reads as zero where the unit would wrap. */
 static LLVMValueRef
 emit_tex_fetch_desc_f32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y, LLVMValueRef lod)
 {
@@ -8496,7 +8538,57 @@ emit_tex_fetch_desc_f32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y, LLVMVal
    LLVMBasicBlockRef bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "txf_merge");
    LLVMValueRef wide = LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, emit_tex_filter_word(t),
       LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE, false), ""), zero, "txf_wide");
-   LLVMBuildCondBr(t->b, LLVMBuildOr(t->b, emit_tex_use_sw(t), wide, ""), bb_sw, bb_hw);
+   LLVMValueRef ow = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, width), false);
+   LLVMValueRef oh = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, height), false);
+   LLVMValueRef on = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, levels), false);
+   LLVMValueRef od = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, logdim), false);
+   /* NPOT: the integer mip-0 size is not the power of two of logdim (which
+    * rounds up, vp_log2u); a 0 size names a POT view by logdim alone */
+   LLVMValueRef ld = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &od, 1, ""), "logdim0");
+   LLVMValueRef one = LLVMConstInt(t->i32, 1, false), c15 = LLVMConstInt(t->i32, 15, false);
+   LLVMValueRef p2w = LLVMBuildShl(t->b, one,
+      LLVMBuildAnd(t->b, ld, LLVMConstInt(t->i32, 0xffff, false), ""), "");
+   LLVMValueRef p2h = LLVMBuildShl(t->b, one,
+      LLVMBuildLShr(t->b, ld, LLVMConstInt(t->i32, 16, false), ""), "");
+   LLVMValueRef w0 = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &ow, 1, ""), "w0");
+   LLVMValueRef h0 = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &oh, 1, ""), "h0");
+   LLVMValueRef npot = LLVMBuildOr(t->b,
+      LLVMBuildAnd(t->b, LLVMBuildICmp(t->b, LLVMIntNE, w0, zero, ""),
+                   LLVMBuildICmp(t->b, LLVMIntNE, w0, p2w, ""), ""),
+      LLVMBuildAnd(t->b, LLVMBuildICmp(t->b, LLVMIntNE, h0, zero, ""),
+                   LLVMBuildICmp(t->b, LLVMIntNE, h0, p2h, ""), ""), "txf_npot");
+   /* the level's size from the mip-0 log2 size; a level past 15 is outside
+    * every view (VX_TEX_LOD_MAX) and is caught by the level test */
+   LLVMValueRef lc = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntULT, lod, c15, ""), lod, c15, "");
+   LLVMValueRef wl = LLVMBuildLShr(t->b, p2w, lc, "");
+   LLVMValueRef hl = LLVMBuildLShr(t->b, p2h, lc, "");
+   LLVMValueRef nlev = LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &on, 1, ""), "levels");
+   /* x >= max(1, wl) is x >= wl except at wl = 0, where only x = 0 is inside */
+   LLVMValueRef oob = LLVMBuildOr(t->b,
+      LLVMBuildOr(t->b,
+         LLVMBuildICmp(t->b, LLVMIntUGT, x, LLVMBuildSub(t->b,
+            LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, wl, zero, ""), one, wl, ""), one, ""), ""),
+         LLVMBuildICmp(t->b, LLVMIntUGT, y, LLVMBuildSub(t->b,
+            LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, hl, zero, ""), one, hl, ""), one, ""), ""),
+         ""),
+      LLVMBuildICmp(t->b, LLVMIntUGE, lod, nlev, ""), "txf_oob");
+   /* A warp with any active lane outside the view takes the software fetch
+    * whole (it fetches the inside lanes too): vote.any counts the active lanes
+    * only, so an inactive lane's stale coordinates move nothing, and the warp
+    * never diverges here. The branch takes no tex_uni hint all the same: the
+    * split/join the divergence pass puts around it is faster than a hinted
+    * plain branch. The software arm is cold (emit_cold_branch), so the register
+    * allocator keeps the saves of the values live across its calls inside that
+    * arm, off the hardware path. */
+   LLVMValueRef any_oob = LLVMBuildICmp(t->b, LLVMIntNE,
+      emit_vote_any(t, LLVMBuildZExt(t->b, oob, t->i32, "")), zero, "txf_any_oob");
+   LLVMValueRef sw = LLVMBuildOr(t->b, LLVMBuildOr(t->b, emit_tex_use_sw(t), wide, ""),
+                                 LLVMBuildOr(t->b, npot, any_oob, ""), "txf_sw");
+   emit_cold_branch(t, sw, bb_sw, bb_hw);
 
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
    LLVMValueRef out = emit_tex_fetch_f32(t, x, y, lod);
@@ -8512,7 +8604,7 @@ emit_tex_fetch_desc_f32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y, LLVMVal
       LLVMConstInt(t->i32, 16, false), ""), lod, "");
    lw = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, lw, zero, ""), zero, lw, "");
    lh = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, lh, zero, ""), zero, lh, "");
-   LLVMValueRef c22 = LLVMConstInt(t->i32, 22, false), one = LLVMConstInt(t->i32, 1, false);
+   LLVMValueRef c22 = LLVMConstInt(t->i32, 22, false);
    LLVMValueRef u = LLVMBuildShl(t->b, LLVMBuildOr(t->b, LLVMBuildShl(t->b, x, one, ""), one, ""),
                                  LLVMBuildSub(t->b, c22, lw, ""), "txf_u");
    LLVMValueRef v = LLVMBuildShl(t->b, LLVMBuildOr(t->b, LLVMBuildShl(t->b, y, one, ""), one, ""),
