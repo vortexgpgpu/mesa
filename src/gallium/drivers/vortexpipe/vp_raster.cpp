@@ -153,8 +153,11 @@ vp_tex_fmt_set_bptc(bool on)
 static bool vp_tex_unorm = false;
 
 /* Whether the unit decodes RGB10A2 and RGBA16 unorm (VX_CAPS_TEX_FEATURES bit
- * VX_TEX_FEATURE_FMT_UNORM);
- * without it those formats have no class and sample in software. */
+ * VX_TEX_FEATURE_FMT_UNORM); without it those formats have no class and sample
+ * in software. With it they are wide four-channel formats (two vx_tex ops),
+ * whatever the Vortex headers this driver was built against say: a Vortex tree
+ * before the T14 decoders has no class for them in gfx_tex::TexFmtClass, and
+ * the device, not the build, decides. */
 extern "C" void
 vp_tex_fmt_set_unorm(bool on)
 {
@@ -167,8 +170,8 @@ vp_tex_fmt_class(uint32_t vx_format)
    if (!vp_tex_bptc && (vx_format == VX_TEX_FORMAT_BC6UF || vx_format == VX_TEX_FORMAT_BC6SF ||
                         vx_format == VX_TEX_FORMAT_BC7 || vx_format == VX_TEX_FORMAT_BC7_SRGB))
       return 0;
-   if (!vp_tex_unorm && (vx_format == VX_TEX_FORMAT_RGB10A2 || vx_format == VX_TEX_FORMAT_RGBA16))
-      return 0;
+   if (vx_format == VX_TEX_FORMAT_RGB10A2 || vx_format == VX_TEX_FORMAT_RGBA16)
+      return vp_tex_unorm ? gfx_tex::TEX_FMT_CLASS_WIDE4 : 0;
    return gfx_tex::TexFmtClass(vx_format);
 }
 
