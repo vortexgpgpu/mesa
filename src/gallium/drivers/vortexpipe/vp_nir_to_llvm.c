@@ -8332,20 +8332,24 @@ emit_cube_fp(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef logn,
 /* One level of a seamless bilinear cube sample from four nearest taps of the
  * TEX unit, each on the face that holds it (a tap past one edge reads the
  * neighbour face's edge texel, vp_cube_adj), blended in float as the software
- * sampler blends (TexFilterLinearF4). No tap may be past two edges. */
+ * sampler blends (TexFilterLinearF4). A tap past two edges is the mean of the
+ * three texels that meet at the corner (tex_cube_texel), which are the
+ * footprint's other three taps: the in-face one (k ^ 3), then the one past the
+ * same i edge (k ^ 2), then the one past the same j edge (k ^ 1), summed in
+ * that order; the unit reads the in-face corner texel in its place. */
 static void
 emit_cube_edge_level(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef face,
                      LLVMValueRef cube6, LLVMValueRef logn, LLVMValueRef level,
                      LLVMValueRef wide, LLVMValueRef wide4, LLVMValueRef out[4])
 {
-   LLVMValueRef i0, j0, alpha, beta, corner;
-   emit_cube_fp(t, u, v, logn, &i0, &j0, &alpha, &beta, &corner);
+   LLVMValueRef i0, j0, alpha, beta, cor;
+   emit_cube_fp(t, u, v, logn, &i0, &j0, &alpha, &beta, &cor);
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false), one = LLVMConstInt(t->i32, 1, false);
    LLVMValueRef n = LLVMBuildShl(t->b, one, logn, "");
    LLVMValueRef nm1 = LLVMBuildSub(t->b, n, one, "");
    LLVMValueRef csh = LLVMBuildSub(t->b, LLVMConstInt(t->i32, VP_TEX_FXD_FRAC - 1, false),
                                    logn, "");
-   LLVMValueRef tv[4][4];
+   LLVMValueRef tv[4][4], corner[4];
    for (unsigned k = 0; k < 4; k++) {
       LLVMValueRef x = LLVMBuildAdd(t->b, i0, LLVMConstInt(t->i32, k & 1u, false), "");
       LLVMValueRef y = LLVMBuildAdd(t->b, j0, LLVMConstInt(t->i32, k >> 1, false), "");
@@ -8377,11 +8381,17 @@ emit_cube_edge_level(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueR
             LLVMBuildSelect(t->b, hi, nm1, zero, ""),
             LLVMBuildSelect(t->b, hi, LLVMBuildSub(t->b, nm1, kk, ""), kk, ""), "");
       }
-      LLVMValueRef off = LLVMBuildOr(t->b, xo, yo, "");
+      corner[k] = LLVMBuildAnd(t->b, xo, yo, "tap_corner");
+      LLVMValueRef off = LLVMBuildAnd(t->b, LLVMBuildOr(t->b, xo, yo, ""),
+                                      LLVMBuildNot(t->b, corner[k], ""), "");
       LLVMValueRef f = LLVMBuildSelect(t->b, off, LLVMBuildAnd(t->b, ent,
          LLVMConstInt(t->i32, 7, false), ""), face, "tap_face");
-      x = LLVMBuildSelect(t->b, off, nb[0], x, "tap_i");
-      y = LLVMBuildSelect(t->b, off, nb[1], y, "tap_j");
+      LLVMValueRef xc = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, x, zero, ""),
+                                        zero, nm1, "");
+      LLVMValueRef yc = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, y, zero, ""),
+                                        zero, nm1, "");
+      x = LLVMBuildSelect(t->b, off, nb[0], LLVMBuildSelect(t->b, corner[k], xc, x, ""), "tap_i");
+      y = LLVMBuildSelect(t->b, off, nb[1], LLVMBuildSelect(t->b, corner[k], yc, y, ""), "tap_j");
       /* the texel's centre, (2 x + 1) / 2n, in S.VP_TEX_FXD_FRAC */
       LLVMValueRef tu = LLVMBuildShl(t->b, LLVMBuildOr(t->b, LLVMBuildShl(t->b, x, one, ""),
                                      one, ""), csh, "");
@@ -8389,6 +8399,36 @@ emit_cube_edge_level(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueR
                                      one, ""), csh, "");
       emit_tex_hw_vals(t, tu, tw, emit_tex_hw_op(t, level, zero,
                        LLVMBuildAdd(t->b, cube6, f, "")), wide, wide4, tv[k]);
+   }
+   /* the means only in a warp with a corner lane: one vote, no split */
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_cor = LLVMAppendBasicBlockInContext(t->ctx, fn, "texc_corner");
+   LLVMBasicBlockRef bb_cend = LLVMAppendBasicBlockInContext(t->ctx, fn, "texc_corner_end");
+   LLVMValueRef any_cor = LLVMBuildICmp(t->b, LLVMIntNE,
+      emit_vote_any(t, LLVMBuildZExt(t->b, cor, t->i32, "")), zero, "cube_any_corner");
+   LLVMBasicBlockRef bb_taps = LLVMGetInsertBlock(t->b);
+   LLVMBuildCondBr(t->b, tex_uni(t, any_cor), bb_cor, bb_cend);
+   LLVMPositionBuilderAtEnd(t->b, bb_cor);
+   LLVMValueRef third = LLVMConstReal(t->f32, 1.0 / 3.0);
+   LLVMValueRef tm[4][4];
+   for (unsigned k = 0; k < 4; k++) {
+      for (unsigned c = 0; c < 4; c++) {
+         LLVMValueRef m = LLVMBuildFMul(t->b, LLVMBuildFAdd(t->b, LLVMBuildFAdd(t->b,
+            tv[k ^ 3][c], tv[k ^ 2][c], ""), tv[k ^ 1][c], ""), third, "cube_cmean");
+         tm[k][c] = LLVMBuildSelect(t->b, corner[k], m, tv[k][c], "");
+      }
+   }
+   LLVMBasicBlockRef bb_cor_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_cend);
+   LLVMPositionBuilderAtEnd(t->b, bb_cend);
+   for (unsigned k = 0; k < 4; k++) {
+      for (unsigned c = 0; c < 4; c++) {
+         LLVMValueRef ph = LLVMBuildPhi(t->b, t->f32, "cube_tap");
+         LLVMValueRef in[2] = { tv[k][c], tm[k][c] };
+         LLVMBasicBlockRef bbs[2] = { bb_taps, bb_cor_end };
+         LLVMAddIncoming(ph, in, bbs, 2);
+         tv[k][c] = ph;
+      }
    }
    LLVMValueRef s256 = LLVMConstReal(t->f32, 1.0 / 256.0);
    LLVMValueRef fa = LLVMBuildFMul(t->b, LLVMBuildUIToFP(t->b, alpha, t->f32, ""), s256, "");
@@ -8464,9 +8504,8 @@ emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMVal
    }
    LLVMBuildCondBr(t->b, tex_uni(t, any_edge), edge_env ? bb_echk : bb_sw, bb_hw);
 
-   /* A warp with a footprint across an edge: four unit taps a level when the
-    * faces are powers of two, the sampler averages and no tap of the warp is
-    * past a corner (the three-texel corner stays software). */
+   /* A warp with a footprint across an edge or a corner: four unit taps a
+    * level when the faces are powers of two and the sampler averages. */
    LLVMPositionBuilderAtEnd(t->b, bb_echk);
    LLVMValueRef one = LLVMConstInt(t->i32, 1, false);
    LLVMValueRef o_ld = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, logdim), false);
@@ -8497,17 +8536,12 @@ emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMVal
       LLVMValueRef d = LLVMBuildSub(t->b, logw0, lv[l], "");
       logn[l] = LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntSLT, d, zero, ""), zero, d, "");
    }
-   LLVMValueRef fi0, fj0, fa, fb, cor0, cor1;
-   emit_cube_fp(t, u, v, logn[0], &fi0, &fj0, &fa, &fb, &cor0);
-   emit_cube_fp(t, u, v, logn[1], &fi0, &fj0, &fa, &fb, &cor1);
    /* a nearest tap (a lane's magnified sample under a nearest mag filter)
     * has a one-texel footprint the four-tap blend does not form */
    LLVMValueRef nearest = LLVMBuildICmp(t->b, LLVMIntEQ, LLVMBuildAnd(t->b, filter, one, ""),
                                         zero, "");
-   LLVMValueRef bad = LLVMBuildOr(t->b, LLVMBuildOr(t->b, cor0, nearest, ""),
-                                  LLVMBuildAnd(t->b, blend, cor1, ""), "");
    LLVMValueRef any_bad = LLVMBuildICmp(t->b, LLVMIntNE,
-      emit_vote_any(t, LLVMBuildZExt(t->b, bad, t->i32, "")), zero, "cube_any_corner");
+      emit_vote_any(t, LLVMBuildZExt(t->b, nearest, t->i32, "")), zero, "cube_any_nearest");
    LLVMValueRef edge_ok = LLVMBuildAnd(t->b, LLVMBuildAnd(t->b, pot, avg, ""),
                                        LLVMBuildNot(t->b, any_bad, ""), "cube_edge_ok");
    LLVMBuildCondBr(t->b, tex_uni(t, edge_ok), bb_edge, bb_sw);
