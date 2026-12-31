@@ -766,6 +766,23 @@ vp_convergent(struct vp_tr *t, LLVMValueRef call)
    return call;
 }
 
+/* A conditional branch whose taken arm (`cold`) is rare: branch_weights 1 to
+ * 2000 let the register allocator place the spills and reloads around the
+ * cold arm's calls inside that arm, not on the hot path. */
+static LLVMValueRef
+emit_cold_branch(struct vp_tr *t, LLVMValueRef c, LLVMBasicBlockRef cold, LLVMBasicBlockRef hot)
+{
+   LLVMValueRef br = LLVMBuildCondBr(t->b, c, cold, hot);
+   LLVMMetadataRef md[3] = {
+      LLVMMDStringInContext2(t->ctx, "branch_weights", 14),
+      LLVMValueAsMetadata(LLVMConstInt(t->i32, 1, false)),
+      LLVMValueAsMetadata(LLVMConstInt(t->i32, 2000, false)),
+   };
+   LLVMSetMetadata(br, LLVMGetMDKindIDInContext(t->ctx, "prof", 4),
+                   LLVMMetadataAsValue(t->ctx, LLVMMDNodeInContext2(t->ctx, md, 3)));
+   return br;
+}
+
 /* vx vote.any (custom-0, funct3=1, funct7=1): rd = 1 when the predicate is set
  * in any ACTIVE lane (the warp's thread mask; an inactive lane does not vote),
  * whatever the warp size -- unlike a ballot, whose bits stop at XLEN. */
@@ -6030,7 +6047,7 @@ emit_tex_gather_cmp(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x,
 /* ── RTU (ray-tracing unit) ops — ISA v2 window ABI ──────────────────
  * CUSTOM1 (opcode 43). vortex_rt_wtrace (funct3=7, funct2=0) issues one ray:
  * the per-trace config lane-packs into rs1 via wgather, the per-thread ray
- * geometry rides the f0..f7 FP register window. vortex_rt_wait (funct3=7,
+ * geometry rides the a0..a7 integer register window (Zfinx). vortex_rt_wait (funct3=7,
  * funct2=1) is a single-op block. vortex_rt_get reads one hit slot post-
  * terminal (GETW, funct3=6 funct2=3, count=1). funct3=6 funct2=0 is cb_ret.
  * Mirrors sw/kernel/include/vx_raytrace.h. */
@@ -8849,15 +8866,19 @@ emit_tex_fetch_desc_f32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y, LLVMVal
             LLVMBuildSelect(t->b, LLVMBuildICmp(t->b, LLVMIntEQ, hl, zero, ""), one, hl, ""), one, ""), ""),
          ""),
       LLVMBuildICmp(t->b, LLVMIntUGE, lod, nlev, ""), "txf_oob");
-   /* One uniform branch: a warp with any active lane outside the view takes
-    * the software fetch whole (it fetches the inside lanes too), so an inside
-    * warp samples the unit with no split/join around it. vote.any counts the
-    * active lanes only: an inactive lane's stale coordinates move nothing. */
+   /* A warp with any active lane outside the view takes the software fetch
+    * whole (it fetches the inside lanes too): vote.any counts the active lanes
+    * only, so an inactive lane's stale coordinates move nothing, and the warp
+    * never diverges here. The branch takes no tex_uni hint all the same: the
+    * split/join the divergence pass puts around it is faster than a hinted
+    * plain branch. The software arm is cold (emit_cold_branch), so the register
+    * allocator keeps the saves of the values live across its calls inside that
+    * arm, off the hardware path. */
    LLVMValueRef any_oob = LLVMBuildICmp(t->b, LLVMIntNE,
       emit_vote_any(t, LLVMBuildZExt(t->b, oob, t->i32, "")), zero, "txf_any_oob");
    LLVMValueRef sw = LLVMBuildOr(t->b, LLVMBuildOr(t->b, emit_tex_use_sw(t), wide, ""),
                                  LLVMBuildOr(t->b, npot, any_oob, ""), "txf_sw");
-   LLVMBuildCondBr(t->b, tex_uni(t, sw), bb_sw, bb_hw);
+   emit_cold_branch(t, sw, bb_sw, bb_hw);
 
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
    LLVMValueRef out = emit_tex_fetch_f32(t, x, y, lod);
