@@ -14316,9 +14316,9 @@ vp_emit_rec_pad(struct vp_tr *t)
 
 /* SetMeshOutputsEXT: the workgroup's invocations pad the `vcount` vertex and
  * `pcount` primitive records it emits (each clamped to its declared maximum),
- * invocation i taking records i, i + the workgroup size, ... Each invocation
- * uses its own counts, so this assumes they are uniform, as SPV_EXT_mesh_shader
- * requires; other counts only pad fewer or more records, inside the slot. */
+ * invocation i taking records i, i + the workgroup size, ... The workgroup's
+ * counts are its first invocation's; each invocation pads with its own, so
+ * counts that differ only pad fewer or more records, inside the slot. */
 static void
 vp_emit_ms_rec_pad(struct vp_tr *t, LLVMValueRef vcount, LLVMValueRef pcount)
 {
