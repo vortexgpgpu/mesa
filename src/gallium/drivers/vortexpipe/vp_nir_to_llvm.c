@@ -8463,11 +8463,12 @@ emit_cube_edge_level(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueR
 /* A cube or cube-array colour sample through the TEX unit or the software sampler,
  * per descriptor: the unit reads the face the shader selects as a layer
  * (6 * cube + face, the cube index clamped to the array). A seamless cube with a
- * linear tap samples in software only when a lane's footprint crosses a face
- * edge (the software sampler's footprint takes the neighbour face's texels):
- * one vote per warp, so a warp whose lanes all stay inside their faces samples
- * the unit with no split around it, and any other warp samples in software
- * whole. A nearest tap never leaves its face. */
+ * linear tap votes once per warp: a warp whose lanes all stay inside their faces
+ * samples the unit with no split around it; a warp with a footprint across a
+ * face edge or corner takes four unit point taps a level, each on the face that
+ * holds it, and blends them in the shader (emit_cube_edge_level), when the faces
+ * are powers of two and the sampler averages; any other such warp samples in
+ * software whole. A nearest tap never leaves its face. */
 static void
 emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMValueRef tc,
                    LLVMValueRef rc, LLVMValueRef idx, LLVMValueRef lod, LLVMValueRef filter)
