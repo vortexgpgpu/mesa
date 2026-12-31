@@ -3607,6 +3607,7 @@ static LLVMValueRef ms_wg_u32(struct vp_tr *t, unsigned off);
 static LLVMValueRef ms_local_id(struct vp_tr *t, unsigned c);
 static void emit_ts_launch(struct vp_tr *t, nir_intrinsic_instr *in);
 static void emit_ms_set_counts(struct vp_tr *t, nir_intrinsic_instr *in);
+static void vp_emit_ms_rec_pad(struct vp_tr *t, LLVMValueRef vcount, LLVMValueRef pcount);
 static LLVMValueRef ms_payload_addr(struct vp_tr *t, nir_intrinsic_instr *in, unsigned src);
 static LLVMValueRef ms_index_value(struct vp_tr *t, LLVMValueRef v);
 
@@ -11545,8 +11546,6 @@ emit_ts_launch(struct vp_tr *t, nir_intrinsic_instr *in)
 /* SetMeshOutputsEXT: pad the records the workgroup emits, then store its
  * counts, as its first invocation gives them, for the compaction after the
  * body. A static count needs no stored counts. */
-static void vp_emit_ms_rec_pad(struct vp_tr *t, LLVMValueRef vcount, LLVMValueRef pcount);
-
 static void
 emit_ms_set_counts(struct vp_tr *t, nir_intrinsic_instr *in)
 {
@@ -11555,7 +11554,6 @@ emit_ms_set_counts(struct vp_tr *t, nir_intrinsic_instr *in)
       v[k] = ssa_get(t, in->src[k].ssa->index, 0);
       if (!v[k]) { VP_FAIL(t); return; }
    }
-   /* Write every word of the records the workgroup emits (vp_emit_ms_rec_pad). */
    vp_emit_ms_rec_pad(t, v[0], v[1]);
    if (t->ms_info->static_prims >= 0)
       return;
@@ -14204,18 +14202,23 @@ emit_fs_wrapper_sw_raster(struct vp_tr *t, LLVMValueRef fs_main,
 }
 
 /* Record padding: each record's writer stores 0 to the words no output covers,
- * so a 16-byte slot an output fills only in part leaves no hole in an L2 sector
- * (a partial sector misses and refetches from DRAM when GEOM or the evaluation
- * stage reads it). No shader store reaches those words, so order does not matter. */
+ * so a 16-byte slot an output fills only in part leaves no hole in an L2 sector:
+ * an L2 that allocates on a write miss refetches a partial sector from DRAM when
+ * the record is read (by GEOM, or by the evaluation stage).
+ * A vertex, evaluation or control-point record is padded before any store to it.
+ * Mesh records and a control stage's patch record are padded by one invocation
+ * while others store to them, unordered, so for those the cover must be exact:
+ * a word marked uncovered that an output does write would read 0. */
 
-/* Mark, per slot, the 32-bit words the outputs cover. `cls` selects the outputs:
- * VP_PAD_RECORD a vertex record's (a control stage's per-vertex ones),
- * VP_PAD_PATCH a control stage's patch record's, or a mesh vp_ms_out class.
+/* The record vp_rec_cover describes: a vertex or evaluation record, or a
+ * control stage's per-vertex one; a control stage's patch record; a mesh
+ * vertex or primitive record. */
+enum vp_pad_rec { VP_PAD_VERTEX, VP_PAD_PATCH, VP_PAD_MS_VERTEX, VP_PAD_MS_PRIM };
+
+/* Mark, per slot, the 32-bit words the outputs of record `rec` cover.
  * A type other than 32-bit scalars, vectors and matrices covers its whole slots. */
-#define VP_PAD_RECORD (-1)
-#define VP_PAD_PATCH  (-2)
 static void
-vp_rec_cover(const struct vp_tr *t, uint8_t *cover, unsigned nslots, int cls)
+vp_rec_cover(const struct vp_tr *t, uint8_t *cover, unsigned nslots, enum vp_pad_rec rec)
 {
    memset(cover, 0, nslots);
    for (unsigned i = 0; i < t->nvars; i++) {
@@ -14223,12 +14226,12 @@ vp_rec_cover(const struct vp_tr *t, uint8_t *cover, unsigned nslots, int cls)
       const int off = t->vars[i].out_off;
       if (var->data.mode != nir_var_shader_out || off < 0)
          continue;
-      if (t->is_tcs && vp_ts_patch_var(var) != (cls == VP_PAD_PATCH))
+      if (t->is_tcs && vp_ts_patch_var(var) != (rec == VP_PAD_PATCH))
          continue;
       const struct glsl_type *e = var->type;
       unsigned n;
       if (t->is_ms) {
-         if ((int)vp_ms_out_class(var) != cls)
+         if (vp_ms_out_class(var) != (rec == VP_PAD_MS_PRIM ? VP_MS_PRIM : VP_MS_VERTEX))
             continue;
          if (glsl_type_is_array(e))
             e = glsl_get_array_element(e);
@@ -14284,19 +14287,17 @@ vp_emit_rec_pad(struct vp_tr *t)
    const unsigned nslots = MIN2(t->out_stride / 16u, VP_VS_MAX_SLOTS);
    LLVMValueRef rec;
    if (t->is_tcs) {
-      if (!t->ts_cp_base || !t->ts_inv || !t->ts_patch_rec)
-         return;
+      assert(t->ts_cp_base && t->ts_inv && t->ts_patch_rec);
       rec = LLVMBuildAdd(t->b, t->ts_cp_base,
          LLVMBuildMul(t->b, vp_to_iptr(t, t->ts_inv), vp_iptr_const(t, t->out_stride), ""),
          "tcspad");
    } else {
-      if (!t->out_base || !t->vraw)
-         return;
+      assert(t->out_base && t->vraw);
       rec = LLVMBuildAdd(t->b, t->out_base,
          LLVMBuildMul(t->b, vp_to_iptr(t, t->vraw), vp_iptr_const(t, t->out_stride), ""),
          "vspad");
    }
-   vp_rec_cover(t, cover, nslots, VP_PAD_RECORD);
+   vp_rec_cover(t, cover, nslots, VP_PAD_VERTEX);
    vp_rec_pad(t, rec, cover, nslots);
    if (!t->is_tcs || !t->tcs_info)
       return;
@@ -14315,7 +14316,9 @@ vp_emit_rec_pad(struct vp_tr *t)
 
 /* SetMeshOutputsEXT: the workgroup's invocations pad the `vcount` vertex and
  * `pcount` primitive records it emits (each clamped to its declared maximum),
- * invocation i taking records i, i + the workgroup size, ... */
+ * invocation i taking records i, i + the workgroup size, ... Each invocation
+ * uses its own counts, so this assumes they are uniform, as SPV_EXT_mesh_shader
+ * requires; other counts only pad fewer or more records, inside the slot. */
 static void
 vp_emit_ms_rec_pad(struct vp_tr *t, LLVMValueRef vcount, LLVMValueRef pcount)
 {
@@ -14325,9 +14328,9 @@ vp_emit_ms_rec_pad(struct vp_tr *t, LLVMValueRef vcount, LLVMValueRef pcount)
       return;
    const unsigned nthreads =
       MAX2(mi->block[0], 1u) * MAX2(mi->block[1], 1u) * MAX2(mi->block[2], 1u);
-   const struct { int cls; unsigned stride, max; LLVMValueRef base, count; } recs[2] = {
-      { VP_MS_VERTEX, t->out_stride, mi->max_vertices, t->ms_vrec, vcount },
-      { VP_MS_PRIM, mi->prim_stride, mi->max_prims, t->ms_prec, pcount },
+   const struct { enum vp_pad_rec rec; unsigned stride, max; LLVMValueRef base, count; } recs[2] = {
+      { VP_PAD_MS_VERTEX, t->out_stride, mi->max_vertices, t->ms_vrec, vcount },
+      { VP_PAD_MS_PRIM, mi->prim_stride, mi->max_prims, t->ms_prec, pcount },
    };
    LLVMValueRef tid = emit_csr_read(t, VX_CSR_CTA_THREAD_ID_X, "padtid");
    LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
@@ -14335,7 +14338,7 @@ vp_emit_ms_rec_pad(struct vp_tr *t, LLVMValueRef vcount, LLVMValueRef pcount)
       if (!recs[r].stride || !recs[r].max || !recs[r].base)
          continue;
       const unsigned nslots = MIN2(recs[r].stride / 16u, VP_VS_MAX_SLOTS);
-      vp_rec_cover(t, cover, nslots, recs[r].cls);
+      vp_rec_cover(t, cover, nslots, recs[r].rec);
       bool any = false;
       for (unsigned s = 0; s < nslots; s++)
          any |= cover[s] != 0xf;
