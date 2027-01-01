@@ -8497,16 +8497,17 @@ emit_cube_edge_level(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueR
    }
 }
 
-/* A cube or cube-array colour sample through the TEX unit or the software sampler,
- * per descriptor: the unit reads the face the shader selects as a layer
- * (6 * cube + face, the cube index clamped to the array). A seamless cube with a
- * linear tap votes once per warp (a plain branch in descriptor mode, where
- * tex_uni marks the vote uniform; a split and join otherwise): a warp whose
- * lanes all stay inside their faces samples the unit; a warp with a footprint across a
- * face edge or corner takes four unit point taps a level, each on the face that
- * holds it, and blends them in the shader (emit_cube_edge_level), when the faces
- * are powers of two and the sampler averages; any other such warp samples in
- * software whole. A nearest tap never leaves its face. */
+/* A cube or cube-array colour sample through the TEX unit or the software
+ * sampler, per descriptor: the unit reads the face the shader selects as a
+ * layer (6 * cube + face, the cube index clamped to the array). A seamless
+ * cube with a linear tap votes once per warp (a plain branch in descriptor
+ * mode, where tex_uni marks the vote uniform; a split and join otherwise): a
+ * warp whose lanes all stay inside their faces samples the unit; a warp with
+ * a footprint across a face edge or corner takes four unit point taps a
+ * level, each on the face that holds it, and blends them in the shader
+ * (emit_cube_edge_level), when the faces are powers of two and the sampler
+ * averages; any other such warp samples in software whole. A nearest tap
+ * never leaves its face. */
 static void
 emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMValueRef tc,
                    LLVMValueRef rc, LLVMValueRef idx, LLVMValueRef lod, LLVMValueRef filter)
@@ -8612,7 +8613,7 @@ emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMVal
    /* TexLodLerpF4's lerp. A lane without mip-linear filtering (frac 0), in a
     * warp where another lane blends, reads level lj too and gets ev back, except
     * that a non-finite tap at either level gives NaN ((ev2 - ev) * 0) and a -0
-    * at level li comes back +0, where the software sampler returns level li:
+    * at level li may come back +0, where the software sampler returns level li:
     * only in a wide-format warp (an 8-bit texel is finite and never -0). */
    LLVMValueRef ff = LLVMBuildFMul(t->b, LLVMBuildUIToFP(t->b, frac, t->f32, ""),
       LLVMConstReal(t->f32, 1.0 / (1u << VX_TEX_LOD_FRAC_BITS)), "");
