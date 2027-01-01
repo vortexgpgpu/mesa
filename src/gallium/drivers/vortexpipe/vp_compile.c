@@ -832,15 +832,17 @@ vp_vxbin_regs_named(const void *blob, size_t size)
  * least 1/VP_OCC_WORK_FLOOR of them, so a kernel that barely spills at the
  * largest budget does not read a few reloads as a multiple of its work -- plus
  * the frequency-weighted spill, reload and copy cost the allocator reports at
- * the budget in question, in the kernel itself. A smaller budget is kept while
- * its work stays within half the gain in resident warps -- warps counted up to
+ * the budget in question, in the kernel itself and in the stage loop linked
+ * in as its entry (a mesh or task kernel's gfx_*_k.cpp), which runs once per
+ * thread as the kernel does. A smaller budget is kept while its work stays
+ * within half the gain in resident warps -- warps counted up to
  * VP_OCC_SAT_WARPS, past which more of them no longer hide latency -- and never
  * below a tolerance of 1/VP_OCC_COST_SHARE, plus VP_OCC_SLACK operations in the
- * entry block. The helpers linked into the kernel are measured and logged with
- * it but not weighed: their cost is weighted by frequency within each helper,
- * not by how often the kernel calls it, and a kernel whose software sampler
- * spills more at a smaller budget still gains from the warps that budget
- * frees, since the sampler's memory latency is what they hide.
+ * entry block. The other helpers linked into the kernel (the software
+ * samplers, the tessellation code) are measured and logged with it but not
+ * weighed: most of what they compile is fallback code a given kernel never
+ * runs, and their cost is weighted by frequency within each helper, not by how
+ * often the kernel calls it.
  * The weighted cost, not the static spill count, decides: one more reload in
  * a sample loop can cost more than the warps it frees gain, while spills
  * outside loops cost little. */
@@ -1024,22 +1026,27 @@ vp_read_regalloc_stats(const char *dir, struct vp_regalloc_stats *stats)
    fclose(f);
 }
 
-/* Adds to `stats` the spill, reload and copy cost of the helpers the link step
+/* Adds to `stats` the spill, reload and copy cost of the sources the link step
  * compiled at the same budget (the software samplers, the stage loops): the
- * regalloc records clang saved next to each of their sources (<stem>.opt.yaml
- * in `dir`), for the functions whose section the linker kept from that
- * source's object (`dir`/link.map, after --gc-sections: "<tmp>/<stem>-<id>.o:
+ * regalloc records clang saved next to each of them (<stem>.opt.yaml in
+ * `dir`), for the functions whose section the linker kept from that source's
+ * object (`dir`/link.map, after --gc-sections: "<tmp>/<stem>-<id>.o:
  * (.text.<function>)"). Matching by object, not by name, keeps a static or
  * inline function that another input also defines from counting twice. The
- * helpers' instructions stay out of the kernel's: most of a helper source is
- * cold or dropped, and would dilute the fixed work. A map that keeps no
- * helper section (an image helper inlined into the kernel leaves its source
- * nothing to keep) adds nothing. False when the map is unreadable or lists
- * no input section of an object at all (the kernel's own object always has
- * one), or when a source it kept from has no records. */
+ * source named `own_stem` (the stage loop, or NULL) adds to the kernel's own
+ * cost, the others to the helper cost. Their instructions stay out of the
+ * kernel's: most of a helper source is cold or dropped, and would dilute the
+ * fixed work. A map that keeps no helper section (an image helper inlined into
+ * the kernel leaves its source nothing to keep) adds nothing. `own_ok` says
+ * whether the stage loop is measured: it is not when the map is unreadable or
+ * lists no input section of an object at all (the kernel's own object always
+ * has one), or when the loop's source has no records. True when every other
+ * source a section was kept from is measured as well. */
 static bool
-vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
+vp_read_helper_stats(const char *dir, const char *own_stem,
+                     struct vp_regalloc_stats *stats, bool *own_ok)
 {
+   *own_ok = !own_stem;
    char path[600];
    snprintf(path, sizeof path, "%s/link.map", dir);
    FILE *m = fopen(path, "r");
@@ -1118,6 +1125,7 @@ vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
       return false;
    }
    unsigned sources = 0;
+   bool own_read = false;
    struct dirent *e;
    while ((e = readdir(d)) != NULL) {
       const size_t nl = strlen(e->d_name);
@@ -1132,7 +1140,12 @@ vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
       FILE *f = fopen(path, "r");
       if (!f)
          continue;
-      sources++;
+      const bool own = own_stem && strlen(own_stem) == (size_t)stem &&
+                       !strncmp(e->d_name, own_stem, stem);
+      if (own)
+         own_read = true;
+      else
+         sources++;
       /* One record per "--- !Missed" document: the function-level one is
        * "Name: SpillReloadCopies"; the per-loop ones repeat its counts. */
       char fn[512] = "";
@@ -1146,7 +1159,10 @@ vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
                char key[720];
                snprintf(key, sizeof key, "\n%.*s %s\n", stem, e->d_name, fn);
                if (strstr(kept, key)) {
-                  stats->helper_cost += cost;
+                  if (own)
+                     stats->cost += cost;
+                  else
+                     stats->helper_cost += cost;
                   stats->spill_ops += ops;
                }
             }
@@ -1178,17 +1194,24 @@ vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
    closedir(d);
    /* every source a section was kept from has its records */
    unsigned kept_sources = 0;
-   for (const char *s = stems + 1; *s; s = strchr(s, '\n') + 1)
-      kept_sources++;
+   bool own_kept = false;
+   for (const char *s = stems + 1; *s; s = strchr(s, '\n') + 1) {
+      const char *nl = strchr(s, '\n');
+      if (own_stem && (size_t)(nl - s) == strlen(own_stem) && !strncmp(s, own_stem, nl - s))
+         own_kept = true;
+      else
+         kept_sources++;
+   }
+   *own_ok = !own_kept || own_read;
    free(kept);
    free(stems);
    return sources == kept_sources;
 }
 
 /* The allocator report kept under a kernel's cache key (<key>.vxbin.ra):
- * "VPRA5 <clang stamp> <budget> ok <kernel cost> <helper cost> <spill ops>
+ * "VPRA6 <clang stamp> <budget> ok <kernel cost> <helper cost> <spill ops>
  * <instructions>", costs in thousandths; "... invalid" when the toolchain
- * printed no remarks or the helpers' records could not be read (the image is
+ * printed no remarks or a stage loop's records could not be read (the image is
  * served, and its budget is not weighed); "... fail <stack bytes>" for a
  * probe budget whose code does not build (vp_toolchain_refused, or the stack
  * check against that stack size), honoured by probes only and while the stack
@@ -1202,14 +1225,14 @@ vp_ra_write(const char *path, uint64_t stamp, unsigned regs,
    if (!f)
       return;
    if (stats && stats->valid)
-      fprintf(f, "VPRA5 %llx %u ok %llu %llu %u %u\n", (unsigned long long)stamp, regs,
+      fprintf(f, "VPRA6 %llx %u ok %llu %llu %u %u\n", (unsigned long long)stamp, regs,
               (unsigned long long)llround(stats->cost * 1000.0),
               (unsigned long long)llround(stats->helper_cost * 1000.0), stats->spill_ops,
               stats->instrs);
    else if (stats)
-      fprintf(f, "VPRA5 %llx %u invalid\n", (unsigned long long)stamp, regs);
+      fprintf(f, "VPRA6 %llx %u invalid\n", (unsigned long long)stamp, regs);
    else
-      fprintf(f, "VPRA5 %llx %u fail %llu\n", (unsigned long long)stamp, regs,
+      fprintf(f, "VPRA6 %llx %u fail %llu\n", (unsigned long long)stamp, regs,
               (unsigned long long)VP_STACK_BYTES);
    fclose(f);
 }
@@ -1229,7 +1252,7 @@ vp_ra_read(const char *path, uint64_t stamp, unsigned regs,
    unsigned rg = 0, so = 0, in = 0;
    char state[8] = "";
    enum vp_ra_state r = VP_RA_NONE;
-   if (fscanf(f, "VPRA5 %llx %u %7s", &cs, &rg, state) == 3 &&
+   if (fscanf(f, "VPRA6 %llx %u %7s", &cs, &rg, state) == 3 &&
        cs == (unsigned long long)stamp && rg == regs) {
       unsigned long long sb = 0;
       if (!strcmp(state, "fail")) {
@@ -1441,7 +1464,12 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
    char gfx_seg[1024] = "";
    char stage_seg[1024] = "";
    /* The stage kernel whose shader body the IR is, from the Vortex tree. */
+   char stage_stem[128] = "";
    if (ok && stage_src) {
+      const char *b = strrchr(stage_src, '/');
+      b = b ? b + 1 : stage_src;
+      const char *x = strrchr(b, '.');
+      snprintf(stage_stem, sizeof stage_stem, "%.*s", (int)(x ? (size_t)(x - b) : strlen(b)), b);
       snprintf(stage_seg, sizeof stage_seg,
          "-std=c++17 -fno-rtti -fno-exceptions -DNDEBUG -D__VORTEX__ "
          "-I%s/sw/gfx -I%s/sw/kernel/include -I%s/sw/common -I%s/sw %s/sw/gfx/%s",
@@ -1556,10 +1584,10 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
       free(cmd);
       cmd = NULL;
    }
-   /* The link step compiles the helpers at the same budget; their allocator
-    * records (saved next to each source, in the working directory, so the
-    * step runs in `dir` when every path is absolute) join the kernel's, for the
-    * functions the link map shows it kept. */
+   /* The link step compiles the helpers and the stage loop at the same budget;
+    * their allocator records (saved next to each source, in the working
+    * directory, so the step runs in `dir` when every path is absolute) join the
+    * kernel's, for the functions the link map shows it kept. */
    const bool helper_stats = stats && (gfx_seg[0] || stage_seg[0]) && dir[0] == '/' &&
                              vh[0] == '/' && bd[0] == '/' && td[0] == '/';
    char helper_pre[640] = "", helper_flags[720] = "";
@@ -1658,11 +1686,20 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
 
    if (ok && stats) {
       vp_read_regalloc_stats(dir, stats);
-      /* helpers linked but not measured: their cost is unknown */
-      if ((gfx_seg[0] || stage_seg[0]) && stats->valid &&
-          (!helper_stats || !vp_read_helper_stats(dir, stats))) {
-         vp_dbg("vortexpipe: the linked helpers' regalloc records are missing (%s)", dir);
-         stats->valid = false;
+      if ((gfx_seg[0] || stage_seg[0]) && stats->valid) {
+         bool own_ok = !stage_seg[0];
+         const bool helpers_ok =
+            helper_stats && vp_read_helper_stats(dir, stage_seg[0] ? stage_stem : NULL,
+                                                 stats, &own_ok);
+         /* the stage loop is the kernel's own code: unmeasured, its cost is
+          * unknown; the other helpers are only logged */
+         if (!own_ok) {
+            vp_dbg("vortexpipe: the stage loop's regalloc records are missing (%s)", dir);
+            stats->valid = false;
+         } else if (!helpers_ok) {
+            vp_dbg("vortexpipe: the linked helpers are not measured (%s); logged as 0", dir);
+            stats->helper_cost = 0;
+         }
       }
    }
 
