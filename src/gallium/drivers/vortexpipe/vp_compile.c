@@ -770,10 +770,10 @@ vp_cache_dir(char *out, size_t out_size)
 
 bool
 vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
-                 bool link_gfx_sw, void **out_blob, size_t *out_size)
+                 bool link_gfx_sw, bool full_budget, void **out_blob, size_t *out_size)
 {
-   return vp_compile_vxbin_linked(llvm_ir, startup_addr, link_gfx_sw ? VP_LINK_GFX_SW : 0u,
-                                  NULL, out_blob, out_size);
+   return vp_compile_vxbin_defs(llvm_ir, startup_addr, link_gfx_sw ? VP_LINK_GFX_SW : 0u,
+                                NULL, NULL, full_budget, out_blob, out_size);
 }
 
 bool
@@ -782,7 +782,7 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
                         size_t *out_size)
 {
    return vp_compile_vxbin_defs(llvm_ir, startup_addr, link, stage_src, NULL,
-                                out_blob, out_size);
+                                (link & VP_LINK_GFX_TESS) != 0, out_blob, out_size);
 }
 
 /* What the register allocator left in a kernel (the toolchain's regalloc and
@@ -803,12 +803,36 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
                       unsigned link, const char *stage_src, const char *defs,
                       unsigned regs, struct vp_regalloc_stats *stats, bool probe,
                       void **out_blob, size_t *out_size);
+static bool
+vp_compile_occupancy(const char *llvm_ir, unsigned long long startup_addr,
+                     unsigned link, const char *stage_src, const char *defs,
+                     unsigned regs, unsigned warps, unsigned lmem_bytes,
+                     void **out_blob, size_t *out_size);
 
 bool
 vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
                       unsigned link, const char *stage_src, const char *defs,
-                      void **out_blob, size_t *out_size)
+                      bool full_budget, void **out_blob, size_t *out_size)
 {
+   /* A draw stage's warps are resident as many as their named registers fit:
+    * the fragment distributor's waves and TCS launches are one-warp CTAs, and
+    * the vertex, geometry and evaluation launches are capped to the warps every
+    * kernel of the draw fits (vp_raster.cpp, cta_max). The budget is chosen as
+    * for one-warp CTAs with no local memory, a deliberate model for the fit
+    * check (vp_compile_vxbin_block). `full_budget` keeps the device's budget
+    * for a kernel whose linked helpers run in its hot path -- a tessellation
+    * stage calls the tessellator per point, a textured vertex or geometry
+    * kernel the per-thread software sampler per vertex or primitive, and a
+    * fragment variant routed to the software sampler or merger calls it per
+    * pixel -- because the rule does not weigh helper cost; weighing it per
+    * call site could release them. */
+   const bool pick = vp_rf_rows && vp_rf_parts && vp_rv_regs > 32;
+   if (pick && full_budget)
+      vp_dbg("vortexpipe: draw kernel with hot helpers: compiled for all %u registers",
+             vp_rv_regs);
+   if (pick && !full_budget)
+      return vp_compile_occupancy(llvm_ir, startup_addr, link, stage_src, defs,
+                                  vp_rv_regs, 1, 0, out_blob, out_size);
    return vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, defs,
                                 vp_rv_regs, NULL, false, out_blob, out_size);
 }
@@ -897,7 +921,19 @@ vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
    if (!warps || !vp_rf_rows || !vp_rf_parts || regs <= 32 || !vp_regs_fit(regs, warps))
       return vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, NULL,
                                    regs, NULL, false, out_blob, out_size);
+   return vp_compile_occupancy(llvm_ir, startup_addr, link, stage_src, NULL, regs, warps,
+                               lmem_bytes, out_blob, out_size);
+}
 
+/* Compiles a kernel of `warps`-warp CTAs taking `lmem_bytes` of local memory
+ * each for at most `regs` registers, and for fewer where a core then holds more
+ * of its CTAs at little cost. */
+static bool
+vp_compile_occupancy(const char *llvm_ir, unsigned long long startup_addr,
+                     unsigned link, const char *stage_src, const char *defs,
+                     unsigned regs, unsigned warps, unsigned lmem_bytes,
+                     void **out_blob, size_t *out_size)
+{
    /* Occupancy first, as a GPU compiler weighs registers against the warps
     * they leave resident: the loader runs a kernel with the registers it names
     * (32 per window it reaches), so the CTAs a core holds follow the named
@@ -907,7 +943,7 @@ vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
     * texture, ray and memory latency, but a reload inside a hot loop costs every
     * warp on every trip. */
    struct vp_regalloc_stats top;
-   if (!vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, NULL,
+   if (!vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, defs,
                               regs, &top, false, out_blob, out_size))
       return false;
    struct vp_regalloc_stats cur = top;
@@ -920,10 +956,10 @@ vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
       struct vp_regalloc_stats st;
       void *blob = NULL;
       size_t size = 0;
-      if (!vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, NULL,
+      if (!vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, defs,
                                  p, &st, true, &blob, &size)) {
-         vp_dbg("vortexpipe: %u-thread workgroup at %u registers: does not compile: "
-                "not kept", block_threads, p);
+         vp_dbg("vortexpipe: %u-warp CTAs at %u registers: does not compile: "
+                "not kept", warps, p);
          break;
       }
       const unsigned ctas_new = vp_ctas_resident(vp_vxbin_regs_named(blob, size), warps,
@@ -934,10 +970,10 @@ vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
       char stage[64] = "";
       if (stage_src && *stage_src)
          snprintf(stage, sizeof stage, ", stage loop %.2f x%.3f", st.stage_cost, stage_ratio);
-      vp_dbg("vortexpipe: %u-thread workgroup at %u registers: spill/reload/copy cost %.2f, "
+      vp_dbg("vortexpipe: %u-warp CTAs at %u registers: spill/reload/copy cost %.2f, "
              "%.2f of it in helpers (%.2f kept, %.2f at %u, %.2f of it in helpers; %u "
              "instructions; %u spill ops, not %u), %u CTAs a core, not %u: work x%.3f "
-             "(own x%.3f%s), allowed x%.3f: %s", block_threads, p,
+             "(own x%.3f%s), allowed x%.3f: %s", warps, p,
              st.cost + st.stage_cost + st.helper_cost, st.helper_cost,
              cur.cost + cur.stage_cost + cur.helper_cost,
              top.cost + top.stage_cost + top.helper_cost, regs, top.helper_cost, top.instrs,
@@ -977,7 +1013,7 @@ vp_abs_path(const char *p, char *buf, size_t size)
  * allocator report cached next to a kernel (<key>.vxbin.ra) holds it, so a
  * rebuilt toolchain at the same path recompiles. The report is a property of
  * the compiled code alone; the device's register file, warps and local memory
- * are applied anew each time the budget is chosen (vp_compile_vxbin_block), so
+ * are applied anew each time the budget is chosen (vp_compile_occupancy), so
  * they are not part of it. */
 static uint64_t
 vp_clang_stamp(const char *td)
@@ -1581,7 +1617,7 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
          cmd = NULL;
       }
       /* The remarks change no code: they report the spills and instructions
-       * vp_compile_vxbin_block weighs. */
+       * vp_compile_occupancy weighs. */
       if (ok && asprintf(&cmd,
             "%s/llvm-vortex/bin/clang --target=%s -march=%s -mabi=%s %s "
             "-ffixed-x31 %s-c %s -o %s 2>>%s/clang.log",
