@@ -48,6 +48,7 @@
 #include "util/format/u_format.h"
 #include "util/u_math.h"
 #include "util/hash_table.h"
+#include "c11/threads.h"      /* thread_local */
 
 #include <llvm-c/Core.h>
 #include <llvm-c/Analysis.h>
@@ -342,6 +343,19 @@ struct vp_tr {
    /* Descriptor-mode TEX (emit_tex_desc): the HW arm names the warp's
     * VX_CSR_TEX_DESC descriptor instead of a DCR stage. */
    bool           tex_desc_mode;
+   /* Texture-class variants (struct vp_tex_keys): the classes the kernel is
+    * compiled for, NULL for the generic kernel; the key byte of the
+    * descriptor-mode op being emitted (0: none, its tests read the
+    * descriptor); and whether each keyed op checks its key at run time. */
+   const struct vp_tex_keys *tex_keys;
+   uint8_t        tex_key;
+   bool           tex_key_check;
+   /* A kernel that may sample through a software route (vp_nir_to_llvm_keyed
+    * `plain`, and non-fragment graphics stages that sample textures): its
+    * branches to a software sampler stay unweighted and launch data gets no
+    * invariant marks (vp_launch_invariant_load). Both let LICM keep descriptor
+    * fields live across the sampler call, where they spill. */
+   bool           plain;
    /* nir_divergence_analysis ran on this shader, so nir_src_is_divergent is
     * meaningful (the uniform-handle descriptor path relies on it) */
    bool           divergence_valid;
@@ -783,6 +797,14 @@ emit_cold_branch(struct vp_tr *t, LLVMValueRef c, LLVMBasicBlockRef cold, LLVMBa
    return br;
 }
 
+/* A branch to a software-sampler fallback: cold (emit_cold_branch), except in
+ * a `plain` kernel, where it stays unweighted. */
+static LLVMValueRef
+emit_tex_sw_branch(struct vp_tr *t, LLVMValueRef c, LLVMBasicBlockRef sw, LLVMBasicBlockRef hw)
+{
+   return t->plain ? LLVMBuildCondBr(t->b, c, sw, hw) : emit_cold_branch(t, c, sw, hw);
+}
+
 /* vx vote.any (custom-0, funct3=1, funct7=1): rd = 1 when the predicate is set
  * in any ACTIVE lane (the warp's thread mask; an inactive lane does not vote),
  * whatever the warp size -- unlike a ballot, whose bits stop at XLEN. */
@@ -798,6 +820,23 @@ emit_vote_any(struct vp_tr *t, LLVMValueRef pred_i32)
                                       LLVMInlineAsmDialectATT, false);
    LLVMValueRef a[1] = { pred_i32 };
    return vp_convergent(t, LLVMBuildCall2(t->b, fnty, ia, a, 1, "vote_any"));
+}
+
+/* An asm call that always returns and never unwinds: it keeps its side effect
+ * (its order against the other side-effecting calls), but code after it still
+ * counts as executed whenever the call is, so LICM may hoist an invariant load
+ * that follows it out of a loop. Without it, a texture loop recomputes every
+ * descriptor field it reads on each iteration. */
+static LLVMValueRef
+vp_returns(struct vp_tr *t, LLVMValueRef call)
+{
+   static const char *const kinds[] = { "nounwind", "willreturn" };
+   for (unsigned i = 0; i < 2; i++) {
+      unsigned k = LLVMGetEnumAttributeKindForName(kinds[i], strlen(kinds[i]));
+      LLVMAddCallSiteAttribute(call, LLVMAttributeFunctionIndex,
+                               LLVMCreateEnumAttribute(t->ctx, k, 0));
+   }
+   return call;
 }
 
 /* vx ballot (custom-0, funct3=3, funct7=1): rd = per-lane predicate reduced to
@@ -1639,19 +1678,30 @@ mem_ty(struct vp_tr *t, unsigned bits) {
    return LLVMIntTypeInContext(t->ctx, bits);
 }
 
+static LLVMValueRef vp_invariant_load(struct vp_tr *t, LLVMValueRef load);
+static LLVMValueRef vp_launch_invariant_load(struct vp_tr *t, LLVMValueRef load);
+
 /* Load a bit_size-wide integer from p, widened (zero-extended) to the lane ABI
  * type so downstream ops see a normal i32/i64 SSA value. A bool stays i1, the
  * type of every other 1-bit SSA value (constants, compares, phis, undefs): an
  * i32 bool met an i1 phi wherever a loaded bool crossed a branch (a ray-query
  * array's committed front face in lavapipe's software walk, which a device
  * without the RTU -- misa ext bit 11 -- runs), the module failed to verify and
- * the launch fell back to llvmpipe. */
+ * the launch fell back to llvmpipe. `invariant`: launch data the host writes
+ * before the launch (vp_launch_invariant_load). */
 static LLVMValueRef
-vp_load_mem(struct vp_tr *t, unsigned bits, LLVMValueRef p, const char *nm) {
+vp_load_mem_ex(struct vp_tr *t, unsigned bits, LLVMValueRef p, const char *nm, bool invariant) {
    LLVMValueRef raw = LLVMBuildLoad2(t->b, mem_ty(t, bits), p, nm);
+   if (invariant)
+      vp_launch_invariant_load(t, raw);
    if (bits > 1 && bits < 32)
       return LLVMBuildZExt(t->b, raw, ity(t, bits), "");
    return raw;
+}
+
+static LLVMValueRef
+vp_load_mem(struct vp_tr *t, unsigned bits, LLVMValueRef p, const char *nm) {
+   return vp_load_mem_ex(t, bits, p, nm, false);
 }
 
 /* Truncate a lane ABI value to the bit_size-wide memory element before storing,
@@ -1721,16 +1771,31 @@ emit_tfu(struct vp_tr *t, const char *op, LLVMValueRef x)
    return LLVMBuildCall2(t->b, fty, fn, &x, 1, op);
 }
 
-/* Say a load of the translation table reads memory nothing changes while the
- * shader runs (only a range's dirty word is ever stored), so the optimizer may
- * share one translation's loads with another of the same address across the
- * stores between them. */
+/* Say a load reads memory nothing changes while the shader runs, so the
+ * optimizer may share it with another load of the same address across the
+ * stores and side-effecting asm between them, and hoist it out of a loop.
+ * Used for the translation table (only a range's dirty word is ever stored),
+ * the launch's arg block and constant-buffer table, descriptors, and the data
+ * of load_ubo and load_push_constant (NIR: CAN_REORDER): the host writes all
+ * of them before the launch and no shader store reaches them. Without it any
+ * side-effecting asm in a loop (RTU, CSR, texture: LLVM must assume it touches
+ * memory) pins these loads in the loop, and everything computed from them
+ * with it. */
 static LLVMValueRef
 vp_invariant_load(struct vp_tr *t, LLVMValueRef load)
 {
    LLVMSetMetadata(load, LLVMGetMDKindIDInContext(t->ctx, "invariant.load", 14),
                    LLVMMetadataAsValue(t->ctx, LLVMMDNodeInContext2(t->ctx, NULL, 0)));
    return load;
+}
+
+/* vp_invariant_load for host-written launch data: the arg block, the
+ * constant-buffer table, descriptors, UBO and push-constant data. A `plain`
+ * kernel leaves them unmarked; the translation-table marks above stay. */
+static LLVMValueRef
+vp_launch_invariant_load(struct vp_tr *t, LLVMValueRef load)
+{
+   return t->plain ? load : vp_invariant_load(t, load);
 }
 
 /* The translation's result, computed where it is: an empty asm (no
@@ -1958,7 +2023,7 @@ emit_raw_ssbo_base(struct vp_tr *t, unsigned slot)
    }
    LLVMValueRef idx = LLVMConstInt(t->i64, VP_ARG_SSBO_BASE + slot, false);
    LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->arg, &idx, 1, "");
-   return LLVMBuildLoad2(t->b, t->i64, gep, "ssbobase");
+   return vp_launch_invariant_load(t, LLVMBuildLoad2(t->b, t->i64, gep, "ssbobase"));
 }
 
 static int vp_desc_indexed(const nir_intrinsic_instr *in);
@@ -1974,8 +2039,8 @@ static LLVMValueRef
 emit_desc_base(struct vp_tr *t, const nir_intrinsic_instr *in, LLVMValueRef desc,
                bool is_write, const char *name)
 {
-   LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64,
-                                      LLVMBuildIntToPtr(t->b, desc, t->ptr, ""), name);
+   LLVMValueRef base = vp_launch_invariant_load(t, LLVMBuildLoad2(t->b, t->i64,
+                                      LLVMBuildIntToPtr(t->b, desc, t->ptr, ""), name));
    if (vp_desc_indexed(in) >= 0)
       base = emit_bda_xlate(t, base, is_write);
    return base;
@@ -1989,7 +2054,7 @@ static LLVMValueRef
 emit_desc_sideband(struct vp_tr *t, nir_def *def, LLVMValueRef desc)
 {
    const int ci = vp_desc_addr_cbuf(def, 0);
-   if (ci < 0 || ci >= (int)(VP_DESC_TABLE_SLOTS - VP_DESC_SLOT_SIDEBAND) || !t->cbuf) {
+   if (ci < 0 || ci >= (int)GFX_FS_DESC_SLOTS || !t->cbuf) {
       mesa_logw("vortexpipe: vp_nir_to_llvm: descriptor address from no known "
                 "descriptor set");
       VP_FAIL(t);
@@ -1999,10 +2064,10 @@ emit_desc_sideband(struct vp_tr *t, nir_def *def, LLVMValueRef desc)
       desc = LLVMBuildZExt(t->b, desc, t->i64, "");
    LLVMValueRef bi = LLVMConstInt(t->i32, (unsigned)ci, false);
    LLVMValueRef si = LLVMConstInt(t->i32, VP_DESC_SLOT_SIDEBAND + (unsigned)ci, false);
-   LLVMValueRef base = LLVMBuildLoad2(t->b, t->i64,
-      LLVMBuildGEP2(t->b, t->i64, t->cbuf, &bi, 1, ""), "setbase");
-   LLVMValueRef side = LLVMBuildLoad2(t->b, t->i64,
-      LLVMBuildGEP2(t->b, t->i64, t->cbuf, &si, 1, ""), "sideband");
+   LLVMValueRef base = vp_launch_invariant_load(t, LLVMBuildLoad2(t->b, t->i64,
+      LLVMBuildGEP2(t->b, t->i64, t->cbuf, &bi, 1, ""), "setbase"));
+   LLVMValueRef side = vp_launch_invariant_load(t, LLVMBuildLoad2(t->b, t->i64,
+      LLVMBuildGEP2(t->b, t->i64, t->cbuf, &si, 1, ""), "sideband"));
    LLVMValueRef slot = LLVMBuildLShr(t->b, LLVMBuildSub(t->b, desc, base, ""),
       LLVMConstInt(t->i64, util_logbase2(sizeof(struct lp_descriptor)), false), "slot");
    return LLVMBuildAdd(t->b, side,
@@ -3891,7 +3956,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       }
       LLVMValueRef idx = intr_src(t, in, 0);
       LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->cbuf, &idx, 1, "");
-      LLVMValueRef v   = LLVMBuildLoad2(t->b, t->i64, gep, "bufbase");
+      LLVMValueRef v   = vp_launch_invariant_load(t, LLVMBuildLoad2(t->b, t->i64, gep, "bufbase"));
       ssa_set(t, in->def.index, 0, v);
       break;
    }
@@ -3924,7 +3989,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          if (t->cbuf) {
             LLVMValueRef idx = intr_src(t, in, 0);
             LLVMValueRef gep = LLVMBuildGEP2(t->b, t->i64, t->cbuf, &idx, 1, "");
-            base = LLVMBuildLoad2(t->b, t->i64, gep, "ubobase");
+            base = vp_launch_invariant_load(t, LLVMBuildLoad2(t->b, t->i64, gep, "ubobase"));
          } else {
             base = LLVMConstInt(t->i64, 0, false);
          }
@@ -3957,6 +4022,12 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          break;
       }
       unsigned     esz  = in->def.bit_size / 8u;
+      /* No shader store reaches a UBO. An SSBO is left alone even when NIR
+       * calls it reorderable: nir_opt_access infers that from `readonly`
+       * alone, and a readonly binding may alias one that this dispatch
+       * writes. A bounds-checked access is left alone too: past the end it
+       * reads the entry block's zero slot, an alloca the entry block stores. */
+      const bool inv = !limit && in->intrinsic == nir_intrinsic_load_ubo;
       for (unsigned c = 0; c < in->def.num_components; c++) {
          LLVMValueRef a = LLVMBuildAdd(t->b, addr,
             LLVMConstInt(t->i64, c * esz, false), "");
@@ -3965,7 +4036,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
                LLVMBuildAdd(t->b, off, LLVMConstInt(t->i64, c * esz, false), ""), esz),
                a, false);
          LLVMValueRef p = LLVMBuildIntToPtr(t->b, a, t->ptr, "");
-         ssa_set(t, in->def.index, c, vp_load_mem(t, in->def.bit_size, p, "buf"));
+         ssa_set(t, in->def.index, c, vp_load_mem_ex(t, in->def.bit_size, p, "buf", inv));
       }
       break;
    }
@@ -4082,7 +4153,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
       if (t->cbuf) {
          LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
          LLVMValueRef gep  = LLVMBuildGEP2(t->b, t->i64, t->cbuf, &zero, 1, "");
-         base = LLVMBuildLoad2(t->b, t->i64, gep, "pushbase");
+         base = vp_launch_invariant_load(t, LLVMBuildLoad2(t->b, t->i64, gep, "pushbase"));
       } else {
          base = LLVMConstInt(t->i64, 0, false);
       }
@@ -4093,7 +4164,7 @@ emit_intrinsic(struct vp_tr *t, nir_intrinsic_instr *in)
          LLVMValueRef a = LLVMBuildAdd(t->b, addr,
             LLVMConstInt(t->i64, c * esz, false), "");
          LLVMValueRef p = LLVMBuildIntToPtr(t->b, a, t->ptr, "");
-         ssa_set(t, in->def.index, c, vp_load_mem(t, in->def.bit_size, p, "push"));
+         ssa_set(t, in->def.index, c, vp_load_mem_ex(t, in->def.bit_size, p, "push", true));
       }
       break;
    }
@@ -5182,11 +5253,29 @@ emit_cube_face_fx(struct vp_tr *t, LLVMValueRef sc, LLVMValueRef tc, LLVMValueRe
 static LLVMValueRef
 tex_uni(struct vp_tr *t, LLVMValueRef c)
 {
-   if (!t->tex_desc_mode)
+   /* A condition a texture-class variant folded (t->tex_key) stays a
+    * constant, so its branch folds away: the marker would hide it. */
+   if (!t->tex_desc_mode || LLVMIsConstant(c))
       return c;
    LLVMValueRef z = LLVMBuildZExt(t->b, c, t->i32, "");
    return LLVMBuildICmp(t->b, LLVMIntNE, emit_vx_uniform(t, z),
                         LLVMConstInt(t->i32, 0, false), "uni_c");
+}
+
+/* Texture-class variants: an i1 constant for a descriptor test the key of the
+ * op being emitted (t->tex_key, VP_TEXKEY_*) answers, and the key's route. The
+ * tests fold the same way vp_tex_key_of (vp_context.c) classifies the
+ * descriptor; a test without a key reads the descriptor as before. */
+static LLVMValueRef
+tex_key_const(struct vp_tr *t, bool v)
+{
+   return LLVMConstInt(LLVMInt1TypeInContext(t->ctx), v ? 1 : 0, false);
+}
+
+static unsigned
+tex_key_route(const struct vp_tr *t)
+{
+   return t->tex_key & VP_TEXKEY_ROUTE;
 }
 
 /* Whether a sample takes the software sampler for its descriptor: the TEX unit
@@ -5197,6 +5286,9 @@ static LLVMValueRef
 emit_tex_use_sw(struct vp_tr *t)
 {
    if (t->tex_desc_mode) {
+      /* a keyed variant is hardware-route (tex_key_for) */
+      if (t->tex_key && !t->tex_off_bits)
+         return tex_key_const(t, false);
       /* Descriptor mode: the unit reads the descriptors the driver marked
        * (GFX_SW_TEX_FILTER_HW_DESC); a texel offset into a mipmapped texture
        * stays software, as on the stage path. */
@@ -5924,7 +6016,7 @@ emit_tex_gather_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef x, LLVMVa
       ? LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, emit_tex_filter_word(t),
            LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE, false), ""), zero, "tg4_wide")
       : LLVMConstInt(LLVMInt1TypeInContext(t->ctx), 0, false);
-   LLVMBuildCondBr(t->b, LLVMBuildOr(t->b, emit_tex_use_sw(t), g_wide, ""), bb_sw, bb_hw);
+   emit_tex_sw_branch(t, LLVMBuildOr(t->b, emit_tex_use_sw(t), g_wide, ""), bb_sw, bb_hw);
 
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
    emit_tex_gather(t, NULL, x, y, layer);
@@ -6237,9 +6329,6 @@ emit_tex_filter_word(struct vp_tr *t)
    LLVMValueRef p = LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &off, 1, "filter_p");
    return LLVMBuildLoad2(t->b, t->i32, p, "filter");
 }
-
-/* The identity view's swizzle word (1672, see emit_tex_swizzle_word). */
-#define VP_TEX_SWIZZLE_IDENTITY (0u | 1u << 3 | 2u << 6 | 3u << 9)
 
 /* The bound view's component swizzle word (gfx_sw_texstate_t.swizzle):
  * r | g<<3 | b<<6 | a<<9, each field a PIPE_SWIZZLE_* (0..3 = R/G/B/A source
@@ -6699,8 +6788,8 @@ emit_tex_aniso(struct vp_tr *t, LLVMValueRef uf, LLVMValueRef vf, LLVMValueRef b
    LLVMValueRef oa = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, aniso), false);
    LLVMValueRef amax = LLVMBuildLoad2(t->b, t->i32,
       LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &oa, 1, ""), "aniso_max");
-   LLVMValueRef on = LLVMBuildICmp(t->b, LLVMIntUGT, amax, LLVMConstInt(t->i32, 1, false),
-                                   "aniso_on");
+   LLVMValueRef on = t->tex_key ? tex_key_const(t, t->tex_key & VP_TEXKEY_ANISO)
+      : LLVMBuildICmp(t->b, LLVMIntUGT, amax, LLVMConstInt(t->i32, 1, false), "aniso_on");
    LLVMValueRef w0, h0;
    emit_tex_mip0_dims(t, &w0, &h0);
    LLVMValueRef wf = LLVMBuildUIToFP(t->b, w0, t->f32, ""), hf = LLVMBuildUIToFP(t->b, h0, t->f32, "");
@@ -6822,6 +6911,8 @@ vp_tex_aniso_sw(void)
 static LLVMValueRef
 emit_tex_aniso_on(struct vp_tr *t)
 {
+   if (t->tex_key)
+      return tex_key_const(t, t->tex_key & VP_TEXKEY_ANISO);
    LLVMValueRef oa = LLVMConstInt(t->i32, offsetof(gfx_sw_texstate_t, aniso), false);
    LLVMValueRef amax = LLVMBuildLoad2(t->b, t->i32,
       LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &oa, 1, ""), "aniso_max");
@@ -7501,11 +7592,19 @@ emit_tex_wide_conds(struct vp_tr *t, LLVMValueRef *wide, LLVMValueRef *wide4)
    if (!vp_compile_tex_fmt() || !t->tex_wide)
       return;
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
-   LLVMValueRef fw = emit_tex_filter_word(t);
-   *wide = tex_uni(t, LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, fw,
-      LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE, false), ""), zero, "hw_wide"));
-   LLVMValueRef w4 = LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, fw,
-      LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE4, false), ""), zero, "hw_wide4");
+   LLVMValueRef w4;
+   if (t->tex_key) {
+      /* a texture-class variant: the key's route */
+      const unsigned r = tex_key_route(t);
+      *wide = tex_key_const(t, r == VP_TEXKEY_ROUTE_W2 || r == VP_TEXKEY_ROUTE_W4);
+      w4 = tex_key_const(t, r == VP_TEXKEY_ROUTE_W4);
+   } else {
+      LLVMValueRef fw = emit_tex_filter_word(t);
+      *wide = tex_uni(t, LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, fw,
+         LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE, false), ""), zero, "hw_wide"));
+      w4 = LLVMBuildICmp(t->b, LLVMIntNE, LLVMBuildAnd(t->b, fw,
+         LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE4, false), ""), zero, "hw_wide4");
+   }
    if ((t->tex_read_mask & 0xfu) != 0xfu)
       w4 = LLVMBuildAnd(t->b, w4, emit_tex_reads_ba(t, t->tex_read_mask), "");
    *wide4 = tex_uni(t, w4);
@@ -7657,7 +7756,7 @@ emit_tex_shadow_arms_begin(struct vp_tr *t, LLVMValueRef layer)
       LLVMAppendBasicBlockInContext(t->ctx, fn, "shadow_hw"),
       LLVMAppendBasicBlockInContext(t->ctx, fn, "shadow_merge"),
    };
-   LLVMBuildCondBr(t->b, emit_tex_shadow_use_sw(t, layer), bb_sw, a.hw);
+   emit_tex_sw_branch(t, emit_tex_shadow_use_sw(t, layer), bb_sw, a.hw);
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
    return a;
 }
@@ -8019,7 +8118,7 @@ emit_tex_3d_arms(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa, LLVMVa
    LLVMBasicBlockRef bb_hw = LLVMAppendBasicBlockInContext(t->ctx, fn, "t3_hw");
    LLVMBasicBlockRef bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "t3_merge");
    /* the route reads the descriptor alone: uniform, no split/join */
-   LLVMBuildCondBr(t->b, tex_uni(t, emit_tex_use_sw(t)), bb_sw, bb_hw);
+   emit_tex_sw_branch(t, tex_uni(t, emit_tex_use_sw(t)), bb_sw, bb_hw);
 
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
    {
@@ -8540,7 +8639,7 @@ emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMVal
             VX_TEX_FILTER_BILINEAR | GFX_SW_TEX_FILTER_MIN_BILINEAR, false), ""),
          zero, ""), "seamless_linear");
    /* Both tests read the descriptor alone: uniform in descriptor mode. */
-   LLVMBuildCondBr(t->b, tex_uni(t, emit_tex_use_sw(t)), bb_sw, bb_chk);
+   emit_tex_sw_branch(t, tex_uni(t, emit_tex_use_sw(t)), bb_sw, bb_chk);
    LLVMPositionBuilderAtEnd(t->b, bb_chk);
    LLVMValueRef u, v, face, wide, wide4;
    emit_cube_face_fx(t, sc, tc, rc, &u, &v, &face);
@@ -8595,7 +8694,7 @@ emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMVal
       emit_vote_any(t, LLVMBuildZExt(t->b, nearest, t->i32, "")), zero, "cube_any_nearest");
    LLVMValueRef edge_ok = LLVMBuildAnd(t->b, LLVMBuildAnd(t->b, pot, avg, ""),
                                        LLVMBuildNot(t->b, any_bad, ""), "cube_edge_ok");
-   LLVMBuildCondBr(t->b, tex_uni(t, edge_ok), bb_edge, bb_sw);
+   emit_tex_sw_branch(t, tex_uni(t, LLVMBuildNot(t->b, edge_ok, "")), bb_sw, bb_edge);
 
    LLVMPositionBuilderAtEnd(t->b, bb_edge);
    LLVMValueRef ew, ew4, ev[4], ev2[4];
@@ -8717,7 +8816,7 @@ emit_tex_2d_ff_aniso(struct vp_tr *t, nir_tex_instr *tex, unsigned coord_ssa,
    LLVMBasicBlockRef bb_hwa = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_hw_aniso");
    LLVMBasicBlockRef bb_hwi = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_hw_iso");
    LLVMBasicBlockRef bb_mg  = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_merge");
-   LLVMBuildCondBr(t->b, use_sw, bb_sw, bb_hw);
+   emit_tex_sw_branch(t, use_sw, bb_sw, bb_hw);
 
    /* software sampler: the format is beyond the unit */
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
@@ -8779,13 +8878,27 @@ emit_tex_sample_desc_f32(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef use_s
 {
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
    LLVMValueRef fast = LLVMBuildNot(t->b, use_sw, "");
-   if (vp_compile_tex_fmt() && t->tex_wide) {
-      LLVMValueRef fw = emit_tex_filter_word(t);
-      fast = LLVMBuildAnd(t->b, fast, LLVMBuildICmp(t->b, LLVMIntEQ, LLVMBuildAnd(t->b, fw,
-         LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE, false), ""), zero, ""), "");
+   if (t->tex_key) {
+      /* a texture-class variant: the fast arm is the narrow class with the
+       * identity swizzle, which the key names */
+      const unsigned r = tex_key_route(t);
+      /* use_sw is the route's constant here: an op with a texel offset never
+       * takes descriptor mode (emit_tex_desc_eligible), so tex_off_bits is
+       * NULL. Kept in the predicate so the fast arm stays exact if that
+       * changes (emit_tex_use_sw keeps the offset's mip test dynamic). */
+      assert(!t->tex_off_bits);
+      fast = LLVMBuildAnd(t->b, fast, tex_key_const(t, (r == VP_TEXKEY_ROUTE_N ||
+                               !(vp_compile_tex_fmt() && t->tex_wide)) &&
+                              (t->tex_key & VP_TEXKEY_SWZ_ID)), "tex_fast");
+   } else {
+      if (vp_compile_tex_fmt() && t->tex_wide) {
+         LLVMValueRef fw = emit_tex_filter_word(t);
+         fast = LLVMBuildAnd(t->b, fast, LLVMBuildICmp(t->b, LLVMIntEQ, LLVMBuildAnd(t->b, fw,
+            LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_HW_WIDE, false), ""), zero, ""), "");
+      }
+      fast = LLVMBuildAnd(t->b, fast, LLVMBuildICmp(t->b, LLVMIntEQ, emit_tex_swizzle_word(t),
+                          LLVMConstInt(t->i32, VP_TEX_SWIZZLE_IDENTITY, false), ""), "tex_fast");
    }
-   fast = LLVMBuildAnd(t->b, fast, LLVMBuildICmp(t->b, LLVMIntEQ, emit_tex_swizzle_word(t),
-                       LLVMConstInt(t->i32, VP_TEX_SWIZZLE_IDENTITY, false), ""), "tex_fast");
    const unsigned nc = MIN2(tex->def.num_components, 4);
    LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
    LLVMBasicBlockRef bb_f = LLVMAppendBasicBlockInContext(t->ctx, fn, "texf_fast");
@@ -8807,7 +8920,7 @@ emit_tex_sample_desc_f32(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef use_s
    LLVMBasicBlockRef bb_sw = LLVMAppendBasicBlockInContext(t->ctx, fn, "texd_sw");
    LLVMBasicBlockRef bb_hw = LLVMAppendBasicBlockInContext(t->ctx, fn, "texd_hw");
    LLVMBasicBlockRef bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "texd_merge");
-   LLVMBuildCondBr(t->b, tex_uni(t, use_sw), bb_sw, bb_hw);
+   emit_tex_sw_branch(t, tex_uni(t, use_sw), bb_sw, bb_hw);
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
    LLVMValueRef slot = emit_tex_sw_f32(t, ux, vx, h_lod, h_filter);
    LLVMValueRef sv[4], hv[4], fv[4], gv[4];
@@ -8914,6 +9027,12 @@ emit_tex_fetch_desc_f32(struct vp_tr *t, LLVMValueRef x, LLVMValueRef y, LLVMVal
     * arm, off the hardware path. */
    LLVMValueRef any_oob = LLVMBuildICmp(t->b, LLVMIntNE,
       emit_vote_any(t, LLVMBuildZExt(t->b, oob, t->i32, "")), zero, "txf_any_oob");
+   if (t->tex_key) {
+      /* a texture-class variant: the route and NPOT tests are the key's */
+      const unsigned r = tex_key_route(t);
+      wide = tex_key_const(t, r == VP_TEXKEY_ROUTE_W2 || r == VP_TEXKEY_ROUTE_W4);
+      npot = tex_key_const(t, t->tex_key & VP_TEXKEY_NPOT);
+   }
    LLVMValueRef sw = LLVMBuildOr(t->b, LLVMBuildOr(t->b, emit_tex_use_sw(t), wide, ""),
                                  LLVMBuildOr(t->b, npot, any_oob, ""), "txf_sw");
    emit_cold_branch(t, sw, bb_sw, bb_hw);
@@ -9018,10 +9137,11 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
        tex->op != nir_texop_txs && tex->op != nir_texop_query_levels &&
        tex->op != nir_texop_texture_samples &&
        (tex->sampler_dim == GLSL_SAMPLER_DIM_2D || tex->sampler_dim == GLSL_SAMPLER_DIM_1D)) {
-      LLVMValueRef unnorm = LLVMBuildICmp(t->b, LLVMIntNE,
-         LLVMBuildAnd(t->b, emit_tex_filter_word(t),
-                      LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_UNNORM, false), ""),
-         LLVMConstInt(t->i32, 0, false), "unnorm");
+      LLVMValueRef unnorm = t->tex_key ? tex_key_const(t, t->tex_key & VP_TEXKEY_UNNORM)
+         : LLVMBuildICmp(t->b, LLVMIntNE,
+              LLVMBuildAnd(t->b, emit_tex_filter_word(t),
+                           LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_UNNORM, false), ""),
+              LLVMConstInt(t->i32, 0, false), "unnorm");
       LLVMValueRef w0, h0;
       emit_tex_mip0_dims(t, &w0, &h0);
       LLVMValueRef uf = LLVMBuildBitCast(t->b, u, t->f32, "");
@@ -9295,7 +9415,7 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
       LLVMBasicBlockRef bb_sw = LLVMAppendBasicBlockInContext(t->ctx, fn, "texa_sw");
       LLVMBasicBlockRef bb_hw = LLVMAppendBasicBlockInContext(t->ctx, fn, "texa_hw");
       LLVMBasicBlockRef bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "texa_merge");
-      LLVMBuildCondBr(t->b, emit_tex_use_sw(t), bb_sw, bb_hw);
+      emit_tex_sw_branch(t, emit_tex_use_sw(t), bb_sw, bb_hw);
       LLVMPositionBuilderAtEnd(t->b, bb_sw);
       emit_tex_array(t, NULL, ux, vx, layer, r_lod, r_filter);
       LLVMBuildBr(t->b, bb_mg);
@@ -9587,7 +9707,7 @@ emit_tex_sample(struct vp_tr *t, nir_tex_instr *tex)
    LLVMBasicBlockRef bb_sw = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_sw");
    LLVMBasicBlockRef bb_hw = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_hw");
    LLVMBasicBlockRef bb_mg = LLVMAppendBasicBlockInContext(t->ctx, fn, "tex_merge");
-   LLVMBuildCondBr(t->b, use_sw, bb_sw, bb_hw);
+   emit_tex_sw_branch(t, use_sw, bb_sw, bb_hw);
 
    LLVMPositionBuilderAtEnd(t->b, bb_sw);
    LLVMValueRef texel_sw = tex_f32_scratch(t);
@@ -9853,7 +9973,12 @@ emit_tex_desc_csrw(struct vp_tr *t, LLVMValueRef h)
    LLVMValueRef ia = LLVMGetInlineAsm(fty, s, strlen(s), "r", 1, true, false,
                                       LLVMInlineAsmDialectATT, false);
    LLVMValueRef a[1] = { h };
-   vp_convergent(t, LLVMBuildCall2(t->b, fty, ia, a, 1, ""));
+   LLVMValueRef call = vp_convergent(t, LLVMBuildCall2(t->b, fty, ia, a, 1, ""));
+   /* Only a keyed (hardware-route) variant lets LICM hoist the descriptor
+    * fields past the csrw: in a loop that can call the software sampler they
+    * stay live across the call and spill. Other kernels keep them in the loop. */
+   if (t->tex_key)
+      vp_returns(t, call);
 }
 
 /* VORTEXPIPE_TEX_DESC_BAD=1: a known-bad control for tests/vulkan/tex_desc --
@@ -9870,6 +9995,94 @@ emit_tex_desc_bad_csrw(void)
    return bad;
 }
 
+/* Texture-class variants: the key byte the kernel is compiled with for `tex`,
+ * from the fixed descriptor pair it names (vp_nir_tex_keyed), or 0 for none. */
+static uint8_t
+tex_key_for(const struct vp_tr *t, const nir_tex_instr *tex)
+{
+   struct vp_tex_pair p;
+   if (!t->tex_keys || !vp_tex_instr_pair(tex, &p))
+      return 0;
+   for (unsigned i = 0; i < t->tex_keys->n; i++) {
+      if (!memcmp(&t->tex_keys->pair[i], &p, sizeof p)) {
+         const uint8_t k = t->tex_keys->key[i];
+         /* vp_cs_select keys hardware routes only: a software route runs the
+          * generic kernel */
+         assert(!(k & VP_TEXKEY_VALID) || (k & VP_TEXKEY_ROUTE) != VP_TEXKEY_ROUTE_SW);
+         return (k & VP_TEXKEY_VALID) ? k : 0;
+      }
+   }
+   return 0;
+}
+
+static LLVMValueRef
+tex_desc_u32(struct vp_tr *t, size_t off, const char *name)
+{
+   LLVMValueRef o = LLVMConstInt(t->i32, off, false);
+   return LLVMBuildLoad2(t->b, t->i32,
+      LLVMBuildGEP2(t->b, t->i8, t->fs_texstate, &o, 1, ""), name);
+}
+
+/* VORTEXPIPE_TEX_KEY_CHECK: classify the descriptor the op reads, as
+ * vp_tex_key_of does on the host, and OR 1 into the word at
+ * VP_DESC_SLOT_TEXKEY when it is not the class t->tex_key names. */
+static void
+emit_tex_key_check(struct vp_tr *t)
+{
+   LLVMValueRef zero = LLVMConstInt(t->i32, 0, false), one = LLVMConstInt(t->i32, 1, false);
+   LLVMValueRef fw = emit_tex_filter_word(t);
+#define TK_BIT(v, m) LLVMBuildICmp(t->b, LLVMIntNE, \
+      LLVMBuildAnd(t->b, (v), LLVMConstInt(t->i32, (m), false), ""), zero, "")
+   LLVMValueRef desc = TK_BIT(fw, GFX_SW_TEX_FILTER_HW_DESC);
+   LLVMValueRef wide = TK_BIT(fw, GFX_SW_TEX_FILTER_HW_WIDE);
+   LLVMValueRef wide4 = TK_BIT(fw, GFX_SW_TEX_FILTER_HW_WIDE4);
+   LLVMValueRef route = LLVMBuildSelect(t->b, desc,
+      LLVMBuildSelect(t->b, wide,
+         LLVMBuildSelect(t->b, wide4, LLVMConstInt(t->i32, VP_TEXKEY_ROUTE_W4, false),
+                         LLVMConstInt(t->i32, VP_TEXKEY_ROUTE_W2, false), ""),
+         LLVMConstInt(t->i32, VP_TEXKEY_ROUTE_N, false), ""),
+      LLVMConstInt(t->i32, VP_TEXKEY_ROUTE_SW, false), "tk_route");
+   LLVMValueRef k = LLVMBuildOr(t->b, route, LLVMConstInt(t->i32, VP_TEXKEY_VALID, false), "");
+#define TK_OR(c, m) k = LLVMBuildOr(t->b, k, LLVMBuildSelect(t->b, (c), \
+      LLVMConstInt(t->i32, (m), false), zero, ""), "")
+   TK_OR(LLVMBuildICmp(t->b, LLVMIntEQ, emit_tex_swizzle_word(t),
+                       LLVMConstInt(t->i32, VP_TEX_SWIZZLE_IDENTITY, false), ""), VP_TEXKEY_SWZ_ID);
+   TK_OR(TK_BIT(fw, GFX_SW_TEX_FILTER_UNNORM), VP_TEXKEY_UNNORM);
+   TK_OR(LLVMBuildICmp(t->b, LLVMIntUGT, tex_desc_u32(t, offsetof(gfx_sw_texstate_t, aniso), ""),
+                       one, ""), VP_TEXKEY_ANISO);
+   LLVMValueRef ld = tex_desc_u32(t, offsetof(gfx_sw_texstate_t, logdim), "");
+   LLVMValueRef c31 = LLVMConstInt(t->i32, 31, false);
+   LLVMValueRef p2w = LLVMBuildShl(t->b, one,
+      LLVMBuildAnd(t->b, ld, c31, ""), "");
+   LLVMValueRef p2h = LLVMBuildShl(t->b, one,
+      LLVMBuildAnd(t->b, LLVMBuildLShr(t->b, ld, LLVMConstInt(t->i32, 16, false), ""), c31, ""), "");
+   LLVMValueRef w0 = tex_desc_u32(t, offsetof(gfx_sw_texstate_t, width), "");
+   LLVMValueRef h0 = tex_desc_u32(t, offsetof(gfx_sw_texstate_t, height), "");
+   LLVMValueRef npot = LLVMBuildOr(t->b,
+      LLVMBuildAnd(t->b, LLVMBuildICmp(t->b, LLVMIntNE, w0, zero, ""),
+                   LLVMBuildICmp(t->b, LLVMIntNE, w0, p2w, ""), ""),
+      LLVMBuildAnd(t->b, LLVMBuildICmp(t->b, LLVMIntNE, h0, zero, ""),
+                   LLVMBuildICmp(t->b, LLVMIntNE, h0, p2h, ""), ""), "");
+   TK_OR(npot, VP_TEXKEY_NPOT);
+#undef TK_OR
+#undef TK_BIT
+   LLVMValueRef si = LLVMConstInt(t->i32, VP_DESC_SLOT_TEXKEY, false);
+   LLVMValueRef flag = LLVMBuildLoad2(t->b, t->i64,
+      LLVMBuildGEP2(t->b, t->i64, t->cbuf, &si, 1, ""), "texkey_flag");
+   LLVMValueRef bad = LLVMBuildAnd(t->b,
+      LLVMBuildICmp(t->b, LLVMIntNE, k, LLVMConstInt(t->i32, t->tex_key, false), ""),
+      LLVMBuildICmp(t->b, LLVMIntNE, flag, LLVMConstInt(t->i64, 0, false), ""), "texkey_bad");
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_bad = LLVMAppendBasicBlockInContext(t->ctx, fn, "texkey_bad");
+   LLVMBasicBlockRef bb_ok = LLVMAppendBasicBlockInContext(t->ctx, fn, "texkey_ok");
+   emit_cold_branch(t, bad, bb_bad, bb_ok);
+   LLVMPositionBuilderAtEnd(t->b, bb_bad);
+   LLVMBuildAtomicRMW(t->b, LLVMAtomicRMWBinOpOr, LLVMBuildIntToPtr(t->b, flag, t->ptr, ""),
+                      one, LLVMAtomicOrderingMonotonic, /*singleThread*/ false);
+   LLVMBuildBr(t->b, bb_ok);
+   LLVMPositionBuilderAtEnd(t->b, bb_ok);
+}
+
 static void
 emit_tex_desc_take(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef h)
 {
@@ -9884,6 +10097,8 @@ emit_tex_desc_take(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef h)
    t->tex_wide = true;
    t->tex_stage = 0;
    t->tex_desc_mode = true;
+   if (t->tex_key && t->tex_key_check && t->cbuf)
+      emit_tex_key_check(t);
    emit_tex_sample(t, tex);
    t->tex_desc_mode = false;
    t->fs_texstate = saved_ts;
@@ -9912,7 +10127,10 @@ emit_tex_desc(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef ts_addr)
    LLVMValueRef h = LLVMBuildIntCast2(t->b, ts_addr, t->iptr, false, "desc_h");
    /* A warp-uniform handle: one trip, so no loop, ballots or result slots. */
    if (emit_tex_handle_uniform(t, tex) && !emit_tex_desc_bad_csrw()) {
+      /* a texture-class variant samples its fixed pairs as the key's class */
+      t->tex_key = tex_key_for(t, tex);
       emit_tex_desc_take(t, tex, h);
+      t->tex_key = 0;
       return;
    }
    /* Any other op takes the loop, a dynamically uniform handle one trip: NIR's own
@@ -14711,6 +14929,12 @@ vp_nir_has_intrinsic(nir_shader *nir, nir_intrinsic_op op)
    return false;
 }
 
+/* The texture classes vp_nir_to_llvm_keyed compiles for, handed to the
+ * translation of the calling thread (its many entry points share one impl). */
+static thread_local const struct vp_tex_keys *vp_tr_tex_keys;
+static thread_local bool vp_tr_tex_key_check;
+static thread_local bool vp_tr_plain;
+
 static bool
 vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
                     struct vp_vs_layout *out_vs,
@@ -14767,6 +14991,14 @@ vp_nir_to_llvm_impl(struct nir_shader *nir, char **out_ir,
    }
 
    struct vp_tr t = {0};
+   t.tex_keys = vp_tr_tex_keys;
+   t.tex_key_check = vp_tr_tex_key_check;
+   /* A non-fragment graphics stage samples in descriptor mode, where a
+    * software route is a branch in the shader (a fragment shader's route is
+    * chosen per draw): plain, as a compute kernel that may take one. */
+   t.plain = vp_tr_plain ||
+             (nir->info.stage != MESA_SHADER_FRAGMENT &&
+              !gl_shader_stage_is_compute(nir->info.stage) && vp_nir_uses_tex(nir));
    t.tfu = vp_compile_tfu() &&
            !(nir->info.float_controls_execution_mode & FLOAT_CONTROLS_DENORM_PRESERVE_FP32);
    t.tfu_div = t.tfu && vp_compile_tfu_div();
@@ -15604,6 +15836,21 @@ vp_nir_to_llvm(struct nir_shader *nir, char **out_ir,
 }
 
 bool
+vp_nir_to_llvm_keyed(struct nir_shader *nir, char **out_ir, bool device_scratch,
+                     const struct vp_tex_keys *keys, bool check, bool plain)
+{
+   vp_tr_tex_keys = keys;
+   vp_tr_tex_key_check = keys && check;
+   vp_tr_plain = plain;
+   const bool ok = vp_nir_to_llvm(nir, out_ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24,
+                                  0, device_scratch, 0);
+   vp_tr_tex_keys = NULL;
+   vp_tr_tex_key_check = false;
+   vp_tr_plain = false;
+   return ok;
+}
+
+bool
 vp_nir_to_llvm_vs(struct nir_shader *nir, char **out_ir,
                   struct vp_vs_layout *out_vs,
                   const struct vp_vs_fetch_key *fetch)
@@ -16011,6 +16258,32 @@ vp_nir_tex_pairs(struct nir_shader *nir, struct vp_tex_pair **out)
    }
    *out = pairs;
    return (int)n;
+}
+
+bool
+vp_nir_tex_keyed(struct nir_shader *nir, struct vp_tex_keys *out)
+{
+   memset(out, 0, sizeof *out);
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            struct vp_tex_pair p;
+            if (!vp_tex_instr_pair(nir_instr_as_tex(instr), &p))
+               return false;
+            unsigned k = 0;
+            while (k < out->n && memcmp(&out->pair[k], &p, sizeof p))
+               k++;
+            if (k < out->n)
+               continue;
+            if (out->n == VP_TEX_KEYS_MAX)
+               return false;
+            out->pair[out->n++] = p;
+         }
+      }
+   }
+   return out->n > 0;
 }
 
 int

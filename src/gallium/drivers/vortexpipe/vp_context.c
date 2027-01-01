@@ -131,6 +131,199 @@ static void vp_forget_startup_fs(struct vp_context *vp, const struct vp_cso *cso
 
 static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT];
 
+/* ---- texture-class kernel variants ------------------------------------ *
+ * A compute kernel whose texture ops all name fixed descriptor pairs is
+ * compiled per class of the textures a dispatch binds there (struct
+ * vp_tex_keys): the descriptor tests of its TEX path fold to constants, so
+ * each class has a sample loop and a register allocation of its own. The
+ * generic kernel runs what no variant covers. VORTEXPIPE_TEX_VARIANTS=0 turns
+ * the variants off; VORTEXPIPE_TEX_KEY_CHECK=1 makes every keyed op check the
+ * class of the descriptor it reads and the dispatch abort on a mismatch
+ * (VORTEXPIPE_TEX_KEY_BAD=1 is its known-bad control, see vp_cs_compile). */
+
+static bool
+vp_cs_variants_on(const struct vp_screen *vps)
+{
+   static int env = -1;
+   if (env < 0) {
+      const char *e = getenv("VORTEXPIPE_TEX_VARIANTS");
+      env = !(e && e[0] == '0');
+   }
+   return env && vps && vps->has_tex_desc && vp_compile_tex_desc();
+}
+
+static bool
+vp_tex_key_check(void)
+{
+   static int env = -1;
+   if (env < 0) {
+      const char *e = getenv("VORTEXPIPE_TEX_KEY_CHECK");
+      env = e && e[0] == '1';
+   }
+   return env;
+}
+
+/* The class of a texture as its descriptor-mode TEX path tests it
+ * (VP_TEXKEY_*): the translator folds exactly these tests on a key, and its
+ * VORTEXPIPE_TEX_KEY_CHECK code classifies the same words the same way. */
+static uint8_t
+vp_tex_key_of(const gfx_sw_texstate_t *ts)
+{
+   const uint32_t f = ts->filter;
+   const unsigned route = !(f & GFX_SW_TEX_FILTER_HW_DESC)  ? VP_TEXKEY_ROUTE_SW
+                        : !(f & GFX_SW_TEX_FILTER_HW_WIDE)  ? VP_TEXKEY_ROUTE_N
+                        : !(f & GFX_SW_TEX_FILTER_HW_WIDE4) ? VP_TEXKEY_ROUTE_W2
+                                                            : VP_TEXKEY_ROUTE_W4;
+   uint8_t k = VP_TEXKEY_VALID | route;
+   if (ts->swizzle == VP_TEX_SWIZZLE_IDENTITY)
+      k |= VP_TEXKEY_SWZ_ID;
+   if (f & GFX_SW_TEX_FILTER_UNNORM)
+      k |= VP_TEXKEY_UNNORM;
+   if (ts->aniso > 1)
+      k |= VP_TEXKEY_ANISO;
+   const uint32_t p2w = 1u << (ts->logdim & 31u), p2h = 1u << ((ts->logdim >> 16) & 31u);
+   if ((ts->width && ts->width != p2w) || (ts->height && ts->height != p2h))
+      k |= VP_TEXKEY_NPOT;
+   return k;
+}
+
+/* Compile the kernel for `key` (in cs_keys pair order), or the generic kernel
+ * for NULL, into *out; `built` (with a key) receives the key compiled, which
+ * VORTEXPIPE_TEX_KEY_BAD corrupts. */
+static bool
+vp_cs_compile(const struct vp_cso *cso, const uint8_t *key, uint8_t *built,
+              void **out, size_t *out_size)
+{
+   *out = NULL;
+   *out_size = 0;
+   struct vp_tex_keys keys = cso->cs_keys;
+   if (key) {
+      memcpy(keys.key, key, sizeof keys.key);
+      /* VORTEXPIPE_TEX_KEY_BAD=1: the known-bad control of the check -- every
+       * variant is compiled for the wrong swizzle class, so a run with
+       * VORTEXPIPE_TEX_KEY_CHECK=1 must abort. */
+      const char *bad = getenv("VORTEXPIPE_TEX_KEY_BAD");
+      if (bad && bad[0] == '1') {
+         if (vp_tex_key_check()) {
+            for (unsigned i = 0; i < keys.n; i++)
+               keys.key[i] ^= VP_TEXKEY_SWZ_ID;
+         } else {
+            mesa_logw("vortexpipe: VORTEXPIPE_TEX_KEY_BAD ignored without "
+                      "VORTEXPIPE_TEX_KEY_CHECK=1");
+         }
+      }
+   }
+   if (key && built)
+      memcpy(built, keys.key, VP_TEX_KEYS_MAX);
+   struct nir_shader *nir = nir_shader_clone(NULL, cso->cs_nir);
+   if (!nir)
+      return false;
+   char *ir = NULL;
+   bool ok = false;
+   /* the generic kernel runs the software routes: plain */
+   if (vp_nir_to_llvm_keyed(nir, &ir, cso->rt_launch, key ? &keys : NULL,
+                            key && vp_tex_key_check(), !key)) {
+      ok = vp_compile_vxbin_block(ir, VP_STARTUP_FS,
+                                  vp_nir_uses_sw_abi(nir) ? VP_LINK_GFX_SW : 0u, NULL,
+                                  cso->cs_wg_threads, cso->lmem_size, out, out_size);
+      if (!ok)
+         mesa_loge("vortexpipe: .vxbin compile failed (%s kernel)",
+                   key ? "texture-class" : "generic");
+   } else {
+      mesa_logw("vortexpipe: NIR->LLVM unavailable (%s kernel)",
+                key ? "texture-class" : "generic");
+   }
+   vp_free_ir(ir);
+   ralloc_free(nir);
+   return ok;
+}
+
+/* The kernel a dispatch of `cso` runs, made its image (cso->vxbin): the
+ * variant for the classes of the textures bound at its pairs -- compiled on
+ * first need while the table has room -- else the generic kernel, compiled on
+ * first need. True when it is a variant. vxbin stays NULL when neither
+ * compiles. */
+static bool
+vp_cs_select(struct vp_cso *cso, const struct vp_cbufs *cb)
+{
+   uint8_t key[VP_TEX_KEYS_MAX] = { 0 };
+   bool keyed = true;
+   for (unsigned i = 0; keyed && i < cso->cs_keys.n; i++) {
+      const struct vp_tex_pair *p = &cso->cs_keys.pair[i];
+      /* Classify the entry the launch uploads and the kernel reads: a separate
+       * pair's (vp_build_tex_pairs, in cso->tex_pairs order), or a combined
+       * slot's heap entry (vp_build_tex_heap). None: the generic kernel. */
+      const gfx_sw_texstate_t *ts = NULL;
+      if (p->tex_cbuf != p->smp_cbuf || p->tex_off != p->smp_off) {
+         for (unsigned k = 0; !ts && cb->pairs && k < cso->num_tex_pairs; k++)
+            if (!memcmp(&cso->tex_pairs[k], p, sizeof *p))
+               ts = &cb->pairs[k];
+      } else if (p->tex_cbuf < GFX_FS_DESC_SLOTS) {
+         const struct vp_tex_heap *h = &cb->heap[p->tex_cbuf];
+         for (uint32_t k = 0; !ts && k < h->count; k++)
+            if (h->slot[k] == p->tex_off)
+               ts = &h->entries[k];
+      }
+      /* an all-zero pair entry is the null view: no HW_DESC, a software route */
+      key[i] = ts ? vp_tex_key_of(ts) : 0;
+      /* A software-route texture keeps the shared sampler path of the generic
+       * kernel: specializing its loop removes no descriptor work worth having
+       * (the sampler call dominates) and costs throughput. Only hardware
+       * routes take a variant. */
+      if (!ts || (key[i] & VP_TEXKEY_ROUTE) == VP_TEXKEY_ROUTE_SW)
+         keyed = false;
+   }
+
+   void *img = NULL;
+   size_t img_size = 0;
+   bool variant = false;
+   if (keyed) {
+      int found = -1;
+      for (unsigned i = 0; i < cso->num_cs_variants; i++) {
+         if (!memcmp(cso->cs_variants[i].key, key, sizeof key)) {
+            found = (int)i;
+            break;
+         }
+      }
+      if (found < 0 && cso->num_cs_variants < VP_MAX_CS_VARIANTS) {
+         struct vp_cs_variant *v = &cso->cs_variants[cso->num_cs_variants];
+         memset(v, 0, sizeof *v);
+         memcpy(v->key, key, sizeof key);
+         found = (int)cso->num_cs_variants++;
+         uint8_t built[VP_TEX_KEYS_MAX] = { 0 };
+         if (vp_cs_compile(cso, key, built, &v->vxbin, &v->vxbin_size))
+            vp_dbg("vortexpipe: compiled texture-class variant %d (key %02x %02x %02x %02x) "
+                   "-> %zu-byte .vxbin, %u registers", found, built[0], built[1], built[2],
+                   built[3], v->vxbin_size, vp_vxbin_regs_named(v->vxbin, v->vxbin_size));
+      } else if (found < 0) {
+         vp_dbg("vortexpipe: texture-class variant table full; the generic kernel runs");
+      }
+      if (found >= 0 && cso->cs_variants[found].vxbin) {
+         img = cso->cs_variants[found].vxbin;
+         img_size = cso->cs_variants[found].vxbin_size;
+         variant = true;
+      }
+   }
+   if (!img) {
+      if (!cso->cs_generic_tried) {
+         cso->cs_generic_tried = true;
+         if (vp_cs_compile(cso, NULL, NULL, &cso->cs_generic, &cso->cs_generic_size))
+            vp_dbg("vortexpipe: compiled the generic kernel -> %zu-byte .vxbin, %u registers",
+                   cso->cs_generic_size,
+                   vp_vxbin_regs_named(cso->cs_generic, cso->cs_generic_size));
+      }
+      img = cso->cs_generic;
+      img_size = cso->cs_generic_size;
+   }
+   if (img != cso->vxbin) {
+      /* one image at the compute address at a time */
+      vp_cso_evict_module(cso);
+      cso->vxbin = img;
+      cso->vxbin_size = img_size;
+   }
+   return variant;
+}
+
 /* create_compute_state returns a struct vp_cso* (llvmpipe's cso +
  * the compiled Vortex .vxbin); bind/delete unwrap it. */
 static void *
@@ -238,15 +431,30 @@ vp_create_compute_state(struct pipe_context *pipe,
       cso->typeless_indexed = vp_nir_typeless_indexed(cs_nir);
       cso->indexed_cbufs    = vp_nir_indexed_image_cbufs(cs_nir);
       cso->wg_pack          = !cso->rt_launch && vp_nir_wg_packable(cs_nir);
-      if (vp_nir_to_llvm(cs_nir, &ir, NULL, NULL, 1, 0, 0, 0, NULL, VP_FS_Z_UNORM24, 0,
-                         cso->rt_launch, 0)) {
+      cso->cs_wg_threads = si->workgroup_size_variable ? 0u :
+         (unsigned)si->workgroup_size[0] * si->workgroup_size[1] * si->workgroup_size[2];
+      if (vp_cs_variants_on(vps) && !cso->rt_launch &&
+          vp_nir_tex_keyed(cs_nir, &cso->cs_keys)) {
+         /* Texture-class variants: every texture op names fixed descriptor
+          * pairs, so the kernel is compiled at the dispatch that first binds
+          * a class of textures there (vp_cs_select); nothing is compiled yet. */
+         cso->cs_nir = cs_nir;
+         cs_nir = NULL;
+         vp_dbg("vortexpipe: compute shader %s: %u fixed texture pairs, "
+                "compiled per texture class at dispatch",
+                si->name ? si->name : "(unnamed)", cso->cs_keys.n);
+      } else if (vp_nir_to_llvm_keyed(cs_nir, &ir, cso->rt_launch, NULL, false,
+                                      /* a texture-sampling kernel without
+                                       * variants (VORTEXPIPE_TEX_VARIANTS=0, or
+                                       * not keyable: dynamic or heap textures)
+                                       * may take a software route: plain, as
+                                       * the generic kernel */
+                                      cso->bindless_tex)) {
          /* Launch bounds: a workgroup's warps must fit the register file
           * together, so a large one compiles for fewer registers. A packed
           * dispatch (wg_pack) runs single-invocation workgroups, one warp a
           * CTA; a variable size is not known here. */
-         const unsigned wg_threads = si->workgroup_size_variable ? 0u :
-            (unsigned)si->workgroup_size[0] * si->workgroup_size[1] *
-            si->workgroup_size[2];
+         const unsigned wg_threads = cso->cs_wg_threads;
          if (vp_compile_vxbin_block(ir, VP_STARTUP_FS,
                                     vp_nir_uses_sw_abi(cs_nir) ? VP_LINK_GFX_SW : 0u, NULL,
                                     wg_threads, si->shared_size,
@@ -295,7 +503,15 @@ vp_delete_compute_state(struct pipe_context *pipe, void *p)
    vp_forget_startup_fs(vp, cso);
    vp_cso_evict_module(cso);
    vp->lp_delete_compute_state(pipe, cso->lp_cso);
-   vp_free_blob(cso->vxbin);
+   if (cso->cs_nir) {
+      /* vxbin aliases a variant's image or the generic one */
+      for (unsigned i = 0; i < cso->num_cs_variants; i++)
+         vp_free_blob(cso->cs_variants[i].vxbin);
+      vp_free_blob(cso->cs_generic);
+      ralloc_free(cso->cs_nir);
+   } else {
+      vp_free_blob(cso->vxbin);
+   }
    free(cso->tex_pairs);
    FREE(cso);
 }
@@ -672,9 +888,9 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       why = VP_CPU_NO_DEVICE;
    else if (cso && cso->rtu_refused)
       why = (enum vp_cpu_reason)cso->rtu_refusal;
-   else if (!cso || !cso->vxbin)
+   else if (!cso || (!cso->vxbin && !cso->cs_nir))
       why = VP_CPU_NO_KERNEL;
-   if (vp->dev && cso && cso->vxbin) {
+   if (vp->dev && cso && (cso->vxbin || cso->cs_nir)) {
       struct vp_cbufs cb;
       memset(&cb, 0, sizeof cb);
       struct pipe_transfer *cxfer[GFX_FS_DESC_SLOTS] = { NULL };
@@ -708,6 +924,19 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
                                           cb.data, cb.size, &cb.partners))
          cb_ok = false;
       cb.num_pairs = cso->num_tex_pairs;
+      /* A kernel compiled per texture class: the one for the textures bound
+       * at its pairs now, or the generic one. */
+      bool keyed = false;
+      uint32_t texkey_bad = 0;
+      if (cb_ok && cso->cs_nir) {
+         keyed = vp_cs_select(cso, &cb);
+         if (!cso->vxbin) {
+            why = VP_CPU_NO_KERNEL;
+            cb_ok = false;
+         }
+         if (keyed && vp_tex_key_check())
+            cb.texkey_result = &texkey_bad;
+      }
       if (cb_ok) {
          /* Map any raw shader-buffer slots (e.g. the RT trace-ray command
           * buffer at slot 0) so vp_launch can relocate them into the arg block.
@@ -753,6 +982,14 @@ vp_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
                                    eff_grid, eff_block, info->grid_base,
                                    cso->lmem_size,
                                    vps && vps->has_rtu, &dargs, cso->rt_launch);
+         if (ran_on_vortex && texkey_bad) {
+            /* VORTEXPIPE_TEX_KEY_CHECK: the kernel sampled a texture of
+             * another class than it was compiled for -- the key misses a
+             * descriptor property a test folds. Results are not trustworthy. */
+            mesa_loge("vortexpipe: launch_grid: texture-class check failed: a texture "
+                      "differs from the class its kernel variant was compiled for");
+            abort();
+         }
          for (unsigned s = 0; s < VP_MAX_SSBO; s++)
             if (sxfer[s])
                pipe_buffer_unmap(pipe, sxfer[s]);

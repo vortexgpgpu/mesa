@@ -577,6 +577,17 @@ struct vp_fs_variant {
  * textures takes a tex_wide variant per key. */
 #define VP_MAX_FS_VARIANTS 8
 
+/* One compiled compute kernel for the texture classes of its fixed descriptor
+ * pairs (struct vp_tex_keys): `key` in the pair order of the CSO's
+ * cs_keys. A failed compile keeps its slot with vxbin NULL, so the key is not
+ * compiled again: its dispatches run the generic kernel. */
+struct vp_cs_variant {
+   uint8_t key[VP_TEX_KEYS_MAX];
+   void   *vxbin;
+   size_t  vxbin_size;
+};
+#define VP_MAX_CS_VARIANTS 8
+
 /* One compiled vertex shader, for one set of vertex-buffer formats. */
 struct vp_vs_variant {
    struct vp_vs_fetch_key key;
@@ -632,6 +643,22 @@ struct vp_cso {
    unsigned             num_vs_variants;
    unsigned             vs_next_victim;
    int                  vs_active;
+   /* Compute, texture-class variants: a kernel whose every texture op
+    * names fixed descriptor pairs (vp_nir_tex_keyed) is compiled, at the
+    * dispatch that first binds them, for the classes of the textures there.
+    * cs_nir is the device NIR the variants translate (NULL: no variants, the
+    * shader's one kernel was compiled at creation); cs_keys the pairs;
+    * cs_variants the table, which overflows to the generic kernel, compiled on
+    * first need into cs_generic. `vxbin` points at the image of the last
+    * dispatch, owned by its variant or by cs_generic. */
+   struct nir_shader   *cs_nir;
+   struct vp_tex_keys   cs_keys;
+   struct vp_cs_variant cs_variants[VP_MAX_CS_VARIANTS];
+   unsigned             num_cs_variants;
+   void                *cs_generic;
+   size_t               cs_generic_size;
+   bool                 cs_generic_tried;
+   unsigned             cs_wg_threads;
    struct vp_desc descs[VP_MAX_DESCS];  /* descriptors the kernel uses */
    unsigned        num_descs;
    /* compute: the kernel samples textures through bindless handles, so every

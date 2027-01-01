@@ -47,8 +47,8 @@
  * than silently corrupting every relocated UBO/SSBO base address. */
 static_assert(VP_DESC_SLOT_BDA == GFX_FS_DESC_SLOTS,
               "the BDA table rides the slot after the constant-buffer bases");
-static_assert(VP_DESC_TABLE_SLOTS == VP_DESC_SLOT_SIDEBAND + GFX_FS_DESC_SLOTS,
-              "one slot sideband per constant buffer");
+static_assert(VP_DESC_SLOT_TEXKEY == VP_DESC_SLOT_SIDEBAND + GFX_FS_DESC_SLOTS,
+              "one slot sideband per constant buffer, then the texture-class check word");
 static_assert(offsetof(struct lp_jit_buffer, u) == 0,
               "lp_jit_buffer data pointer must be at offset 0");
 static_assert(sizeof(((struct lp_jit_buffer *)0)->u) == 8,

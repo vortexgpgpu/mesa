@@ -227,7 +227,12 @@ void vp_free_ir(char *ir);
  * place and every one keeps the pointer it was written with. 0 for a blob that
  * needs none. */
 #define VP_DESC_SLOT_SIDEBAND 12u
-#define VP_DESC_TABLE_SLOTS  (VP_DESC_SLOT_SIDEBAND + 9u)   /* + GFX_FS_DESC_SLOTS */
+/* Compute, a kernel compiled for its textures' classes (struct vp_tex_keys)
+ * under VORTEXPIPE_TEX_KEY_CHECK=1: the device address of a 32-bit word the
+ * kernel ORs 1 into when a texture it samples is not of the class it was
+ * compiled for. 0 otherwise. */
+#define VP_DESC_SLOT_TEXKEY  (VP_DESC_SLOT_SIDEBAND + 9u)   /* after GFX_FS_DESC_SLOTS sidebands */
+#define VP_DESC_TABLE_SLOTS  (VP_DESC_SLOT_TEXKEY + 1u)
 
 struct vp_desc_sideband {
    uint64_t texstate;       /* the slot's gfx_sw_texstate_t; 0 unless a sampled image */
@@ -669,6 +674,52 @@ struct vp_tex_pair {
  * at run time has no pair: it samples through a partner (vp_nir_tex_partners)
  * or, for a combined descriptor, through that descriptor's own sampler state. */
 int vp_nir_tex_pairs(struct nir_shader *nir, struct vp_tex_pair **out);
+
+/* Texture-class kernel variants. A compute kernel whose every texture op
+ * names its descriptors at fixed places (vp_tex_instr_pair) can be compiled
+ * for the classes of the textures a dispatch binds there: the descriptor tests
+ * of its descriptor-mode TEX path become constants, so each class gets a
+ * sample loop -- and a register allocation -- of its own, with no arm of
+ * another class in it. The class of one texture, a key byte, from its
+ * gfx_sw_texstate_t (vp_tex_key_of): */
+#define VP_TEXKEY_VALID      0x80u   /* the byte names a class (0: no key) */
+#define VP_TEXKEY_ROUTE      0x03u   /* how the unit returns it: */
+#define VP_TEXKEY_ROUTE_N    0u      /*   one packed A8R8G8B8 word */
+#define VP_TEXKEY_ROUTE_W2   1u      /*   wide: R,G halves (HW_WIDE) */
+#define VP_TEXKEY_ROUTE_W4   2u      /*   wide, a second op for B,A (HW_WIDE4) */
+#define VP_TEXKEY_ROUTE_SW   3u      /*   not on the unit: no HW_DESC */
+#define VP_TEXKEY_SWZ_ID     0x04u   /* identity swizzle */
+#define VP_TEXKEY_UNNORM     0x08u   /* unnormalized coordinates */
+#define VP_TEXKEY_ANISO      0x10u   /* maxAnisotropy above 1 */
+#define VP_TEXKEY_NPOT       0x20u   /* mip-0 width or height not its logdim's power of two */
+#define VP_TEX_KEYS_MAX      4u
+
+/* The identity view's swizzle word (gfx_sw_texstate_t.swizzle: r | g<<3 |
+ * b<<6 | a<<9, each a PIPE_SWIZZLE_*). The host's key (VP_TEXKEY_SWZ_ID) and
+ * the translator's fast arm and key check must agree on it. */
+#define VP_TEX_SWIZZLE_IDENTITY (0u | 1u << 3 | 2u << 6 | 3u << 9)
+
+/* The fixed descriptor pairs a kernel samples, and per pair the class it is
+ * compiled for. */
+struct vp_tex_keys {
+   unsigned n;
+   struct vp_tex_pair pair[VP_TEX_KEYS_MAX];
+   uint8_t key[VP_TEX_KEYS_MAX];
+};
+
+/* Fill out->pair with the distinct pairs of the kernel's texture ops (keys 0)
+ * and return true when every op has one and there are 1..VP_TEX_KEYS_MAX. */
+bool vp_nir_tex_keyed(struct nir_shader *nir, struct vp_tex_keys *out);
+
+/* vp_nir_to_llvm for a compute kernel compiled for `keys` (NULL: the generic
+ * kernel, as vp_nir_to_llvm). With `check`, each keyed sample also compares the
+ * class of the texture it reads with its key and flags a mismatch at
+ * VP_DESC_SLOT_TEXKEY. `plain`: unweighted software-sampler branches and no
+ * invariant marks on launch data beyond the translation table and texstate
+ * loads (for a kernel that may take a software route: the generic kernel of a
+ * texture-class shader, or a texture-sampling kernel without variants). */
+bool vp_nir_to_llvm_keyed(struct nir_shader *nir, char **out_ir, bool device_scratch,
+                          const struct vp_tex_keys *keys, bool check, bool plain);
 
 /* The constant-buffer indices (descriptor blobs) the shader's texture handles
  * come from, as a mask: the blobs whose slot sideband its ops read. */

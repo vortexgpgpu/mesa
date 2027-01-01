@@ -111,6 +111,10 @@ struct vp_cbufs {
    const gfx_sw_texstate_t *pairs;
    uint32_t           num_pairs;
    struct vp_tex_partners partners;
+   /* VORTEXPIPE_TEX_KEY_CHECK on a texture-class variant: where the launch
+    * leaves the word the kernel flags a class mismatch in (descriptor-table
+    * slot VP_DESC_SLOT_TEXKEY); NULL for none. */
+   uint32_t          *texkey_result;
 };
 
 /* A submission's buffer-device-address translation table (struct vp_bda_table
