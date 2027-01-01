@@ -29,6 +29,7 @@
 #define _GNU_SOURCE
 #include "vp_compile.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,9 +37,11 @@
 #include <dirent.h>
 #include <elf.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include "vp_private.h"   /* vp_dbg */
 #include "util/log.h"
+#include "util/strtod.h"  /* _mesa_strtod */
 #include "util/u_math.h"  /* util_logbase2 */
 
 #ifndef VP_VORTEX_HOME
@@ -79,6 +82,9 @@ read_blob(const char *path, size_t *out_size)
       *out_size = (size_t)sz;
    return buf;
 }
+
+/* The stack each hardware thread owns (the stack check's limit). */
+#define VP_STACK_BYTES (1ull << VX_MEM_STACK_LOG2_SIZE)
 
 /* ---- per-thread stack need -------------------------------------------- *
  *
@@ -549,13 +555,14 @@ vp_compile_set_rv_regs(unsigned regs)
 
 /* The register file the CTA dispatcher places a kernel's warps in; 0 where
  * the device does not report it. */
-static unsigned vp_rf_threads, vp_rf_rows, vp_rf_parts, vp_rf_align;
+static unsigned vp_rf_threads, vp_rf_warps, vp_rf_rows, vp_rf_parts, vp_rf_align;
 
 void
-vp_compile_set_reg_file(unsigned threads, unsigned rows, unsigned parts,
-                        unsigned align)
+vp_compile_set_reg_file(unsigned threads, unsigned warps, unsigned rows,
+                        unsigned parts, unsigned align)
 {
    vp_rf_threads = threads;
+   vp_rf_warps = warps;
    vp_rf_rows = rows;
    vp_rf_parts = parts;
    vp_rf_align = align < 4 ? 4 : align;
@@ -570,6 +577,49 @@ vp_regs_fit(unsigned regs, unsigned warps)
 {
    const unsigned r = (regs + vp_rf_align - 1) / vp_rf_align * vp_rf_align;
    return (uint64_t)(vp_rf_rows / r) * vp_rf_parts >= warps;
+}
+
+static uint64_t vp_lmem_bytes;
+static unsigned vp_lmem_align = 16;
+
+void
+vp_compile_set_lmem(uint64_t bytes, unsigned slot_align)
+{
+   vp_lmem_bytes = bytes;
+   vp_lmem_align = slot_align > 16 && util_is_power_of_two_nonzero(slot_align) ?
+                   slot_align : 16;
+}
+
+/* At most the CTAs of `lmem` bytes of workgroup memory a core's local memory
+ * holds, and its warp slots. Mirrors: Kernel::max_active_ctas
+ * (sw/runtime/common/module.cpp), whose slot pitch rounds `lmem` up to the
+ * cache line, or to more on a device with an LMEM DMA engine, where this
+ * bounds it from above. */
+static unsigned
+vp_ctas_lmem(unsigned lmem)
+{
+   uint64_t slots = vp_rf_warps ? vp_rf_warps : UINT32_MAX;
+   if (lmem && vp_lmem_bytes) {
+      const uint64_t fit = vp_lmem_bytes / ((lmem + vp_lmem_align - 1u) & ~(vp_lmem_align - 1u));
+      if (fit < slots)
+         slots = fit ? fit : 1;
+   }
+   return (unsigned)slots;
+}
+
+/* The CTAs of `warps` warps a core holds at once for a kernel naming `regs`
+ * registers and taking `lmem` bytes of local memory: the warp slots whose
+ * register sets fit (sw/runtime/common/occupancy.h), at most the core's warps
+ * (VX_CAPS_NUM_WARPS), in whole CTAs, and at most vp_ctas_lmem. */
+static unsigned
+vp_ctas_resident(unsigned regs, unsigned warps, unsigned lmem)
+{
+   const unsigned r = (regs + vp_rf_align - 1) / vp_rf_align * vp_rf_align;
+   uint64_t fit = (uint64_t)(vp_rf_rows / r) * vp_rf_parts;
+   if (vp_rf_warps && fit > vp_rf_warps)
+      fit = vp_rf_warps;
+   const unsigned ctas = (unsigned)(fit / warps), slots = vp_ctas_lmem(lmem);
+   return ctas < slots ? ctas : slots;
 }
 
 unsigned
@@ -720,10 +770,10 @@ vp_cache_dir(char *out, size_t out_size)
 
 bool
 vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
-                 bool link_gfx_sw, void **out_blob, size_t *out_size)
+                 bool link_gfx_sw, bool full_budget, void **out_blob, size_t *out_size)
 {
-   return vp_compile_vxbin_linked(llvm_ir, startup_addr, link_gfx_sw ? VP_LINK_GFX_SW : 0u,
-                                  NULL, out_blob, out_size);
+   return vp_compile_vxbin_defs(llvm_ir, startup_addr, link_gfx_sw ? VP_LINK_GFX_SW : 0u,
+                                NULL, NULL, full_budget, out_blob, out_size);
 }
 
 bool
@@ -732,21 +782,59 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
                         size_t *out_size)
 {
    return vp_compile_vxbin_defs(llvm_ir, startup_addr, link, stage_src, NULL,
-                                out_blob, out_size);
+                                (link & VP_LINK_GFX_TESS) != 0, out_blob, out_size);
 }
+
+/* What the register allocator left in a kernel (the toolchain's regalloc and
+ * asm-printer remarks): its spill stores, reloads and copies, each weighted by
+ * the estimated frequency of its block (a loop body counts its trip count
+ * times; the entry block counts 1), and its static counts. */
+struct vp_regalloc_stats {
+   double cost;        /* frequency-weighted spills + reloads + copies, in the kernel */
+   double stage_cost;  /* the same, in the stage loop a mesh or task kernel links as its entry */
+   double helper_cost; /* the same, in the other helpers the link step compiled */
+   unsigned spill_ops; /* static spill stores + reloads, helpers included */
+   unsigned instrs;    /* static instructions, the kernel's own object only */
+   bool valid;
+};
 
 static bool
 vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
                       unsigned link, const char *stage_src, const char *defs,
-                      unsigned regs, void **out_blob, size_t *out_size);
+                      unsigned regs, struct vp_regalloc_stats *stats, bool probe,
+                      void **out_blob, size_t *out_size);
+static bool
+vp_compile_occupancy(const char *llvm_ir, unsigned long long startup_addr,
+                     unsigned link, const char *stage_src, const char *defs,
+                     unsigned regs, unsigned warps, unsigned lmem_bytes,
+                     void **out_blob, size_t *out_size);
 
 bool
 vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
                       unsigned link, const char *stage_src, const char *defs,
-                      void **out_blob, size_t *out_size)
+                      bool full_budget, void **out_blob, size_t *out_size)
 {
+   /* A draw stage's warps are resident as many as their named registers fit:
+    * the fragment distributor's waves and TCS launches are one-warp CTAs, and
+    * the vertex, geometry and evaluation launches are capped to the warps every
+    * kernel of the draw fits (vp_raster.cpp, cta_max). The budget is chosen as
+    * for one-warp CTAs with no local memory, a deliberate model for the fit
+    * check (vp_compile_vxbin_block). `full_budget` keeps the device's budget
+    * for a kernel whose linked helpers run in its hot path -- a tessellation
+    * stage calls the tessellator per point, a textured vertex or geometry
+    * kernel the per-thread software sampler per vertex or primitive, and a
+    * fragment variant routed to the software sampler or merger calls it per
+    * pixel -- because the rule does not weigh helper cost; weighing it per
+    * call site could release them. */
+   const bool pick = vp_rf_rows && vp_rf_parts && vp_rv_regs > 32;
+   if (pick && full_budget)
+      vp_dbg("vortexpipe: draw kernel with hot helpers: compiled for all %u registers",
+             vp_rv_regs);
+   if (pick && !full_budget)
+      return vp_compile_occupancy(llvm_ir, startup_addr, link, stage_src, defs,
+                                  vp_rv_regs, 1, 0, out_blob, out_size);
    return vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, defs,
-                                vp_rv_regs, out_blob, out_size);
+                                vp_rv_regs, NULL, false, out_blob, out_size);
 }
 
 unsigned
@@ -761,28 +849,528 @@ vp_vxbin_regs_named(const void *blob, size_t size)
    return (unsigned)vp_rd(p + size - 20, 4);
 }
 
+/* Each smaller register budget is weighed against the budget kept so far, not
+ * against the largest one, so better code at the largest budget cannot cost
+ * warps. A kernel's work is a fixed part -- its static instructions at the
+ * largest budget, but at most VP_OCC_WORK_CAP times that budget's spill cost,
+ * so a large kernel's cold code cannot dilute a spill cost that triples, and at
+ * least 1/VP_OCC_WORK_FLOOR of them, so a kernel that barely spills at the
+ * largest budget does not read a few reloads as a multiple of its work -- plus
+ * the frequency-weighted spill, reload and copy cost the allocator reports at
+ * the budget in question in the kernel itself. A smaller budget is kept while
+ * its work stays within half the gain in resident warps -- warps counted up to
+ * VP_OCC_SAT_WARPS, past which more of them no longer hide latency -- and never
+ * below a tolerance of 1/VP_OCC_COST_SHARE, plus VP_OCC_SLACK operations in the
+ * entry block. The stage loop a mesh or task kernel links in as its entry
+ * (gfx_*_k.cpp) runs the kernel, so its cost is the kernel's own too, but it
+ * is weighted from the loop's entry, where the kernel's is weighted per call:
+ * summed, a drop in the loop's cost could hide the kernel's growth. The loop's
+ * cost must therefore pass the same bound on its own, against the loop's cost
+ * at the kept budget, and it stays out of the fixed part. The other helpers linked into the kernel (the software
+ * samplers, the tessellation code) are measured and logged with it but not
+ * weighed: most of what they compile is fallback code a given kernel never
+ * runs, and their cost is weighted by frequency within each helper, not by how
+ * often the kernel calls it.
+ * The weighted cost, not the static spill count, decides: one more reload in
+ * a sample loop can cost more than the warps it frees gain, while spills
+ * outside loops cost little. */
+#define VP_OCC_SAT_WARPS 16
+#define VP_OCC_COST_SHARE 8
+#define VP_OCC_WORK_CAP 4
+#define VP_OCC_WORK_FLOOR 8
+#define VP_OCC_SLACK 4.0
+
+/* Whether `st`, a smaller budget's allocator report, is worth its
+ * `warps_new` resident warps over the kept budget's `cur` and `warps_cur`. */
+static bool
+vp_occ_keep(const struct vp_regalloc_stats *top, const struct vp_regalloc_stats *cur,
+            const struct vp_regalloc_stats *st, unsigned warps_cur, unsigned warps_new,
+            double *work_ratio, double *own_ratio, double *stage_ratio, double *allowed)
+{
+   const unsigned wc = warps_cur < VP_OCC_SAT_WARPS ? warps_cur : VP_OCC_SAT_WARPS;
+   const unsigned wn = warps_new < VP_OCC_SAT_WARPS ? warps_new : VP_OCC_SAT_WARPS;
+   const double gain = wc ? (double)wn / wc : 1.0;
+   const double tol = 1.0 + 1.0 / VP_OCC_COST_SHARE;
+   const double least = (double)top->instrs / VP_OCC_WORK_FLOOR;
+   const double cap = MAX2(VP_OCC_WORK_CAP * top->cost, least);
+   const double fixed = MIN2((double)top->instrs, cap);
+   const double base = fixed + cur->cost + cur->stage_cost + cur->helper_cost;
+   const double work = fixed + st->cost + st->stage_cost + st->helper_cost;
+   const double own_base = fixed + cur->cost;
+   const double own = fixed + st->cost;
+   *allowed = (1.0 + gain) / 2 > tol ? (1.0 + gain) / 2 : tol;
+   *work_ratio = base > 0 ? work / base : work > 0 ? INFINITY : 1.0;
+   *own_ratio = own_base > 0 ? own / own_base : own > 0 ? INFINITY : 1.0;
+   *stage_ratio = cur->stage_cost > 0 ? st->stage_cost / cur->stage_cost :
+                  st->stage_cost > 0 ? INFINITY : 1.0;
+   return st->valid && own <= own_base * *allowed + VP_OCC_SLACK &&
+          st->stage_cost <= cur->stage_cost * *allowed + VP_OCC_SLACK;
+}
+
 bool
 vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
                        unsigned link, const char *stage_src, unsigned block_threads,
-                       void **out_blob, size_t *out_size)
+                       unsigned lmem_bytes, void **out_blob, size_t *out_size)
 {
    const unsigned regs = vp_compile_regs_for_block(block_threads);
    if (regs != vp_rv_regs)
       vp_dbg("vortexpipe: %u-thread workgroup: compiled for %u registers, not %u, "
              "so its warps fit the register file", block_threads, regs, vp_rv_regs);
-   return vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, NULL,
-                                regs, out_blob, out_size);
+   const unsigned warps = block_threads && vp_rf_threads ?
+      (block_threads + vp_rf_threads - 1) / vp_rf_threads : 0;
+   if (!warps || !vp_rf_rows || !vp_rf_parts || regs <= 32 || !vp_regs_fit(regs, warps))
+      return vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, NULL,
+                                   regs, NULL, false, out_blob, out_size);
+   return vp_compile_occupancy(llvm_ir, startup_addr, link, stage_src, NULL, regs, warps,
+                               lmem_bytes, out_blob, out_size);
+}
+
+/* Compiles a kernel of `warps`-warp CTAs taking `lmem_bytes` of local memory
+ * each for at most `regs` registers, and for fewer where a core then holds more
+ * of its CTAs at little cost. */
+static bool
+vp_compile_occupancy(const char *llvm_ir, unsigned long long startup_addr,
+                     unsigned link, const char *stage_src, const char *defs,
+                     unsigned regs, unsigned warps, unsigned lmem_bytes,
+                     void **out_blob, size_t *out_size)
+{
+   /* Occupancy first, as a GPU compiler weighs registers against the warps
+    * they leave resident: the loader runs a kernel with the registers it names
+    * (32 per window it reaches), so the CTAs a core holds follow the named
+    * count, not the budget. Each smaller budget that adds CTAs is compiled, and
+    * kept while the spill, reload and copy work it adds where the kernel spends
+    * its time (frequency-weighted) stays small: more resident warps hide
+    * texture, ray and memory latency, but a reload inside a hot loop costs every
+    * warp on every trip. */
+   struct vp_regalloc_stats top;
+   if (!vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, defs,
+                              regs, &top, false, out_blob, out_size))
+      return false;
+   struct vp_regalloc_stats cur = top;
+   unsigned named = vp_vxbin_regs_named(*out_blob, *out_size);
+   unsigned ctas = vp_ctas_resident(named, warps, lmem_bytes);
+   /* The budgets below the named count that -riscv-vortex-max-regs takes. */
+   for (unsigned p = named > 32 ? 1u << util_logbase2(named - 1) : 0; top.valid && p >= 32; p /= 2) {
+      if (vp_ctas_resident(p, warps, lmem_bytes) <= ctas)
+         continue;
+      struct vp_regalloc_stats st;
+      void *blob = NULL;
+      size_t size = 0;
+      if (!vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, defs,
+                                 p, &st, true, &blob, &size)) {
+         vp_dbg("vortexpipe: %u-warp CTAs at %u registers: does not compile: "
+                "not kept", warps, p);
+         break;
+      }
+      const unsigned ctas_new = vp_ctas_resident(vp_vxbin_regs_named(blob, size), warps,
+                                                 lmem_bytes);
+      double ratio, own_ratio, stage_ratio, allowed;
+      const bool keep = vp_occ_keep(&top, &cur, &st, ctas * warps, ctas_new * warps,
+                                    &ratio, &own_ratio, &stage_ratio, &allowed);
+      char stage[64] = "";
+      if (stage_src && *stage_src)
+         snprintf(stage, sizeof stage, ", stage loop %.2f x%.3f", st.stage_cost, stage_ratio);
+      vp_dbg("vortexpipe: %u-warp CTAs at %u registers: spill/reload/copy cost %.2f, "
+             "%.2f of it in helpers (%.2f kept, %.2f at %u, %.2f of it in helpers; %u "
+             "instructions; %u spill ops, not %u), %u CTAs a core, not %u: work x%.3f "
+             "(own x%.3f%s), allowed x%.3f: %s", warps, p,
+             st.cost + st.stage_cost + st.helper_cost, st.helper_cost,
+             cur.cost + cur.stage_cost + cur.helper_cost,
+             top.cost + top.stage_cost + top.helper_cost, regs, top.helper_cost, top.instrs,
+             st.spill_ops, top.spill_ops, ctas_new, ctas, ratio, own_ratio, stage,
+             allowed, keep ? "kept" : "not kept");
+      if (!keep) {
+         vp_free_blob(blob);
+         break;
+      }
+      vp_free_blob(*out_blob);
+      *out_blob = blob;
+      *out_size = size;
+      cur = st;
+      named = vp_vxbin_regs_named(blob, size);
+      ctas = ctas_new;
+   }
+   return true;
+}
+
+/* `p` as an absolute path in `buf`, or `p` itself when it already is one or
+ * cannot be resolved. */
+static const char *
+vp_abs_path(const char *p, char *buf, size_t size)
+{
+   if (p[0] == '/')
+      return p;
+   char *abs = realpath(p, NULL);
+   const bool fits = abs && strlen(abs) < size;
+   if (fits)
+      strcpy(buf, abs);
+   free(abs);
+   return fits ? buf : p;
+}
+
+/* The identity (path, size, mtime) of the clang driver and of the code
+ * generator libraries it loads, when it is built with shared libraries: the
+ * allocator report cached next to a kernel (<key>.vxbin.ra) holds it, so a
+ * rebuilt toolchain at the same path recompiles. The report is a property of
+ * the compiled code alone; the device's register file, warps and local memory
+ * are applied anew each time the budget is chosen (vp_compile_occupancy), so
+ * they are not part of it. */
+static uint64_t
+vp_clang_stamp(const char *td)
+{
+   char path[600];
+   static const char *const files[] = {
+      "bin/clang", "lib/libLLVMCodeGen.so", "lib/libLLVMRISCVCodeGen.so",
+   };
+   uint64_t acc = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(files); i++) {
+      snprintf(path, sizeof path, "%s/llvm-vortex/%s", td, files[i]);
+      acc += vp_file_stamp(path);
+   }
+   return acc;
+}
+
+/* Reads what the regalloc and asm-printer remarks in clang.log report. */
+static void
+vp_read_regalloc_stats(const char *dir, struct vp_regalloc_stats *stats)
+{
+   char path[600];
+   snprintf(path, sizeof path, "%s/clang.log", dir);
+   FILE *f = fopen(path, "r");
+   stats->spill_ops = stats->instrs = 0;
+   stats->cost = stats->stage_cost = stats->helper_cost = 0;
+   stats->valid = false;
+   if (!f)
+      return;
+   char line[1024];
+   while (fgets(line, sizeof line, f)) {
+      const char *r = strstr(line, ": ");
+      if (!r)
+         continue;
+      if (strstr(line, "generated in function")) {
+         /* "<n> spills <cost> total spills cost <n> reloads <cost> total
+          * reloads cost <n> virtual registers copies <cost> total copies cost
+          * generated in function" (counts of zero are left out) */
+         for (const char *t = r + 2; *t; ) {
+            char *end;
+            const double v = _mesa_strtod(t, &end);
+            if (end != t && !strncmp(end, " total ", 7))
+               stats->cost += v;
+            else if (end != t && (!strncmp(end, " spills ", 8) || !strncmp(end, " reloads ", 9)))
+               stats->spill_ops += (unsigned)v;
+            t = end != t ? end : t + 1;
+         }
+      } else if ((r = strstr(line, " instructions in function"))) {
+         /* "remark: <loc>: <n> instructions in function" */
+         const char *d = r;
+         while (d > line && d[-1] >= '0' && d[-1] <= '9')
+            d--;
+         if (d < r) {
+            stats->instrs += (unsigned)strtoul(d, NULL, 10);
+            stats->valid = true;
+         }
+      }
+   }
+   fclose(f);
+}
+
+/* Adds to `stats` the spill, reload and copy cost of the sources the link step
+ * compiled at the same budget (the software samplers, the stage loops): the
+ * regalloc records clang saved next to each of them (<stem>.opt.yaml in
+ * `dir`), for the functions whose section the linker kept from that source's
+ * object (`dir`/link.map, after --gc-sections: "<tmp>/<stem>-<id>.o:
+ * (.text.<function>)"). Matching by object, not by name, keeps a static or
+ * inline function that another input also defines from counting twice. The
+ * source named `own_stem` (the stage loop, or NULL) adds to the stage-loop
+ * cost, the others to the helper cost. Their instructions stay out of the
+ * kernel's: most of a helper source is cold or dropped, and would dilute the
+ * fixed work. A map that keeps no helper section (an image helper inlined into
+ * the kernel leaves its source nothing to keep) adds nothing. `own_ok` says
+ * whether the stage loop is measured: it is not when the map is unreadable or
+ * lists no input section of an object at all (the kernel's own object always
+ * has one), when it keeps no section of the loop's source, or when that source
+ * has no records. True when every other source a section was kept from is
+ * measured as well. */
+static bool
+vp_read_helper_stats(const char *dir, const char *own_stem,
+                     struct vp_regalloc_stats *stats, bool *own_ok)
+{
+   *own_ok = !own_stem;
+   char path[600];
+   snprintf(path, sizeof path, "%s/link.map", dir);
+   FILE *m = fopen(path, "r");
+   if (!m)
+      return false;
+   /* "\n<stem> <function>\n" per kept helper section, to search whole lines;
+    * "\n<stem>\n" per source a section was kept from */
+   size_t cap = 4096, len = 1, scap = 256, slen = 1;
+   char *kept = malloc(cap), *stems = malloc(scap);
+   if (!kept || !stems) {
+      free(kept);
+      free(stems);
+      fclose(m);
+      return false;
+   }
+   kept[0] = stems[0] = '\n';
+   kept[1] = stems[1] = '\0';
+   char line[1024];
+   bool parsed = false;
+   while (fgets(line, sizeof line, m)) {
+      if (strstr(line, ".o:("))
+         parsed = true;
+      char *sec = strstr(line, ".o:(.text.");
+      if (!sec)
+         continue;
+      char *fn = sec + 10, *fe = strchr(fn, ')');
+      char *obj = sec;
+      while (obj > line && obj[-1] != '/' && obj[-1] != ' ')
+         obj--;
+      char *dash = NULL;
+      for (char *q = obj; q < sec; q++)
+         if (*q == '-')
+            dash = q;
+      if (!fe || !dash)
+         continue;
+      const int sl = (int)(dash - obj);
+      const size_t need = (size_t)sl + (size_t)(fe - fn) + 3;
+      if (len + need >= cap) {
+         char *k = realloc(kept, cap = 2 * (len + need));
+         if (!k) {
+            free(kept);
+            free(stems);
+            fclose(m);
+            return false;
+         }
+         kept = k;
+      }
+      len += snprintf(kept + len, cap - len, "%.*s %.*s\n", sl, obj, (int)(fe - fn), fn);
+      char sk[260];
+      snprintf(sk, sizeof sk, "\n%.*s\n", sl, obj);
+      if (!strstr(stems, sk)) {
+         if (slen + (size_t)sl + 2 >= scap) {
+            char *s = realloc(stems, scap = 2 * (slen + (size_t)sl + 2));
+            if (!s) {
+               free(kept);
+               free(stems);
+               fclose(m);
+               return false;
+            }
+            stems = s;
+         }
+         slen += snprintf(stems + slen, scap - slen, "%.*s\n", sl, obj);
+      }
+   }
+   fclose(m);
+   if (!parsed) {
+      free(kept);
+      free(stems);
+      return false;
+   }
+
+   DIR *d = opendir(dir);
+   if (!d) {
+      free(kept);
+      free(stems);
+      return false;
+   }
+   unsigned sources = 0;
+   bool own_read = false;
+   struct dirent *e;
+   while ((e = readdir(d)) != NULL) {
+      const size_t nl = strlen(e->d_name);
+      if (nl < 9 || nl > 200 || strcmp(e->d_name + nl - 9, ".opt.yaml"))
+         continue;
+      snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+      const int stem = (int)(nl - 9);
+      char sk[260];
+      snprintf(sk, sizeof sk, "\n%.*s\n", stem, e->d_name);
+      if (!strstr(stems, sk))
+         continue;
+      FILE *f = fopen(path, "r");
+      if (!f)
+         continue;
+      const bool own = own_stem && strlen(own_stem) == (size_t)stem &&
+                       !strncmp(e->d_name, own_stem, stem);
+      if (own)
+         own_read = true;
+      else
+         sources++;
+      /* One record per "--- !Missed" document: the function-level one is
+       * "Name: SpillReloadCopies"; the per-loop ones repeat its counts. */
+      char fn[512] = "";
+      bool whole = false;
+      double cost = 0;
+      unsigned ops = 0;
+      for (bool more = true; more; ) {
+         more = fgets(line, sizeof line, f) != NULL;
+         if (!more || !strncmp(line, "--- ", 4)) {
+            if (whole && fn[0]) {
+               char key[720];
+               snprintf(key, sizeof key, "\n%.*s %s\n", stem, e->d_name, fn);
+               if (strstr(kept, key)) {
+                  if (own)
+                     stats->stage_cost += cost;
+                  else
+                     stats->helper_cost += cost;
+                  stats->spill_ops += ops;
+               }
+            }
+            whole = false;
+            fn[0] = '\0';
+            cost = 0;
+            ops = 0;
+            continue;
+         }
+         const char *v;
+         if (strstr(line, "Name:") && strstr(line, " SpillReloadCopies"))
+            whole = true;
+         else if (sscanf(line, " Function: %511s", fn) == 1) {
+            /* a name YAML had to quote */
+            const size_t fl = strlen(fn);
+            if (fl >= 2 && fn[0] == '\'' && fn[fl - 1] == '\'') {
+               memmove(fn, fn + 1, fl - 2);
+               fn[fl - 2] = '\0';
+            }
+         }
+         else if (strstr(line, "Cost:") && (v = strchr(line, '\'')))
+            cost += _mesa_strtod(v + 1, NULL);
+         else if ((strstr(line, "NumSpills:") || strstr(line, "NumReloads:")) &&
+                  (v = strchr(line, '\'')))
+            ops += (unsigned)strtoul(v + 1, NULL, 10);
+      }
+      fclose(f);
+   }
+   closedir(d);
+   /* every source a section was kept from has its records */
+   unsigned kept_sources = 0;
+   bool own_kept = false;
+   for (const char *s = stems + 1; *s; s = strchr(s, '\n') + 1) {
+      const char *nl = strchr(s, '\n');
+      if (own_stem && (size_t)(nl - s) == strlen(own_stem) && !strncmp(s, own_stem, nl - s))
+         own_kept = true;
+      else
+         kept_sources++;
+   }
+   /* the loop holds the entry, so --gc-sections always keeps a section of it */
+   *own_ok = !own_stem || (own_kept && own_read);
+   free(kept);
+   free(stems);
+   return sources == kept_sources;
+}
+
+/* The allocator report kept under a kernel's cache key (<key>.vxbin.ra):
+ * "VPRA7 <clang stamp> <budget> ok <kernel cost> <stage-loop cost> <helper cost>
+ * <spill ops> <instructions>", costs in thousandths; "... invalid" when the toolchain
+ * printed no remarks or a stage loop's records could not be read (the image is
+ * served, and its budget is not weighed); "... fail <stack bytes>" for a
+ * probe budget whose code does not build (vp_toolchain_refused, or the stack
+ * check against that stack size), honoured by probes only and while the stack
+ * size is the same. Integers only, so the application's LC_NUMERIC cannot
+ * change what is written or read. `stats` NULL writes a failure. */
+static void
+vp_ra_write(const char *path, uint64_t stamp, unsigned regs,
+            const struct vp_regalloc_stats *stats)
+{
+   FILE *f = fopen(path, "w");
+   if (!f)
+      return;
+   if (stats && stats->valid)
+      fprintf(f, "VPRA7 %llx %u ok %llu %llu %llu %u %u\n", (unsigned long long)stamp, regs,
+              (unsigned long long)llround(stats->cost * 1000.0),
+              (unsigned long long)llround(stats->stage_cost * 1000.0),
+              (unsigned long long)llround(stats->helper_cost * 1000.0), stats->spill_ops,
+              stats->instrs);
+   else if (stats)
+      fprintf(f, "VPRA7 %llx %u invalid\n", (unsigned long long)stamp, regs);
+   else
+      fprintf(f, "VPRA7 %llx %u fail %llu\n", (unsigned long long)stamp, regs,
+              (unsigned long long)VP_STACK_BYTES);
+   fclose(f);
+}
+
+enum vp_ra_state { VP_RA_NONE, VP_RA_OK, VP_RA_INVALID, VP_RA_FAIL };
+
+/* What `path` holds for this clang binary and budget; an OK report fills
+ * `stats`. */
+static enum vp_ra_state
+vp_ra_read(const char *path, uint64_t stamp, unsigned regs,
+           struct vp_regalloc_stats *stats)
+{
+   FILE *f = fopen(path, "r");
+   if (!f)
+      return VP_RA_NONE;
+   unsigned long long cs = 0, co = 0, cl = 0, ch = 0;
+   unsigned rg = 0, so = 0, in = 0;
+   char state[8] = "";
+   enum vp_ra_state r = VP_RA_NONE;
+   if (fscanf(f, "VPRA7 %llx %u %7s", &cs, &rg, state) == 3 &&
+       cs == (unsigned long long)stamp && rg == regs) {
+      unsigned long long sb = 0;
+      if (!strcmp(state, "fail")) {
+         if (fscanf(f, " %llu", &sb) == 1 && sb == (unsigned long long)VP_STACK_BYTES)
+            r = VP_RA_FAIL;
+      } else if (!strcmp(state, "invalid")) {
+         r = VP_RA_INVALID;
+      } else if (!strcmp(state, "ok") &&
+                 fscanf(f, " %llu %llu %llu %u %u", &co, &cl, &ch, &so, &in) == 5) {
+         stats->cost = co / 1000.0;
+         stats->stage_cost = cl / 1000.0;
+         stats->helper_cost = ch / 1000.0;
+         stats->spill_ops = so;
+         stats->instrs = in;
+         stats->valid = true;
+         r = VP_RA_OK;
+      }
+   }
+   fclose(f);
+   return r;
+}
+
+/* Whether a toolchain step's failure (`rc` from system()) says the code does
+ * not build at this budget, rather than that the step was stopped: it exited
+ * with an error status of its own (not 126/127, a command that could not run,
+ * nor 128 + n, a shell reporting a signal), its log holds a compiler diagnostic
+ * ("error:", "LLVM ERROR"), and the log shows no kill, spawn failure or full
+ * disk. A failure of either kind fails the compile; only the first is cached. */
+static bool
+vp_toolchain_refused(int rc, const char *dir)
+{
+   if (rc == -1 || !WIFEXITED(rc) || WEXITSTATUS(rc) == 0 || WEXITSTATUS(rc) >= 126)
+      return false;
+   char path[600];
+   snprintf(path, sizeof path, "%s/clang.log", dir);
+   FILE *f = fopen(path, "r");
+   if (!f)
+      return false;
+   char line[1024];
+   bool stopped = false, diagnosed = false;
+   while (!stopped && fgets(line, sizeof line, f)) {
+      stopped = strstr(line, "due to signal") || strstr(line, "Killed") ||
+                strstr(line, "No space left") || strstr(line, "Cannot allocate memory") ||
+                strstr(line, "unable to execute");
+      diagnosed = diagnosed || strstr(line, "error:") || strstr(line, "LLVM ERROR");
+   }
+   fclose(f);
+   return diagnosed && !stopped;
 }
 
 /* `regs`: the x registers per thread the kernel is compiled for, at most the
- * device's (-riscv-vortex-max-regs). */
+ * device's (-riscv-vortex-max-regs). `stats`, when not NULL, receives what the
+ * register allocator left in the kernel. `probe`: a smaller budget tried for
+ * occupancy, whose failure (spills past the stack, say) is not an error: it is
+ * logged at debug level and its temp dir removed. A probe that the toolchain
+ * refuses, or whose stack does not fit, is cached as failed, and later probes
+ * of that budget skip it; a compile that is not a probe ignores that entry. */
 static bool
 vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
                       unsigned link, const char *stage_src, const char *defs,
-                      unsigned regs, void **out_blob, size_t *out_size)
+                      unsigned regs, struct vp_regalloc_stats *stats, bool probe,
+                      void **out_blob, size_t *out_size)
 {
    *out_blob = NULL;
    *out_size = 0;
+   if (stats)
+      memset(stats, 0, sizeof *stats);
 
    const char *vh = getenv("VORTEX_HOME");
    if (!vh || !*vh) vh = VP_VORTEX_HOME;
@@ -792,6 +1380,10 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
       mesa_loge("vortexpipe: VORTEX_HOME / TOOLDIR not configured");
       return false;
    }
+   /* absolute, so the link step can run in the temp dir */
+   char vh_buf[512], td_buf[512];
+   vh = vp_abs_path(vh, vh_buf, sizeof vh_buf);
+   td = vp_abs_path(td, td_buf, sizeof td_buf);
    const bool is64 = vp_xlen_is_64();
    const char *target  = is64 ? "riscv64-unknown-elf" : "riscv32-unknown-elf";
    const char *gnu_dir = is64 ? "riscv64-gnu-toolchain" : "riscv32-gnu-toolchain";
@@ -821,6 +1413,8 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
    if (!bd || !*bd) {
       snprintf(bd_buf, sizeof bd_buf, "%s/build", vh);
       bd = bd_buf;
+   } else {
+      bd = vp_abs_path(bd, bd_buf, sizeof bd_buf);
    }
 
    /* Cache lookup. The key covers the IR and every input that shapes the
@@ -857,7 +1451,23 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
          if (mk_rc == 0) {
             snprintf(cache_path, sizeof cache_path, "%s/%016llx.vxbin", cdir,
                      (unsigned long long)key);
-            *out_blob = read_blob(cache_path, out_size);
+            /* The allocator's report is kept next to the image, under the
+             * same key, and names the clang binary and the budget it came
+             * from; without a matching one the kernel is compiled again. A
+             * probe of a budget that did not build is not tried again. */
+            enum vp_ra_state ra = VP_RA_OK;
+            if (stats) {
+               char sp[660];
+               snprintf(sp, sizeof sp, "%s.ra", cache_path);
+               ra = vp_ra_read(sp, vp_clang_stamp(td), regs, stats);
+            }
+            if (ra == VP_RA_FAIL && probe) {
+               vp_dbg("vortexpipe: %u registers did not compile before (%s.ra)",
+                      regs, cache_path);
+               return false;
+            }
+            if (ra == VP_RA_OK || ra == VP_RA_INVALID)
+               *out_blob = read_blob(cache_path, out_size);
             if (*out_blob) {
                vp_dbg("vortexpipe: shader cache hit (%s)", cache_path);
                return true;
@@ -878,6 +1488,13 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
       mesa_loge("vortexpipe: mkdtemp failed");
       return false;
    }
+   /* absolute, so the link step can run in it (a relative TMPDIR) */
+   if (dir[0] != '/') {
+      char *abs = realpath(dir, NULL);
+      if (abs && strlen(abs) < sizeof dir)
+         strcpy(dir, abs);
+      free(abs);
+   }
 
    char p_ll[256], p_obj[256], p_elf[256], p_bin[256];
    snprintf(p_ll,  sizeof p_ll,  "%s/kernel.ll",   dir);
@@ -887,6 +1504,9 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
 
    bool ok = write_text(p_ll, llvm_ir);
    char *cmd = NULL;
+   /* the code does not build at this budget (vp_toolchain_refused, the stack) */
+   bool refused = false;
+   int rc;
 
    /* §5: when a unit is routed to software, co-compile the gfx_sw_abi C ABI into
     * the kernel (compiled from the SSOT C++ headers, so the divergent OM merge is
@@ -896,7 +1516,12 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
    char gfx_seg[1024] = "";
    char stage_seg[1024] = "";
    /* The stage kernel whose shader body the IR is, from the Vortex tree. */
+   char stage_stem[128] = "";
    if (ok && stage_src) {
+      const char *b = strrchr(stage_src, '/');
+      b = b ? b + 1 : stage_src;
+      const char *x = strrchr(b, '.');
+      snprintf(stage_stem, sizeof stage_stem, "%.*s", (int)(x ? (size_t)(x - b) : strlen(b)), b);
       snprintf(stage_seg, sizeof stage_seg,
          "-std=c++17 -fno-rtti -fno-exceptions -DNDEBUG -D__VORTEX__ "
          "-I%s/sw/gfx -I%s/sw/kernel/include -I%s/sw/common -I%s/sw %s/sw/gfx/%s",
@@ -981,31 +1606,52 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
             cmd = NULL;
             ok = false;
          }
-         if (ok && system(cmd) != 0) {
-            mesa_loge("vortexpipe: linking the image helpers into the kernel failed "
-                      "(kept %s/clang.log)", dir);
+         if (ok && (rc = system(cmd)) != 0) {
+            if (!probe)
+               mesa_loge("vortexpipe: linking the image helpers into the kernel failed "
+                         "(kept %s/clang.log)", dir);
+            refused = vp_toolchain_refused(rc, dir);
             ok = false;
          }
          free(cmd);
          cmd = NULL;
       }
+      /* The remarks change no code: they report the spills and instructions
+       * vp_compile_occupancy weighs. */
       if (ok && asprintf(&cmd,
             "%s/llvm-vortex/bin/clang --target=%s -march=%s -mabi=%s %s "
-            "-ffixed-x31 -c %s -o %s 2>>%s/clang.log",
-            td, target, march, mabi, dev_flags, p_kernel, p_obj, dir) < 0) {
+            "-ffixed-x31 %s-c %s -o %s 2>>%s/clang.log",
+            td, target, march, mabi, dev_flags,
+            stats ? "-Rpass-missed=regalloc -Rpass-analysis=asm-printer " : "",
+            p_kernel, p_obj, dir) < 0) {
          cmd = NULL;
          ok = false;
       }
-      if (ok && system(cmd) != 0) {
-         mesa_loge("vortexpipe: device clang failed (kept %s/clang.log)", dir);
+      if (ok && (rc = system(cmd)) != 0) {
+         if (!probe)
+            mesa_loge("vortexpipe: device clang failed (kept %s/clang.log)", dir);
+         refused = vp_toolchain_refused(rc, dir);
          ok = false;
       }
       free(cmd);
       cmd = NULL;
    }
+   /* The link step compiles the helpers and the stage loop at the same budget;
+    * their allocator records (saved next to each source, in the working
+    * directory, so the step runs in `dir` when every path is absolute) join the
+    * kernel's, for the functions the link map shows it kept. */
+   const bool helper_stats = stats && (gfx_seg[0] || stage_seg[0]) && dir[0] == '/' &&
+                             vh[0] == '/' && bd[0] == '/' && td[0] == '/';
+   char helper_pre[640] = "", helper_flags[720] = "";
+   if (helper_stats) {
+      snprintf(helper_pre, sizeof helper_pre, "cd %s && ", dir);
+      snprintf(helper_flags, sizeof helper_flags,
+               "-fsave-optimization-record -foptimization-record-passes=regalloc "
+               "-Wl,-Map,%s/link.map ", dir);
+   }
    if (ok) {
       if (asprintf(&cmd,
-            "%s/llvm-vortex/bin/clang --target=%s "
+            "%s%s/llvm-vortex/bin/clang --target=%s "
             "--sysroot=%s/%s/%s "
             "--gcc-toolchain=%s/%s "
             "-march=%s -mabi=%s "
@@ -1017,7 +1663,7 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
             "-Wno-unused-command-line-argument -Wno-override-module "
             "-O3 -mcmodel=medany -nostartfiles -nostdlib "
             "-fdata-sections -ffunction-sections -fuse-ld=lld "
-            "-fstack-size-section "
+            "-fstack-size-section %s"
             "%s %s %s "
             "-Wl,-Bstatic,--gc-sections,-T,%s/sw/kernel/scripts/%s,"
             "--defsym=STARTUP_ADDR=0x%llx "
@@ -1025,11 +1671,11 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
             "-L%s/%s/lib -lm -lc "
             "%s/%s/lib/baremetal/%s "
             "-o %s 2>>%s/clang.log",
-            td, target,
+            helper_pre, td, target,
             td, gnu_dir, target,
             td, gnu_dir,
             march, mabi,
-            max_regs,
+            max_regs, helper_flags,
             p_obj, gfx_seg, stage_seg,
             vh, linker,
             startup_addr,
@@ -1040,9 +1686,11 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
          cmd = NULL;
          ok = false;
       }
-      if (ok && system(cmd) != 0) {
-         mesa_loge("vortexpipe: device clang/link failed (kept %s/clang.log)",
-                   dir);
+      if (ok && (rc = system(cmd)) != 0) {
+         if (!probe)
+            mesa_loge("vortexpipe: device clang/link failed (kept %s/clang.log)",
+                      dir);
+         refused = vp_toolchain_refused(rc, dir);
          ok = false;
       }
       free(cmd);
@@ -1051,11 +1699,13 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
 
    if (ok) {
       const uint64_t need = vp_kernel_stack_need(p_elf, is64);
-      const uint64_t have = 1ull << VX_MEM_STACK_LOG2_SIZE;
+      const uint64_t have = VP_STACK_BYTES;
       if (need > have) {
-         mesa_loge("vortexpipe: kernel needs %llu bytes of stack per thread, "
-                   "the device gives each %llu (kept %s)",
-                   (unsigned long long)need, (unsigned long long)have, dir);
+         if (!probe)
+            mesa_loge("vortexpipe: kernel needs %llu bytes of stack per thread, "
+                      "the device gives each %llu (kept %s)",
+                      (unsigned long long)need, (unsigned long long)have, dir);
+         refused = true;
          ok = false;
       } else {
          vp_dbg("vortexpipe: kernel stack need %llu of %llu bytes",
@@ -1073,7 +1723,8 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
          ok = false;
       }
       if (ok && system(cmd) != 0) {
-         mesa_loge("vortexpipe: vxbin.py failed (kept %s/vxbin.log)", dir);
+         if (!probe)
+            mesa_loge("vortexpipe: vxbin.py failed (kept %s/vxbin.log)", dir);
          ok = false;
       }
       free(cmd);
@@ -1085,8 +1736,35 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
       ok = (*out_blob != NULL);
    }
 
+   if (ok && stats) {
+      vp_read_regalloc_stats(dir, stats);
+      if ((gfx_seg[0] || stage_seg[0]) && stats->valid) {
+         bool own_ok = !stage_seg[0];
+         const bool helpers_ok =
+            helper_stats && vp_read_helper_stats(dir, stage_seg[0] ? stage_stem : NULL,
+                                                 stats, &own_ok);
+         /* the stage loop is the kernel's own code: unmeasured, its cost is
+          * unknown; the other helpers are only logged */
+         if (!own_ok) {
+            vp_dbg("vortexpipe: the stage loop's regalloc records are missing (%s)", dir);
+            stats->valid = false;
+         } else if (!helpers_ok) {
+            vp_dbg("vortexpipe: the linked helpers are not measured (%s); logged as 0", dir);
+            stats->helper_cost = 0;
+         }
+      }
+   }
+
    /* Populate the cache. Copy to a unique name in the cache directory and
     * rename into place, so a concurrent reader never observes a torn file. */
+   if (ok && stats && !stats->valid)
+      vp_dbg("vortexpipe: no regalloc report for the kernel or its stage loop "
+             "(%s/clang.log): it keeps %u registers", dir, regs);
+   if (ok && cache_path[0] && stats) {
+      char sp[660];
+      snprintf(sp, sizeof sp, "%s.ra", cache_path);
+      vp_ra_write(sp, vp_clang_stamp(td), regs, stats);
+   }
    if (ok && cache_path[0]) {
       char *cp = NULL;
       if (asprintf(&cp, "cp %s %s.%d.tmp && mv %s.%d.tmp %s",
@@ -1098,15 +1776,26 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
       }
    }
 
-   /* clean up on success; keep the temp dir for debugging on failure or
-    * when VORTEXPIPE_KEEP_TMP is set (lets a developer inspect kernel
-    * ELF / .vxbin contents, symbol tables, etc.). */
-   if (ok && !getenv("VORTEXPIPE_KEEP_TMP")) {
+   if (!ok && probe) {
+      vp_dbg("vortexpipe: compiling for %u registers failed%s (%s)", regs,
+             refused ? "" : ", not for the budget: not cached",
+             getenv("VORTEXPIPE_KEEP_TMP") ? dir : "set VORTEXPIPE_KEEP_TMP to keep it");
+      if (refused && cache_path[0]) {
+         char sp[660];
+         snprintf(sp, sizeof sp, "%s.ra", cache_path);
+         vp_ra_write(sp, vp_clang_stamp(td), regs, NULL);
+      }
+   }
+
+   /* clean up on success and after a failed probe; keep the temp dir for
+    * debugging on another failure or when VORTEXPIPE_KEEP_TMP is set (lets a
+    * developer inspect kernel ELF / .vxbin contents, symbol tables, etc.). */
+   if ((ok || probe) && !getenv("VORTEXPIPE_KEEP_TMP")) {
       if (asprintf(&cmd, "rm -rf %s", dir) >= 0) {
          system(cmd);
          free(cmd);
       }
-   } else if (ok) {
+   } else if (ok || probe) {
       fprintf(stderr, "vortexpipe: VORTEXPIPE_KEEP_TMP set; kept %s\n", dir);
    }
    return ok;

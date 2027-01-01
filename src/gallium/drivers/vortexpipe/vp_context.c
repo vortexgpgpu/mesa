@@ -249,7 +249,8 @@ vp_create_compute_state(struct pipe_context *pipe,
             si->workgroup_size[2];
          if (vp_compile_vxbin_block(ir, VP_STARTUP_FS,
                                     vp_nir_uses_sw_abi(cs_nir) ? VP_LINK_GFX_SW : 0u, NULL,
-                                    wg_threads, &cso->vxbin, &cso->vxbin_size))
+                                    wg_threads, si->shared_size,
+                                    &cso->vxbin, &cso->vxbin_size))
             vp_dbg("vortexpipe: compiled shader %s (%u threads) -> %zu-byte .vxbin, "
                    "%u registers", si->name ? si->name : "(unnamed)", wg_threads,
                    cso->vxbin_size, vp_vxbin_regs_named(cso->vxbin, cso->vxbin_size));
@@ -1014,8 +1015,9 @@ vp_vs_variant_compile(struct vp_cso *cso, struct vp_vs_variant *v)
    }
    /* VS links at a distinct base so it co-resides with the FS (0x80000000) and
     * the front end (0x80200000) in one OP_DRAW. */
+   /* a texture sample runs the software sampler per vertex: full budget */
    const bool ok = vp_compile_vxbin(ir, VP_STARTUP_VS, vp_nir_uses_sw_abi(cso->vs_nir),
-                                    &v->vxbin, &v->vxbin_size);
+                                    cso->vs_uses_tex, &v->vxbin, &v->vxbin_size);
    vp_free_ir(ir);
    if (!ok) {
       mesa_loge("vortexpipe: VS .vxbin compile failed; vertex stage runs on llvmpipe");
@@ -1385,8 +1387,9 @@ vp_create_gs_state(struct pipe_context *pipe, const struct pipe_shader_state *st
       cso->gs_nir = nir_shader_clone(NULL, gs_nir);
       char *ir = NULL;
       if (vp_nir_to_llvm_gs(gs_nir, &ir, &cso->gs_info, false)) {
+         /* a texture sample runs the software sampler per primitive: full budget */
          cso->gs_ok = vp_compile_vxbin(ir, VP_STARTUP_GS, vp_nir_uses_sw_abi(gs_nir),
-                                       &cso->vxbin, &cso->vxbin_size);
+                                       cso->gs_uses_tex, &cso->vxbin, &cso->vxbin_size);
          if (!cso->gs_ok)
             mesa_loge("vortexpipe: GS .vxbin compile failed; its draws run on llvmpipe");
          else
@@ -1672,6 +1675,8 @@ vp_create_mesh_stage(struct pipe_context *pipe, const struct pipe_shader_state *
                                              vp_nir_uses_sw_abi(dev_nir) ? VP_LINK_GFX_SW : 0u,
                                              task ? "gfx_task_k.cpp" : "gfx_mesh_k.cpp",
                                              cso->ms_info.invocations,
+                                             task ? cso->ms_info.shared_size
+                                                  : vp_mesh_lmem_bytes(&cso->ms_info),
                                              &cso->vxbin, &cso->vxbin_size);
          if (!cso->ms_ok)
             mesa_loge("vortexpipe: %s shader .vxbin compile failed; its draws run on llvmpipe",
@@ -2007,9 +2012,13 @@ vp_fs_variant_compile(struct vp_cso *cso, struct vp_fs_variant *v,
          dl += snprintf(defs + dl, sizeof defs - dl, "%s-DGFX_OM_RT_FMT%u=%u",
                         dl ? " " : "", i, v->key.om_fmt[i] - 1u);
    }
+   /* a unit routed to software runs its helper per pixel (texturing only if
+    * the shader samples): full budget */
    const bool ok = vp_compile_vxbin_defs(ir, VP_STARTUP_FS,
                                          uses_sw ? VP_LINK_GFX_SW : 0u, NULL,
                                          dl ? defs : NULL,
+                                         (v->key.routing.sw_tex && cso->fs_uses_tex) ||
+                                            v->key.routing.sw_om,
                                          &v->vxbin, &v->vxbin_size);
    vp_free_ir(ir);
    *out_toolchain_failed = !ok;
@@ -6739,7 +6748,7 @@ vp_gs_variant_make(struct vp_cso *gs, const struct pipe_draw_info *info)
    if (listed ? vp_nir_to_llvm_gs_listed(nir, &ir, &(*v)->info)
               : vp_nir_to_llvm_gs(nir, &ir, &(*v)->info, true))
       (*v)->ok = vp_compile_vxbin(ir, VP_STARTUP_GS, vp_nir_uses_sw_abi(nir),
-                                  &(*v)->vxbin, &(*v)->vxbin_size);
+                                  gs->gs_uses_tex, &(*v)->vxbin, &(*v)->vxbin_size);
    if (!(*v)->ok)
       mesa_loge("vortexpipe: GS .vxbin %s failed; its %s draws run on llvmpipe",
                 listed ? "after tessellation" : "with device counts",

@@ -2250,8 +2250,12 @@ vortexpipe_create_screen(struct sw_winsys *winsys)
              vx_device_query(vps->dev, VX_CAPS_REG_FILE_ALIGN, &rf_align) != VX_SUCCESS)
             rf_rows = rf_parts = rf_align = 0;
 #endif
-         vp_compile_set_reg_file((unsigned)nt, (unsigned)rf_rows, (unsigned)rf_parts,
-                                 (unsigned)rf_align);
+         vp_compile_set_reg_file((unsigned)nt, (unsigned)nw, (unsigned)rf_rows,
+                                 (unsigned)rf_parts, (unsigned)rf_align);
+         uint64_t line = 0;
+         if (vx_device_query(vps->dev, VX_CAPS_CACHE_LINE_SIZE, &line) != VX_SUCCESS)
+            line = 0;
+         vp_compile_set_lmem(vps->hw_lmem_size, (unsigned)line);
 #ifdef VX_ISA_EXT_ZFHMIN
          vp_compile_set_zfhmin((isa & VX_ISA_EXT_ZFHMIN) != 0);
 #endif

@@ -10,6 +10,7 @@
 
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,9 +39,11 @@ extern "C" {
  * ($VORTEX_HOME/sw/gfx/gfx_sw_abi.cpp) into the kernel so the FS's
  * gfx_tex_sample_sw / gfx_om_fragment_sw calls resolve and inline (the divergent
  * OM merge needs the Vortex divergence pass over the whole kernel). Set when any
- * unit is routed to software; ignored otherwise (--gc-sections drops it). */
+ * unit is routed to software; ignored otherwise (--gc-sections drops it).
+ * full_budget: as for vp_compile_vxbin_defs below. */
 bool vp_compile_vxbin(const char *llvm_ir, unsigned long long startup_addr,
-                      bool link_gfx_sw, void **out_blob, size_t *out_size);
+                      bool link_gfx_sw, bool full_budget, void **out_blob,
+                      size_t *out_size);
 
 /* What vp_compile_vxbin_linked co-compiles into the kernel: the software
  * fallback ABI (as link_gfx_sw above), and the tessellator's C ABI
@@ -56,18 +59,25 @@ bool vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_add
 
 /* vp_compile_vxbin_linked with `defs` -- preprocessor definitions, or NULL --
  * added to the co-compiled software units' command line and to the cache key:
- * GFX_OM_RT_FMT<k> builds the software merger for attachment k's format. */
+ * GFX_OM_RT_FMT<k> builds the software merger for attachment k's format. A draw
+ * stage's register budget is chosen as for one-warp CTAs (the model the fit
+ * check uses; vp_compile_vxbin_block), unless `full_budget`: a kernel whose
+ * linked helpers run in its hot path (tessellation, a textured vertex or
+ * geometry kernel, a fragment variant routed to software) keeps the device's
+ * budget. */
 bool vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
                            unsigned link, const char *stage_src, const char *defs,
-                           void **out_blob, size_t *out_size);
+                           bool full_budget, void **out_blob, size_t *out_size);
 
 /* vp_compile_vxbin_linked for a kernel launched as CTAs of `block_threads`
- * threads -- a compute or ray-tracing workgroup, a task or mesh workgroup:
- * compiled for vp_compile_regs_for_block of them, so the launch fits the
- * register file. */
+ * threads -- a compute or ray-tracing workgroup, a task or mesh workgroup --
+ * that each take `lmem_bytes` of local memory: compiled for at most
+ * vp_compile_regs_for_block of them, so the launch fits the register file, and
+ * for fewer where that lets a core hold more of its CTAs at little spill cost
+ * (occupancy first). */
 bool vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
                             unsigned link, const char *stage_src, unsigned block_threads,
-                            void **out_blob, size_t *out_size);
+                            unsigned lmem_bytes, void **out_blob, size_t *out_size);
 
 /* The x registers per thread a .vxbin's code names (its VXREGS trailer), which
  * the loader runs it with; 32 for an image without the trailer. */
@@ -91,14 +101,19 @@ void vp_compile_set_zacas(bool zacas);
  * sequence or a library call. Set once, when the screen opens the device. */
 void vp_compile_set_zfhmin(bool on);
 bool vp_compile_zfhmin(void);
-/* The device's x registers per thread (VX_CAPS_NUM_RV_REGS): shaders are
- * compiled to use them all (-riscv-vortex-max-regs). 32 leaves the flag off. */
+/* The device's x registers per thread (VX_CAPS_NUM_RV_REGS): the most a shader
+ * is compiled for (-riscv-vortex-max-regs); fewer where a core then holds more
+ * of its warps at little spill cost. 32 leaves the flag off. */
 void vp_compile_set_rv_regs(unsigned regs);
 /* The register file a core places a kernel's warps in: threads per warp
- * (VX_CAPS_NUM_THREADS), and VX_CAPS_REG_FILE_ROWS / _PARTS / _ALIGN; 0 where
- * the device does not report it. */
-void vp_compile_set_reg_file(unsigned threads, unsigned rows, unsigned parts,
-                             unsigned align);
+ * (VX_CAPS_NUM_THREADS), warp slots (VX_CAPS_NUM_WARPS), and
+ * VX_CAPS_REG_FILE_ROWS / _PARTS / _ALIGN; 0 where the device does not report it. */
+void vp_compile_set_reg_file(unsigned threads, unsigned warps, unsigned rows,
+                             unsigned parts, unsigned align);
+/* A core's local memory (VX_CAPS_LOCAL_MEM_SIZE), which bounds the CTAs it
+ * holds by their workgroup memory, 0 where the device does not report it; and
+ * the alignment of a CTA's slot in it (VX_CAPS_CACHE_LINE_SIZE). */
+void vp_compile_set_lmem(uint64_t bytes, unsigned slot_align);
 /* Launch bounds: the registers to compile a kernel of `block_threads`-thread
  * workgroups for. A launch whose workgroup's warps do not all fit the register
  * file is refused (VX_ERR_OUT_OF_RESOURCES), so the count is:
