@@ -4841,16 +4841,21 @@ vp_tex_ensure(struct pipe_context *pipe, struct vp_context *vp,
       bool aligned = (src_dev & 15u) == 0;
       for (uint32_t l = 0; aligned && l <= last; l++)
          aligned = (src.mip_off[l] & 15u) == 0;
-      /* A sampler every sample of which takes the software sampler anyway --
-       * seamless linear cube filtering, anisotropy under VORTEXPIPE_TEX_ANISO=sw
-       * -- reads an 8-bit format faster from the A8R8G8B8 pack (the 8-bit
-       * software path) than in place (the float path), so a narrow format keeps
-       * the pack there. In the composed anisotropic modes (a, a_lazy, the
-       * default) the TEX unit samples the footprint, so anisotropy alone keeps
-       * no pack. A border
-       * wrap stays on the unit (it substitutes the border colour itself). A
-       * sample the shader sends to software (a texel offset into a mipmapped
-       * texture) is not known here and reads in place. */
+      /* A sampler whose samples take the software sampler always --
+       * anisotropy under VORTEXPIPE_TEX_ANISO=sw -- or may for some warps --
+       * a seamless linear cube: an edge warp takes it on a non-power-of-two
+       * face, under a min/max reduction, or with a nearest lane -- reads an
+       * 8-bit format faster from the A8R8G8B8 pack (the 8-bit software path)
+       * than in place (the float path), and the TEX unit and the cube edge arm
+       * read the pack as well, so a narrow format keeps the pack there. The
+       * cube test reads the seamless bit and the filters only, so a
+       * power-of-two averaging cube with both filters linear, whose warps never
+       * take software, keeps the pack as well. In the composed anisotropic
+       * modes (a, a_lazy, the default) the TEX unit samples the footprint, so
+       * anisotropy alone keeps no pack. A border wrap stays on the unit (it
+       * substitutes the border colour itself). A sample the shader sends to
+       * software (a texel offset into a mipmapped texture) is not known here and
+       * reads in place. */
       const bool cube_view = vp->cur_tex_target == PIPE_TEXTURE_CUBE ||
                              vp->cur_tex_target == PIPE_TEXTURE_CUBE_ARRAY;
       const bool sw_bound = (cube_view && src.seamless &&
