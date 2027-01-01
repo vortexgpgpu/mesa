@@ -8500,8 +8500,9 @@ emit_cube_edge_level(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueR
 /* A cube or cube-array colour sample through the TEX unit or the software sampler,
  * per descriptor: the unit reads the face the shader selects as a layer
  * (6 * cube + face, the cube index clamped to the array). A seamless cube with a
- * linear tap votes once per warp: a warp whose lanes all stay inside their faces
- * samples the unit with no split around it; a warp with a footprint across a
+ * linear tap votes once per warp (a plain branch in descriptor mode, where
+ * tex_uni marks the vote uniform; a split and join otherwise): a warp whose
+ * lanes all stay inside their faces samples the unit; a warp with a footprint across a
  * face edge or corner takes four unit point taps a level, each on the face that
  * holds it, and blends them in the shader (emit_cube_edge_level), when the faces
  * are powers of two and the sampler averages; any other such warp samples in
@@ -8608,10 +8609,11 @@ emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMVal
    LLVMBuildCondBr(t->b, tex_uni(t, any_blend), bb_e2, bb_e_end);
    LLVMPositionBuilderAtEnd(t->b, bb_e2);
    emit_cube_edge_level(t, u, v, face, cube6, logn[1], lj, ew, ew4, ev2);
-   /* TexLodLerpF4's lerp. A lane that does not blend (frac 0) gets ev back,
-    * except that an infinite level-li tap gives NaN ((ev2 - ev) * 0), where the
-    * software sampler reads no second level: only in a wide-format warp that
-    * mixes such a lane with a blending one. */
+   /* TexLodLerpF4's lerp. A lane without mip-linear filtering (frac 0), in a
+    * warp where another lane blends, reads level lj too and gets ev back, except
+    * that a non-finite tap at either level gives NaN ((ev2 - ev) * 0) and a -0
+    * at level li comes back +0, where the software sampler returns level li:
+    * only in a wide-format warp (an 8-bit texel is finite and never -0). */
    LLVMValueRef ff = LLVMBuildFMul(t->b, LLVMBuildUIToFP(t->b, frac, t->f32, ""),
       LLVMConstReal(t->f32, 1.0 / (1u << VX_TEX_LOD_FRAC_BITS)), "");
    for (unsigned c = 0; c < 4; c++)
