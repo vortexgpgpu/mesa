@@ -832,14 +832,15 @@ vp_vxbin_regs_named(const void *blob, size_t size)
  * least 1/VP_OCC_WORK_FLOOR of them, so a kernel that barely spills at the
  * largest budget does not read a few reloads as a multiple of its work -- plus
  * the frequency-weighted spill, reload and copy cost the allocator reports at
- * the budget in question, in the kernel and in the helpers linked into it. A
- * smaller budget is kept while its work stays within half the gain in resident
- * warps -- warps counted up to VP_OCC_SAT_WARPS, past which more of them no
- * longer hide latency -- and never below a tolerance of 1/VP_OCC_COST_SHARE,
- * plus VP_OCC_SLACK operations in the entry block. The kernel's work without
- * the helpers must pass the same test: the helpers are mostly cold, so their
- * cost may reject a budget but not make room for the kernel's own spills, and
- * it does not lift the cap on the fixed part either.
+ * the budget in question, in the kernel itself. A smaller budget is kept while
+ * its work stays within half the gain in resident warps -- warps counted up to
+ * VP_OCC_SAT_WARPS, past which more of them no longer hide latency -- and never
+ * below a tolerance of 1/VP_OCC_COST_SHARE, plus VP_OCC_SLACK operations in the
+ * entry block. The helpers linked into the kernel are measured and logged with
+ * it but not weighed: their cost is weighted by frequency within each helper,
+ * not by how often the kernel calls it, and a kernel whose software sampler
+ * spills more at a smaller budget still gains from the warps that budget
+ * frees, since the sampler's memory latency is what they hide.
  * The weighted cost, not the static spill count, decides: one more reload in
  * a sample loop can cost more than the warps it frees gain, while spills
  * outside loops cost little. */
@@ -870,8 +871,7 @@ vp_occ_keep(const struct vp_regalloc_stats *top, const struct vp_regalloc_stats 
    *allowed = (1.0 + gain) / 2 > tol ? (1.0 + gain) / 2 : tol;
    *work_ratio = base > 0 ? work / base : work > 0 ? INFINITY : 1.0;
    *own_ratio = own_base > 0 ? own / own_base : own > 0 ? INFINITY : 1.0;
-   return st->valid && work <= base * *allowed + VP_OCC_SLACK &&
-          own <= own_base * *allowed + VP_OCC_SLACK;
+   return st->valid && own <= own_base * *allowed + VP_OCC_SLACK;
 }
 
 bool
@@ -941,6 +941,21 @@ vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
       ctas = ctas_new;
    }
    return true;
+}
+
+/* `p` as an absolute path in `buf`, or `p` itself when it already is one or
+ * cannot be resolved. */
+static const char *
+vp_abs_path(const char *p, char *buf, size_t size)
+{
+   if (p[0] == '/')
+      return p;
+   char *abs = realpath(p, NULL);
+   const bool fits = abs && strlen(abs) < size;
+   if (fits)
+      strcpy(buf, abs);
+   free(abs);
+   return fits ? buf : p;
 }
 
 /* The identity (path, size, mtime) of the clang driver and of the code
@@ -1017,9 +1032,11 @@ vp_read_regalloc_stats(const char *dir, struct vp_regalloc_stats *stats)
  * (.text.<function>)"). Matching by object, not by name, keeps a static or
  * inline function that another input also defines from counting twice. The
  * helpers' instructions stay out of the kernel's: most of a helper source is
- * cold or dropped, and would dilute the fixed work. False when the map is
- * unreadable or shows no helper section (the stage entry or a software entry
- * point is always kept), or when a source it kept from has no records. */
+ * cold or dropped, and would dilute the fixed work. A map that keeps no
+ * helper section (an image helper inlined into the kernel leaves its source
+ * nothing to keep) adds nothing. False when the map is unreadable or lists
+ * no input section of an object at all (the kernel's own object always has
+ * one), or when a source it kept from has no records. */
 static bool
 vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
 {
@@ -1041,7 +1058,10 @@ vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
    kept[0] = stems[0] = '\n';
    kept[1] = stems[1] = '\0';
    char line[1024];
+   bool parsed = false;
    while (fgets(line, sizeof line, m)) {
+      if (strstr(line, ".o:("))
+         parsed = true;
       char *sec = strstr(line, ".o:(.text.");
       if (!sec)
          continue;
@@ -1085,7 +1105,7 @@ vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
       }
    }
    fclose(m);
-   if (slen == 1) {
+   if (!parsed) {
       free(kept);
       free(stems);
       return false;
@@ -1166,7 +1186,7 @@ vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
 }
 
 /* The allocator report kept under a kernel's cache key (<key>.vxbin.ra):
- * "VPRA4 <clang stamp> <budget> ok <kernel cost> <helper cost> <spill ops>
+ * "VPRA5 <clang stamp> <budget> ok <kernel cost> <helper cost> <spill ops>
  * <instructions>", costs in thousandths; "... invalid" when the toolchain
  * printed no remarks or the helpers' records could not be read (the image is
  * served, and its budget is not weighed); "... fail <stack bytes>" for a
@@ -1182,14 +1202,14 @@ vp_ra_write(const char *path, uint64_t stamp, unsigned regs,
    if (!f)
       return;
    if (stats && stats->valid)
-      fprintf(f, "VPRA4 %llx %u ok %llu %llu %u %u\n", (unsigned long long)stamp, regs,
+      fprintf(f, "VPRA5 %llx %u ok %llu %llu %u %u\n", (unsigned long long)stamp, regs,
               (unsigned long long)llround(stats->cost * 1000.0),
               (unsigned long long)llround(stats->helper_cost * 1000.0), stats->spill_ops,
               stats->instrs);
    else if (stats)
-      fprintf(f, "VPRA4 %llx %u invalid\n", (unsigned long long)stamp, regs);
+      fprintf(f, "VPRA5 %llx %u invalid\n", (unsigned long long)stamp, regs);
    else
-      fprintf(f, "VPRA4 %llx %u fail %llu\n", (unsigned long long)stamp, regs,
+      fprintf(f, "VPRA5 %llx %u fail %llu\n", (unsigned long long)stamp, regs,
               (unsigned long long)VP_STACK_BYTES);
    fclose(f);
 }
@@ -1209,7 +1229,7 @@ vp_ra_read(const char *path, uint64_t stamp, unsigned regs,
    unsigned rg = 0, so = 0, in = 0;
    char state[8] = "";
    enum vp_ra_state r = VP_RA_NONE;
-   if (fscanf(f, "VPRA4 %llx %u %7s", &cs, &rg, state) == 3 &&
+   if (fscanf(f, "VPRA5 %llx %u %7s", &cs, &rg, state) == 3 &&
        cs == (unsigned long long)stamp && rg == regs) {
       unsigned long long sb = 0;
       if (!strcmp(state, "fail")) {
@@ -1285,6 +1305,10 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
       mesa_loge("vortexpipe: VORTEX_HOME / TOOLDIR not configured");
       return false;
    }
+   /* absolute, so the link step can run in the temp dir */
+   char vh_buf[512], td_buf[512];
+   vh = vp_abs_path(vh, vh_buf, sizeof vh_buf);
+   td = vp_abs_path(td, td_buf, sizeof td_buf);
    const bool is64 = vp_xlen_is_64();
    const char *target  = is64 ? "riscv64-unknown-elf" : "riscv32-unknown-elf";
    const char *gnu_dir = is64 ? "riscv64-gnu-toolchain" : "riscv32-gnu-toolchain";
@@ -1314,6 +1338,8 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
    if (!bd || !*bd) {
       snprintf(bd_buf, sizeof bd_buf, "%s/build", vh);
       bd = bd_buf;
+   } else {
+      bd = vp_abs_path(bd, bd_buf, sizeof bd_buf);
    }
 
    /* Cache lookup. The key covers the IR and every input that shapes the
