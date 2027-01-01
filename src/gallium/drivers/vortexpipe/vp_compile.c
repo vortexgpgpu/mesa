@@ -790,10 +790,11 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
  * the estimated frequency of its block (a loop body counts its trip count
  * times; the entry block counts 1), and its static counts. */
 struct vp_regalloc_stats {
-   double cost;        /* frequency-weighted spills + reloads + copies */
-   double helper_cost; /* the same, in the helpers the link step compiled */
+   double cost;        /* frequency-weighted spills + reloads + copies, in the kernel */
+   double stage_cost;  /* the same, in the stage loop a mesh or task kernel links as its entry */
+   double helper_cost; /* the same, in the other helpers the link step compiled */
    unsigned spill_ops; /* static spill stores + reloads, helpers included */
-   unsigned instrs;    /* static instructions */
+   unsigned instrs;    /* static instructions, the kernel's own object only */
    bool valid;
 };
 
@@ -832,13 +833,16 @@ vp_vxbin_regs_named(const void *blob, size_t size)
  * least 1/VP_OCC_WORK_FLOOR of them, so a kernel that barely spills at the
  * largest budget does not read a few reloads as a multiple of its work -- plus
  * the frequency-weighted spill, reload and copy cost the allocator reports at
- * the budget in question, in the kernel itself and in the stage loop linked
- * in as its entry (a mesh or task kernel's gfx_*_k.cpp), which runs once per
- * thread as the kernel does. A smaller budget is kept while its work stays
- * within half the gain in resident warps -- warps counted up to
+ * the budget in question in the kernel itself. A smaller budget is kept while
+ * its work stays within half the gain in resident warps -- warps counted up to
  * VP_OCC_SAT_WARPS, past which more of them no longer hide latency -- and never
  * below a tolerance of 1/VP_OCC_COST_SHARE, plus VP_OCC_SLACK operations in the
- * entry block. The other helpers linked into the kernel (the software
+ * entry block. The stage loop a mesh or task kernel links in as its entry
+ * (gfx_*_k.cpp) runs the kernel, so its cost is the kernel's own too, but it
+ * is weighted from the loop's entry, where the kernel's is weighted per call:
+ * summed, a drop in the loop's cost could hide the kernel's growth. The loop's
+ * cost must therefore pass the same bound on its own, against the loop's cost
+ * at the kept budget, and it stays out of the fixed part. The other helpers linked into the kernel (the software
  * samplers, the tessellation code) are measured and logged with it but not
  * weighed: most of what they compile is fallback code a given kernel never
  * runs, and their cost is weighted by frequency within each helper, not by how
@@ -857,7 +861,7 @@ vp_vxbin_regs_named(const void *blob, size_t size)
 static bool
 vp_occ_keep(const struct vp_regalloc_stats *top, const struct vp_regalloc_stats *cur,
             const struct vp_regalloc_stats *st, unsigned warps_cur, unsigned warps_new,
-            double *work_ratio, double *own_ratio, double *allowed)
+            double *work_ratio, double *own_ratio, double *stage_ratio, double *allowed)
 {
    const unsigned wc = warps_cur < VP_OCC_SAT_WARPS ? warps_cur : VP_OCC_SAT_WARPS;
    const unsigned wn = warps_new < VP_OCC_SAT_WARPS ? warps_new : VP_OCC_SAT_WARPS;
@@ -866,14 +870,17 @@ vp_occ_keep(const struct vp_regalloc_stats *top, const struct vp_regalloc_stats 
    const double least = (double)top->instrs / VP_OCC_WORK_FLOOR;
    const double cap = MAX2(VP_OCC_WORK_CAP * top->cost, least);
    const double fixed = MIN2((double)top->instrs, cap);
-   const double base = fixed + cur->cost + cur->helper_cost;
-   const double work = fixed + st->cost + st->helper_cost;
+   const double base = fixed + cur->cost + cur->stage_cost + cur->helper_cost;
+   const double work = fixed + st->cost + st->stage_cost + st->helper_cost;
    const double own_base = fixed + cur->cost;
    const double own = fixed + st->cost;
    *allowed = (1.0 + gain) / 2 > tol ? (1.0 + gain) / 2 : tol;
    *work_ratio = base > 0 ? work / base : work > 0 ? INFINITY : 1.0;
    *own_ratio = own_base > 0 ? own / own_base : own > 0 ? INFINITY : 1.0;
-   return st->valid && own <= own_base * *allowed + VP_OCC_SLACK;
+   *stage_ratio = cur->stage_cost > 0 ? st->stage_cost / cur->stage_cost :
+                  st->stage_cost > 0 ? INFINITY : 1.0;
+   return st->valid && own <= own_base * *allowed + VP_OCC_SLACK &&
+          st->stage_cost <= cur->stage_cost * *allowed + VP_OCC_SLACK;
 }
 
 bool
@@ -921,16 +928,21 @@ vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
       }
       const unsigned ctas_new = vp_ctas_resident(vp_vxbin_regs_named(blob, size), warps,
                                                  lmem_bytes);
-      double ratio, own_ratio, allowed;
+      double ratio, own_ratio, stage_ratio, allowed;
       const bool keep = vp_occ_keep(&top, &cur, &st, ctas * warps, ctas_new * warps,
-                                    &ratio, &own_ratio, &allowed);
+                                    &ratio, &own_ratio, &stage_ratio, &allowed);
+      char stage[64] = "";
+      if (stage_src && *stage_src)
+         snprintf(stage, sizeof stage, ", stage loop %.2f x%.3f", st.stage_cost, stage_ratio);
       vp_dbg("vortexpipe: %u-thread workgroup at %u registers: spill/reload/copy cost %.2f, "
              "%.2f of it in helpers (%.2f kept, %.2f at %u, %.2f of it in helpers; %u "
              "instructions; %u spill ops, not %u), %u CTAs a core, not %u: work x%.3f "
-             "(own x%.3f), allowed x%.3f: %s", block_threads, p, st.cost + st.helper_cost,
-             st.helper_cost, cur.cost + cur.helper_cost, top.cost + top.helper_cost, regs,
-             top.helper_cost, top.instrs, st.spill_ops, top.spill_ops, ctas_new, ctas,
-             ratio, own_ratio, allowed, keep ? "kept" : "not kept");
+             "(own x%.3f%s), allowed x%.3f: %s", block_threads, p,
+             st.cost + st.stage_cost + st.helper_cost, st.helper_cost,
+             cur.cost + cur.stage_cost + cur.helper_cost,
+             top.cost + top.stage_cost + top.helper_cost, regs, top.helper_cost, top.instrs,
+             st.spill_ops, top.spill_ops, ctas_new, ctas, ratio, own_ratio, stage,
+             allowed, keep ? "kept" : "not kept");
       if (!keep) {
          vp_free_blob(blob);
          break;
@@ -990,7 +1002,7 @@ vp_read_regalloc_stats(const char *dir, struct vp_regalloc_stats *stats)
    snprintf(path, sizeof path, "%s/clang.log", dir);
    FILE *f = fopen(path, "r");
    stats->spill_ops = stats->instrs = 0;
-   stats->cost = stats->helper_cost = 0;
+   stats->cost = stats->stage_cost = stats->helper_cost = 0;
    stats->valid = false;
    if (!f)
       return;
@@ -1033,15 +1045,16 @@ vp_read_regalloc_stats(const char *dir, struct vp_regalloc_stats *stats)
  * object (`dir`/link.map, after --gc-sections: "<tmp>/<stem>-<id>.o:
  * (.text.<function>)"). Matching by object, not by name, keeps a static or
  * inline function that another input also defines from counting twice. The
- * source named `own_stem` (the stage loop, or NULL) adds to the kernel's own
+ * source named `own_stem` (the stage loop, or NULL) adds to the stage-loop
  * cost, the others to the helper cost. Their instructions stay out of the
  * kernel's: most of a helper source is cold or dropped, and would dilute the
  * fixed work. A map that keeps no helper section (an image helper inlined into
  * the kernel leaves its source nothing to keep) adds nothing. `own_ok` says
  * whether the stage loop is measured: it is not when the map is unreadable or
  * lists no input section of an object at all (the kernel's own object always
- * has one), or when the loop's source has no records. True when every other
- * source a section was kept from is measured as well. */
+ * has one), when it keeps no section of the loop's source, or when that source
+ * has no records. True when every other source a section was kept from is
+ * measured as well. */
 static bool
 vp_read_helper_stats(const char *dir, const char *own_stem,
                      struct vp_regalloc_stats *stats, bool *own_ok)
@@ -1160,7 +1173,7 @@ vp_read_helper_stats(const char *dir, const char *own_stem,
                snprintf(key, sizeof key, "\n%.*s %s\n", stem, e->d_name, fn);
                if (strstr(kept, key)) {
                   if (own)
-                     stats->cost += cost;
+                     stats->stage_cost += cost;
                   else
                      stats->helper_cost += cost;
                   stats->spill_ops += ops;
@@ -1202,15 +1215,16 @@ vp_read_helper_stats(const char *dir, const char *own_stem,
       else
          kept_sources++;
    }
-   *own_ok = !own_kept || own_read;
+   /* the loop holds the entry, so --gc-sections always keeps a section of it */
+   *own_ok = !own_stem || (own_kept && own_read);
    free(kept);
    free(stems);
    return sources == kept_sources;
 }
 
 /* The allocator report kept under a kernel's cache key (<key>.vxbin.ra):
- * "VPRA6 <clang stamp> <budget> ok <kernel cost> <helper cost> <spill ops>
- * <instructions>", costs in thousandths; "... invalid" when the toolchain
+ * "VPRA7 <clang stamp> <budget> ok <kernel cost> <stage-loop cost> <helper cost>
+ * <spill ops> <instructions>", costs in thousandths; "... invalid" when the toolchain
  * printed no remarks or a stage loop's records could not be read (the image is
  * served, and its budget is not weighed); "... fail <stack bytes>" for a
  * probe budget whose code does not build (vp_toolchain_refused, or the stack
@@ -1225,14 +1239,15 @@ vp_ra_write(const char *path, uint64_t stamp, unsigned regs,
    if (!f)
       return;
    if (stats && stats->valid)
-      fprintf(f, "VPRA6 %llx %u ok %llu %llu %u %u\n", (unsigned long long)stamp, regs,
+      fprintf(f, "VPRA7 %llx %u ok %llu %llu %llu %u %u\n", (unsigned long long)stamp, regs,
               (unsigned long long)llround(stats->cost * 1000.0),
+              (unsigned long long)llround(stats->stage_cost * 1000.0),
               (unsigned long long)llround(stats->helper_cost * 1000.0), stats->spill_ops,
               stats->instrs);
    else if (stats)
-      fprintf(f, "VPRA6 %llx %u invalid\n", (unsigned long long)stamp, regs);
+      fprintf(f, "VPRA7 %llx %u invalid\n", (unsigned long long)stamp, regs);
    else
-      fprintf(f, "VPRA6 %llx %u fail %llu\n", (unsigned long long)stamp, regs,
+      fprintf(f, "VPRA7 %llx %u fail %llu\n", (unsigned long long)stamp, regs,
               (unsigned long long)VP_STACK_BYTES);
    fclose(f);
 }
@@ -1248,11 +1263,11 @@ vp_ra_read(const char *path, uint64_t stamp, unsigned regs,
    FILE *f = fopen(path, "r");
    if (!f)
       return VP_RA_NONE;
-   unsigned long long cs = 0, co = 0, ch = 0;
+   unsigned long long cs = 0, co = 0, cl = 0, ch = 0;
    unsigned rg = 0, so = 0, in = 0;
    char state[8] = "";
    enum vp_ra_state r = VP_RA_NONE;
-   if (fscanf(f, "VPRA6 %llx %u %7s", &cs, &rg, state) == 3 &&
+   if (fscanf(f, "VPRA7 %llx %u %7s", &cs, &rg, state) == 3 &&
        cs == (unsigned long long)stamp && rg == regs) {
       unsigned long long sb = 0;
       if (!strcmp(state, "fail")) {
@@ -1261,8 +1276,9 @@ vp_ra_read(const char *path, uint64_t stamp, unsigned regs,
       } else if (!strcmp(state, "invalid")) {
          r = VP_RA_INVALID;
       } else if (!strcmp(state, "ok") &&
-                 fscanf(f, " %llu %llu %u %u", &co, &ch, &so, &in) == 4) {
+                 fscanf(f, " %llu %llu %llu %u %u", &co, &cl, &ch, &so, &in) == 5) {
          stats->cost = co / 1000.0;
+         stats->stage_cost = cl / 1000.0;
          stats->helper_cost = ch / 1000.0;
          stats->spill_ops = so;
          stats->instrs = in;
@@ -1706,7 +1722,7 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
    /* Populate the cache. Copy to a unique name in the cache directory and
     * rename into place, so a concurrent reader never observes a torn file. */
    if (ok && stats && !stats->valid)
-      vp_dbg("vortexpipe: no regalloc report for the kernel or its helpers "
+      vp_dbg("vortexpipe: no regalloc report for the kernel or its stage loop "
              "(%s/clang.log): it keeps %u registers", dir, regs);
    if (ok && cache_path[0] && stats) {
       char sp[660];
