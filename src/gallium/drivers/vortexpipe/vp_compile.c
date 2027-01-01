@@ -791,7 +791,7 @@ struct vp_regalloc_stats {
 static bool
 vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
                       unsigned link, const char *stage_src, const char *defs,
-                      unsigned regs, struct vp_regalloc_stats *stats,
+                      unsigned regs, struct vp_regalloc_stats *stats, bool probe,
                       void **out_blob, size_t *out_size);
 
 bool
@@ -800,7 +800,7 @@ vp_compile_vxbin_defs(const char *llvm_ir, unsigned long long startup_addr,
                       void **out_blob, size_t *out_size)
 {
    return vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, defs,
-                                vp_rv_regs, NULL, out_blob, out_size);
+                                vp_rv_regs, NULL, false, out_blob, out_size);
 }
 
 unsigned
@@ -877,7 +877,7 @@ vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
       (block_threads + vp_rf_threads - 1) / vp_rf_threads : 0;
    if (!warps || !vp_rf_rows || !vp_rf_parts || regs <= 32 || !vp_regs_fit(regs, warps))
       return vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, NULL,
-                                   regs, NULL, out_blob, out_size);
+                                   regs, NULL, false, out_blob, out_size);
 
    /* Occupancy first, as a GPU compiler weighs registers against the warps
     * they leave resident: the loader runs a kernel with the registers it names
@@ -889,7 +889,7 @@ vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
     * warp on every trip. */
    struct vp_regalloc_stats top;
    if (!vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, NULL,
-                              regs, &top, out_blob, out_size))
+                              regs, &top, false, out_blob, out_size))
       return false;
    struct vp_regalloc_stats cur = top;
    unsigned named = vp_vxbin_regs_named(*out_blob, *out_size);
@@ -902,8 +902,11 @@ vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
       void *blob = NULL;
       size_t size = 0;
       if (!vp_compile_vxbin_regs(llvm_ir, startup_addr, link, stage_src, NULL,
-                                 p, &st, &blob, &size))
+                                 p, &st, true, &blob, &size)) {
+         vp_dbg("vortexpipe: %u-thread workgroup at %u registers: does not compile: "
+                "not kept", block_threads, p);
          break;
+      }
       const unsigned ctas_new = vp_ctas_resident(vp_vxbin_regs_named(blob, size), warps,
                                                  lmem_bytes);
       double ratio, allowed;
@@ -985,10 +988,11 @@ vp_read_regalloc_stats(const char *dir, struct vp_regalloc_stats *stats)
    fclose(f);
 }
 
-/* The allocator report kept next to a cached image (<key>.vxbin.ra):
+/* The allocator report kept under a kernel's cache key (<key>.vxbin.ra):
  * "VPRA3 <clang stamp> <budget> ok <cost in thousandths> <spill ops>
- * <instructions>". Integers only, so the application's LC_NUMERIC cannot
- * change what is written or read. */
+ * <instructions>", or "VPRA3 <clang stamp> <budget> fail" for a budget that
+ * does not compile. Integers only, so the application's LC_NUMERIC cannot
+ * change what is written or read. `stats` NULL writes a failure. */
 static void
 vp_ra_write(const char *path, uint64_t stamp, unsigned regs,
             const struct vp_regalloc_stats *stats)
@@ -996,42 +1000,55 @@ vp_ra_write(const char *path, uint64_t stamp, unsigned regs,
    FILE *f = fopen(path, "w");
    if (!f)
       return;
-   fprintf(f, "VPRA3 %llx %u ok %llu %u %u\n", (unsigned long long)stamp, regs,
-           (unsigned long long)llround(stats->cost * 1000.0), stats->spill_ops,
-           stats->instrs);
+   if (stats)
+      fprintf(f, "VPRA3 %llx %u ok %llu %u %u\n", (unsigned long long)stamp, regs,
+              (unsigned long long)llround(stats->cost * 1000.0), stats->spill_ops,
+              stats->instrs);
+   else
+      fprintf(f, "VPRA3 %llx %u fail\n", (unsigned long long)stamp, regs);
    fclose(f);
 }
 
-/* Whether `path` holds the report of this clang binary and budget; fills
- * `stats` from it. */
-static bool
+enum vp_ra_state { VP_RA_NONE, VP_RA_OK, VP_RA_FAIL };
+
+/* What `path` holds for this clang binary and budget; an OK report fills
+ * `stats`. */
+static enum vp_ra_state
 vp_ra_read(const char *path, uint64_t stamp, unsigned regs,
            struct vp_regalloc_stats *stats)
 {
    FILE *f = fopen(path, "r");
    if (!f)
-      return false;
+      return VP_RA_NONE;
    unsigned long long cs = 0, co = 0;
    unsigned rg = 0, so = 0, in = 0;
-   const bool ok = fscanf(f, "VPRA3 %llx %u ok %llu %u %u", &cs, &rg, &co, &so, &in) == 5 &&
-                   cs == (unsigned long long)stamp && rg == regs;
-   fclose(f);
-   if (ok) {
-      stats->cost = co / 1000.0;
-      stats->spill_ops = so;
-      stats->instrs = in;
-      stats->valid = true;
+   char state[8] = "";
+   enum vp_ra_state r = VP_RA_NONE;
+   if (fscanf(f, "VPRA3 %llx %u %7s", &cs, &rg, state) == 3 &&
+       cs == (unsigned long long)stamp && rg == regs) {
+      if (!strcmp(state, "fail")) {
+         r = VP_RA_FAIL;
+      } else if (!strcmp(state, "ok") && fscanf(f, " %llu %u %u", &co, &so, &in) == 3) {
+         stats->cost = co / 1000.0;
+         stats->spill_ops = so;
+         stats->instrs = in;
+         stats->valid = true;
+         r = VP_RA_OK;
+      }
    }
-   return ok;
+   fclose(f);
+   return r;
 }
 
 /* `regs`: the x registers per thread the kernel is compiled for, at most the
  * device's (-riscv-vortex-max-regs). `stats`, when not NULL, receives what the
- * register allocator left in the kernel. */
+ * register allocator left in the kernel. `probe`: a smaller budget tried for
+ * occupancy, whose failure (spills past the stack, say) is not an error: it is
+ * logged at debug level, its temp dir removed and the failure cached. */
 static bool
 vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
                       unsigned link, const char *stage_src, const char *defs,
-                      unsigned regs, struct vp_regalloc_stats *stats,
+                      unsigned regs, struct vp_regalloc_stats *stats, bool probe,
                       void **out_blob, size_t *out_size)
 {
    *out_blob = NULL;
@@ -1112,18 +1129,23 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
          if (mk_rc == 0) {
             snprintf(cache_path, sizeof cache_path, "%s/%016llx.vxbin", cdir,
                      (unsigned long long)key);
-            *out_blob = read_blob(cache_path, out_size);
-            if (*out_blob && stats) {
-               /* The allocator's report is kept next to the image, under the
-                * same key, and names the clang binary and the budget it came
-                * from; without a matching one the kernel is compiled again. */
+            /* The allocator's report is kept next to the image, under the
+             * same key, and names the clang binary and the budget it came
+             * from; without a matching one the kernel is compiled again. A
+             * budget that failed to compile is not tried again. */
+            enum vp_ra_state ra = VP_RA_OK;
+            if (stats) {
                char sp[660];
                snprintf(sp, sizeof sp, "%s.ra", cache_path);
-               if (!vp_ra_read(sp, vp_clang_stamp(td), regs, stats)) {
-                  free(*out_blob);
-                  *out_blob = NULL;
-               }
+               ra = vp_ra_read(sp, vp_clang_stamp(td), regs, stats);
             }
+            if (ra == VP_RA_FAIL) {
+               vp_dbg("vortexpipe: %u registers did not compile before (%s.ra)",
+                      regs, cache_path);
+               return false;
+            }
+            if (ra == VP_RA_OK)
+               *out_blob = read_blob(cache_path, out_size);
             if (*out_blob) {
                vp_dbg("vortexpipe: shader cache hit (%s)", cache_path);
                return true;
@@ -1248,8 +1270,9 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
             ok = false;
          }
          if (ok && system(cmd) != 0) {
-            mesa_loge("vortexpipe: linking the image helpers into the kernel failed "
-                      "(kept %s/clang.log)", dir);
+            if (!probe)
+               mesa_loge("vortexpipe: linking the image helpers into the kernel failed "
+                         "(kept %s/clang.log)", dir);
             ok = false;
          }
          free(cmd);
@@ -1267,7 +1290,8 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
          ok = false;
       }
       if (ok && system(cmd) != 0) {
-         mesa_loge("vortexpipe: device clang failed (kept %s/clang.log)", dir);
+         if (!probe)
+            mesa_loge("vortexpipe: device clang failed (kept %s/clang.log)", dir);
          ok = false;
       }
       free(cmd);
@@ -1311,8 +1335,9 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
          ok = false;
       }
       if (ok && system(cmd) != 0) {
-         mesa_loge("vortexpipe: device clang/link failed (kept %s/clang.log)",
-                   dir);
+         if (!probe)
+            mesa_loge("vortexpipe: device clang/link failed (kept %s/clang.log)",
+                      dir);
          ok = false;
       }
       free(cmd);
@@ -1323,9 +1348,10 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
       const uint64_t need = vp_kernel_stack_need(p_elf, is64);
       const uint64_t have = 1ull << VX_MEM_STACK_LOG2_SIZE;
       if (need > have) {
-         mesa_loge("vortexpipe: kernel needs %llu bytes of stack per thread, "
-                   "the device gives each %llu (kept %s)",
-                   (unsigned long long)need, (unsigned long long)have, dir);
+         if (!probe)
+            mesa_loge("vortexpipe: kernel needs %llu bytes of stack per thread, "
+                      "the device gives each %llu (kept %s)",
+                      (unsigned long long)need, (unsigned long long)have, dir);
          ok = false;
       } else {
          vp_dbg("vortexpipe: kernel stack need %llu of %llu bytes",
@@ -1343,7 +1369,8 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
          ok = false;
       }
       if (ok && system(cmd) != 0) {
-         mesa_loge("vortexpipe: vxbin.py failed (kept %s/vxbin.log)", dir);
+         if (!probe)
+            mesa_loge("vortexpipe: vxbin.py failed (kept %s/vxbin.log)", dir);
          ok = false;
       }
       free(cmd);
@@ -1376,15 +1403,25 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
       }
    }
 
-   /* clean up on success; keep the temp dir for debugging on failure or
-    * when VORTEXPIPE_KEEP_TMP is set (lets a developer inspect kernel
-    * ELF / .vxbin contents, symbol tables, etc.). */
-   if (ok && !getenv("VORTEXPIPE_KEEP_TMP")) {
+   if (!ok && probe) {
+      vp_dbg("vortexpipe: compiling for %u registers failed (%s)", regs,
+             getenv("VORTEXPIPE_KEEP_TMP") ? dir : "set VORTEXPIPE_KEEP_TMP to keep it");
+      if (cache_path[0]) {
+         char sp[660];
+         snprintf(sp, sizeof sp, "%s.ra", cache_path);
+         vp_ra_write(sp, vp_clang_stamp(td), regs, NULL);
+      }
+   }
+
+   /* clean up on success and after a failed probe; keep the temp dir for
+    * debugging on another failure or when VORTEXPIPE_KEEP_TMP is set (lets a
+    * developer inspect kernel ELF / .vxbin contents, symbol tables, etc.). */
+   if ((ok || probe) && !getenv("VORTEXPIPE_KEEP_TMP")) {
       if (asprintf(&cmd, "rm -rf %s", dir) >= 0) {
          system(cmd);
          free(cmd);
       }
-   } else if (ok) {
+   } else if (ok || probe) {
       fprintf(stderr, "vortexpipe: VORTEXPIPE_KEEP_TMP set; kept %s\n", dir);
    }
    return ok;
