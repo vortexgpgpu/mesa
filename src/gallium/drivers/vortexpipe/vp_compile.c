@@ -931,9 +931,10 @@ vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
 /* The identity (path, size, mtime) of the clang driver and of the code
  * generator libraries it loads, when it is built with shared libraries: the
  * allocator report cached next to a kernel (<key>.vxbin.ra) holds it, so a
- * rebuilt toolchain at the same path recompiles. The report is a property of the compiled code alone; the
- * device's register file, warps and local memory are applied anew each time the
- * budget is chosen (vp_compile_vxbin_block), so they are not part of it. */
+ * rebuilt toolchain at the same path recompiles. The report is a property of
+ * the compiled code alone; the device's register file, warps and local memory
+ * are applied anew each time the budget is chosen (vp_compile_vxbin_block), so
+ * they are not part of it. */
 static uint64_t
 vp_clang_stamp(const char *td)
 {
@@ -991,6 +992,92 @@ vp_read_regalloc_stats(const char *dir, struct vp_regalloc_stats *stats)
       }
    }
    fclose(f);
+}
+
+/* Adds to `stats` the spill, reload and copy cost of the helpers the link step
+ * compiled at the same budget (the software samplers, the stage loops): the
+ * regalloc records clang saved next to each of their sources (<stem>.opt.yaml
+ * in `dir`), for the functions the linked kernel still defines (`dir`/syms.txt,
+ * after --gc-sections). Their instructions stay out of the kernel's: most of a
+ * helper source is cold or dropped, and would dilute the fixed work. */
+static void
+vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
+{
+   char path[600];
+   snprintf(path, sizeof path, "%s/syms.txt", dir);
+   size_t n = 0;
+   char *raw = read_blob(path, &n);
+   if (!raw)
+      return;
+   /* "\n<name>\n" per defined symbol, to search whole lines */
+   char *syms = malloc(n + 2);
+   if (!syms) {
+      free(raw);
+      return;
+   }
+   syms[0] = '\n';
+   memcpy(syms + 1, raw, n);
+   syms[n + 1] = '\0';
+   free(raw);
+
+   DIR *d = opendir(dir);
+   if (!d) {
+      free(syms);
+      return;
+   }
+   struct dirent *e;
+   while ((e = readdir(d)) != NULL) {
+      const size_t len = strlen(e->d_name);
+      if (len < 9 || strcmp(e->d_name + len - 9, ".opt.yaml"))
+         continue;
+      snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+      FILE *f = fopen(path, "r");
+      if (!f)
+         continue;
+      /* One record per "--- !Missed" document: the function-level one is
+       * "Name: SpillReloadCopies"; the per-loop ones repeat its counts. */
+      char line[1024], fn[512] = "";
+      bool whole = false;
+      double cost = 0;
+      unsigned ops = 0;
+      for (bool more = true; more; ) {
+         more = fgets(line, sizeof line, f) != NULL;
+         if (!more || !strncmp(line, "--- ", 4)) {
+            if (whole && fn[0]) {
+               char key[520];
+               snprintf(key, sizeof key, "\n%s\n", fn);
+               if (strstr(syms, key)) {
+                  stats->cost += cost;
+                  stats->spill_ops += ops;
+               }
+            }
+            whole = false;
+            fn[0] = '\0';
+            cost = 0;
+            ops = 0;
+            continue;
+         }
+         const char *v;
+         if (strstr(line, "Name:") && strstr(line, " SpillReloadCopies"))
+            whole = true;
+         else if (sscanf(line, " Function: %511s", fn) == 1) {
+            /* a name YAML had to quote */
+            const size_t fl = strlen(fn);
+            if (fl >= 2 && fn[0] == '\'' && fn[fl - 1] == '\'') {
+               memmove(fn, fn + 1, fl - 2);
+               fn[fl - 2] = '\0';
+            }
+         }
+         else if (strstr(line, "Cost:") && (v = strchr(line, '\'')))
+            cost += _mesa_strtod(v + 1, NULL);
+         else if ((strstr(line, "NumSpills:") || strstr(line, "NumReloads:")) &&
+                  (v = strchr(line, '\'')))
+            ops += (unsigned)strtoul(v + 1, NULL, 10);
+      }
+      fclose(f);
+   }
+   closedir(d);
+   free(syms);
 }
 
 /* The allocator report kept under a kernel's cache key (<key>.vxbin.ra):
@@ -1306,9 +1393,20 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
       free(cmd);
       cmd = NULL;
    }
+   /* The link step compiles the helpers at the same budget; their allocator
+    * records (saved next to each source, in the working directory, so the
+    * step runs in `dir` when every path is absolute) join the kernel's. */
+   const bool helper_stats = stats && (gfx_seg[0] || stage_seg[0]) && dir[0] == '/' &&
+                             vh[0] == '/' && bd[0] == '/' && td[0] == '/';
+   char helper_pre[640] = "", helper_flags[96] = "";
+   if (helper_stats) {
+      snprintf(helper_pre, sizeof helper_pre, "cd %s && ", dir);
+      snprintf(helper_flags, sizeof helper_flags,
+               "-fsave-optimization-record -foptimization-record-passes=regalloc ");
+   }
    if (ok) {
       if (asprintf(&cmd,
-            "%s/llvm-vortex/bin/clang --target=%s "
+            "%s%s/llvm-vortex/bin/clang --target=%s "
             "--sysroot=%s/%s/%s "
             "--gcc-toolchain=%s/%s "
             "-march=%s -mabi=%s "
@@ -1320,7 +1418,7 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
             "-Wno-unused-command-line-argument -Wno-override-module "
             "-O3 -mcmodel=medany -nostartfiles -nostdlib "
             "-fdata-sections -ffunction-sections -fuse-ld=lld "
-            "-fstack-size-section "
+            "-fstack-size-section %s"
             "%s %s %s "
             "-Wl,-Bstatic,--gc-sections,-T,%s/sw/kernel/scripts/%s,"
             "--defsym=STARTUP_ADDR=0x%llx "
@@ -1328,11 +1426,11 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
             "-L%s/%s/lib -lm -lc "
             "%s/%s/lib/baremetal/%s "
             "-o %s 2>>%s/clang.log",
-            td, target,
+            helper_pre, td, target,
             td, gnu_dir, target,
             td, gnu_dir,
             march, mabi,
-            max_regs,
+            max_regs, helper_flags,
             p_obj, gfx_seg, stage_seg,
             vh, linker,
             startup_addr,
@@ -1391,8 +1489,19 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
       ok = (*out_blob != NULL);
    }
 
-   if (ok && stats)
+   if (ok && stats) {
       vp_read_regalloc_stats(dir, stats);
+      if (helper_stats) {
+         if (asprintf(&cmd, "%s/llvm-vortex/bin/llvm-nm --defined-only "
+                      "--format=just-symbols %s > %s/syms.txt 2>>%s/clang.log",
+                      td, p_elf, dir, dir) >= 0) {
+            if (system(cmd) == 0)
+               vp_read_helper_stats(dir, stats);
+            free(cmd);
+            cmd = NULL;
+         }
+      }
+   }
 
    /* Populate the cache. Copy to a unique name in the cache directory and
     * rename into place, so a concurrent reader never observes a torn file. */
