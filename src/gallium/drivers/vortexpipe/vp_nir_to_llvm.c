@@ -7511,37 +7511,17 @@ emit_tex_wide_conds(struct vp_tr *t, LLVMValueRef *wide, LLVMValueRef *wide4)
    *wide4 = tex_uni(t, w4);
 }
 
-/* A TEX-unit sample as four f32 values in registers, no scratch slot on the
- * A8R8G8B8 arm (the common one); the wide arms still assemble their halves in
- * the slot and read it back. Same results as emit_tex_hw_f32. */
+/* A wide-format TEX-unit sample (wide4, else wide2) as four f32 values: its
+ * halves assembled in the scratch slot and read back. */
 static void
-emit_tex_hw_vals(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op,
-                 LLVMValueRef wide, LLVMValueRef wide4, LLVMValueRef out[4])
+emit_tex_hw_wide_vals(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op,
+                      LLVMValueRef wide4, LLVMValueRef out[4])
 {
-   if (!wide) {
-      LLVMValueRef byte[4];
-      tex_argb_bytes(t, emit_tex_hw(t, u, v, op), byte);
-      tex_bytes_to_f32(t, byte, out);
-      return;
-   }
    LLVMValueRef zero = LLVMConstInt(t->i32, 0, false);
    LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
-   LLVMBasicBlockRef bb_n = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_argb");
-   LLVMBasicBlockRef bb_w = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_wide");
    LLVMBasicBlockRef bb_w4 = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_wide4");
    LLVMBasicBlockRef bb_w2 = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_wide2");
    LLVMBasicBlockRef bb_wm = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_wdone");
-   LLVMBasicBlockRef bb_m = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_done");
-   LLVMBuildCondBr(t->b, wide, bb_w, bb_n);
-
-   LLVMPositionBuilderAtEnd(t->b, bb_n);
-   LLVMValueRef byte[4], vn[4], vw[4];
-   tex_argb_bytes(t, emit_tex_hw(t, u, v, op), byte);
-   tex_bytes_to_f32(t, byte, vn);
-   LLVMBasicBlockRef bb_n_end = LLVMGetInsertBlock(t->b);
-   LLVMBuildBr(t->b, bb_m);
-
-   LLVMPositionBuilderAtEnd(t->b, bb_w);
    LLVMValueRef slot = tex_f32_scratch(t);
    emit_tex_halves_to_scratch(t, slot, emit_tex_hw(t, u, v, op), 0);
    LLVMBuildCondBr(t->b, wide4, bb_w4, bb_w2);
@@ -7562,9 +7542,40 @@ emit_tex_hw_vals(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef o
    LLVMPositionBuilderAtEnd(t->b, bb_wm);
    for (unsigned c = 0; c < 4; c++) {
       LLVMValueRef idx[2] = { zero, LLVMConstInt(t->i32, c, false) };
-      vw[c] = LLVMBuildLoad2(t->b, t->f32,
+      out[c] = LLVMBuildLoad2(t->b, t->f32,
          LLVMBuildGEP2(t->b, LLVMArrayType(t->f32, 4), slot, idx, 2, ""), "texv_w");
    }
+}
+
+/* A TEX-unit sample as four f32 values in registers, no scratch slot on the
+ * A8R8G8B8 arm (the common one); the wide arms still assemble their halves in
+ * the slot and read it back (emit_tex_hw_wide_vals). Same results as
+ * emit_tex_hw_f32. */
+static void
+emit_tex_hw_vals(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueRef op,
+                 LLVMValueRef wide, LLVMValueRef wide4, LLVMValueRef out[4])
+{
+   if (!wide) {
+      LLVMValueRef byte[4];
+      tex_argb_bytes(t, emit_tex_hw(t, u, v, op), byte);
+      tex_bytes_to_f32(t, byte, out);
+      return;
+   }
+   LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(t->b));
+   LLVMBasicBlockRef bb_n = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_argb");
+   LLVMBasicBlockRef bb_w = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_wide");
+   LLVMBasicBlockRef bb_m = LLVMAppendBasicBlockInContext(t->ctx, fn, "texv_done");
+   LLVMBuildCondBr(t->b, wide, bb_w, bb_n);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_n);
+   LLVMValueRef byte[4], vn[4], vw[4];
+   tex_argb_bytes(t, emit_tex_hw(t, u, v, op), byte);
+   tex_bytes_to_f32(t, byte, vn);
+   LLVMBasicBlockRef bb_n_end = LLVMGetInsertBlock(t->b);
+   LLVMBuildBr(t->b, bb_m);
+
+   LLVMPositionBuilderAtEnd(t->b, bb_w);
+   emit_tex_hw_wide_vals(t, u, v, op, wide4, vw);
    LLVMBasicBlockRef bb_wm_end = LLVMGetInsertBlock(t->b);
    LLVMBuildBr(t->b, bb_m);
 
@@ -8378,8 +8389,12 @@ emit_cube_adj(struct vp_tr *t, LLVMValueRef face, LLVMValueRef edge)
       LLVMSetGlobalConstant(g, true);
       LLVMSetLinkage(g, LLVMPrivateLinkage);
    }
-   LLVMValueRef gi[2] = { LLVMConstInt(t->i32, 0, false), LLVMBuildAdd(t->b,
-      LLVMBuildShl(t->b, face, LLVMConstInt(t->i32, 2, false), ""), edge, "") };
+   /* frozen: `edge` derives from fptosi, which is poison for a NaN coordinate
+    * (`face` does not); the index must not be (in range at run time: fcvt
+    * saturates) */
+   LLVMValueRef gi[2] = { LLVMConstInt(t->i32, 0, false), LLVMBuildFreeze(t->b,
+      LLVMBuildAdd(t->b, LLVMBuildShl(t->b, face, LLVMConstInt(t->i32, 2, false), ""),
+                   edge, ""), "cube_adj_i") };
    return LLVMBuildZExt(t->b, LLVMBuildLoad2(t->b, t->i8,
       LLVMBuildGEP2(t->b, ty, g, gi, 2, ""), ""), t->i32, "cube_adj");
 }
@@ -8415,11 +8430,21 @@ emit_cube_nb_coord(struct vp_tr *t, const struct vp_cube_nb *nb, unsigned a, LLV
 
 /* The bilinear blend of a cube level's four taps A, B, C, D (emit_cube_edge_level)
  * with the weights from the inside column (row) to the other, in float with the
- * software sampler's fused lerps (TexFilterLinearF4). A tap past two edges (D in
- * a `corner` lane) is first the mean of the three texels that meet at the corner
- * (tex_cube_texel): A, then B, then C, summed in that order; only a warp with a
- * corner lane forms it, behind one vote (a plain branch in descriptor mode,
- * where tex_uni marks it uniform; a split and join otherwise). */
+ * software sampler's fused lerps (TexFilterLinearF4). The taps and weights are
+ * the software sampler's; on an axis whose first column (row) is past the low
+ * edge the lerp runs from the inside texel, the other way from the software
+ * sampler's, so the result may differ from it in the last bits. On 8-bit texels
+ * the column lerp differs by at most 2 ulp (1 in 6 texel pairs and weights);
+ * the row lerp takes those full-precision results, and can differ by a few
+ * hundred ulp of a near-zero result but always by less than 1.2e-7 absolute
+ * (~3e-5 of an 8-bit step). On a wide format the gap scales with the texels'
+ * magnitude (65504 and 2^-10 at weight 255/256: 255.875 against 255.875977),
+ * within Vulkan's filtering precision.
+ * A tap past two edges (D in a `corner` lane) is first the mean of the three
+ * texels that meet at the corner (tex_cube_texel): A, then B, then C, summed in
+ * that order; only a warp with a corner lane forms it, behind one vote (a plain
+ * branch in descriptor mode, where tex_uni marks it uniform; a split and join
+ * otherwise). */
 static void
 emit_cube_blend(struct vp_tr *t, LLVMValueRef tv[4][4], LLVMValueRef corner,
                 LLVMValueRef w[2], LLVMValueRef out[4])
@@ -8553,7 +8578,7 @@ emit_cube_edge_level(struct vp_tr *t, LLVMValueRef u, LLVMValueRef v, LLVMValueR
    LLVMValueRef on[4], ow[4];
    LLVMPositionBuilderAtEnd(t->b, bb_w);
    for (unsigned k = 0; k < 4; k++)
-      emit_tex_hw_vals(t, tu[k], tw[k], top[k], wide, wide4, tv[k]);
+      emit_tex_hw_wide_vals(t, tu[k], tw[k], top[k], wide4, tv[k]);
    emit_cube_blend(t, tv, corner, w, ow);
    LLVMBasicBlockRef bb_w_end = LLVMGetInsertBlock(t->b);
    LLVMBuildBr(t->b, bb_m);
