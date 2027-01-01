@@ -83,6 +83,9 @@ read_blob(const char *path, size_t *out_size)
    return buf;
 }
 
+/* The stack each hardware thread owns (the stack check's limit). */
+#define VP_STACK_BYTES (1ull << VX_MEM_STACK_LOG2_SIZE)
+
 /* ---- per-thread stack need -------------------------------------------- *
  *
  * Each hardware thread owns a fixed 1 << VX_MEM_STACK_LOG2_SIZE stack, and
@@ -829,13 +832,14 @@ vp_vxbin_regs_named(const void *blob, size_t size)
  * least 1/VP_OCC_WORK_FLOOR of them, so a kernel that barely spills at the
  * largest budget does not read a few reloads as a multiple of its work -- plus
  * the frequency-weighted spill, reload and copy cost the allocator reports at
- * the budget in question, in the kernel and in the helpers linked into it. The
- * cap follows the kernel's own cost only: the helpers are mostly cold, and
- * their cost must not lift the cap it bounds. A smaller budget is kept while
- * its work stays within half the gain in resident warps -- warps counted up to
- * VP_OCC_SAT_WARPS, past which more of them no longer hide latency -- and
- * never below a tolerance of 1/VP_OCC_COST_SHARE, plus VP_OCC_SLACK operations
- * in the entry block.
+ * the budget in question, in the kernel and in the helpers linked into it. A
+ * smaller budget is kept while its work stays within half the gain in resident
+ * warps -- warps counted up to VP_OCC_SAT_WARPS, past which more of them no
+ * longer hide latency -- and never below a tolerance of 1/VP_OCC_COST_SHARE,
+ * plus VP_OCC_SLACK operations in the entry block. The kernel's work without
+ * the helpers must pass the same test: the helpers are mostly cold, so their
+ * cost may reject a budget but not make room for the kernel's own spills, and
+ * it does not lift the cap on the fixed part either.
  * The weighted cost, not the static spill count, decides: one more reload in
  * a sample loop can cost more than the warps it frees gain, while spills
  * outside loops cost little. */
@@ -850,7 +854,7 @@ vp_vxbin_regs_named(const void *blob, size_t size)
 static bool
 vp_occ_keep(const struct vp_regalloc_stats *top, const struct vp_regalloc_stats *cur,
             const struct vp_regalloc_stats *st, unsigned warps_cur, unsigned warps_new,
-            double *work_ratio, double *allowed)
+            double *work_ratio, double *own_ratio, double *allowed)
 {
    const unsigned wc = warps_cur < VP_OCC_SAT_WARPS ? warps_cur : VP_OCC_SAT_WARPS;
    const unsigned wn = warps_new < VP_OCC_SAT_WARPS ? warps_new : VP_OCC_SAT_WARPS;
@@ -861,9 +865,13 @@ vp_occ_keep(const struct vp_regalloc_stats *top, const struct vp_regalloc_stats 
    const double fixed = MIN2((double)top->instrs, cap);
    const double base = fixed + cur->cost + cur->helper_cost;
    const double work = fixed + st->cost + st->helper_cost;
+   const double own_base = fixed + cur->cost;
+   const double own = fixed + st->cost;
    *allowed = (1.0 + gain) / 2 > tol ? (1.0 + gain) / 2 : tol;
    *work_ratio = base > 0 ? work / base : work > 0 ? INFINITY : 1.0;
-   return st->valid && work <= base * *allowed + VP_OCC_SLACK;
+   *own_ratio = own_base > 0 ? own / own_base : own > 0 ? INFINITY : 1.0;
+   return st->valid && work <= base * *allowed + VP_OCC_SLACK &&
+          own <= own_base * *allowed + VP_OCC_SLACK;
 }
 
 bool
@@ -911,16 +919,16 @@ vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
       }
       const unsigned ctas_new = vp_ctas_resident(vp_vxbin_regs_named(blob, size), warps,
                                                  lmem_bytes);
-      double ratio, allowed;
+      double ratio, own_ratio, allowed;
       const bool keep = vp_occ_keep(&top, &cur, &st, ctas * warps, ctas_new * warps,
-                                    &ratio, &allowed);
+                                    &ratio, &own_ratio, &allowed);
       vp_dbg("vortexpipe: %u-thread workgroup at %u registers: spill/reload/copy cost %.2f, "
              "%.2f of it in helpers (%.2f kept, %.2f at %u, %.2f of it in helpers; %u "
-             "instructions; %u spill ops, not %u), %u CTAs a core, not %u: work x%.3f, "
-             "allowed x%.3f: %s", block_threads, p, st.cost + st.helper_cost,
+             "instructions; %u spill ops, not %u), %u CTAs a core, not %u: work x%.3f "
+             "(own x%.3f), allowed x%.3f: %s", block_threads, p, st.cost + st.helper_cost,
              st.helper_cost, cur.cost + cur.helper_cost, top.cost + top.helper_cost, regs,
              top.helper_cost, top.instrs, st.spill_ops, top.spill_ops, ctas_new, ctas,
-             ratio, allowed, keep ? "kept" : "not kept");
+             ratio, own_ratio, allowed, keep ? "kept" : "not kept");
       if (!keep) {
          vp_free_blob(blob);
          break;
@@ -1009,8 +1017,9 @@ vp_read_regalloc_stats(const char *dir, struct vp_regalloc_stats *stats)
  * (.text.<function>)"). Matching by object, not by name, keeps a static or
  * inline function that another input also defines from counting twice. The
  * helpers' instructions stay out of the kernel's: most of a helper source is
- * cold or dropped, and would dilute the fixed work. False when the map or the
- * records cannot be read. */
+ * cold or dropped, and would dilute the fixed work. False when the map is
+ * unreadable or shows no helper section (the stage entry or a software entry
+ * point is always kept), or when a source it kept from has no records. */
 static bool
 vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
 {
@@ -1019,15 +1028,18 @@ vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
    FILE *m = fopen(path, "r");
    if (!m)
       return false;
-   /* "\n<stem> <function>\n" per kept helper section, to search whole lines */
-   size_t cap = 4096, len = 1;
-   char *kept = malloc(cap);
-   if (!kept) {
+   /* "\n<stem> <function>\n" per kept helper section, to search whole lines;
+    * "\n<stem>\n" per source a section was kept from */
+   size_t cap = 4096, len = 1, scap = 256, slen = 1;
+   char *kept = malloc(cap), *stems = malloc(scap);
+   if (!kept || !stems) {
+      free(kept);
+      free(stems);
       fclose(m);
       return false;
    }
-   kept[0] = '\n';
-   kept[1] = '\0';
+   kept[0] = stems[0] = '\n';
+   kept[1] = stems[1] = '\0';
    char line[1024];
    while (fgets(line, sizeof line, m)) {
       char *sec = strstr(line, ".o:(.text.");
@@ -1043,24 +1055,46 @@ vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
             dash = q;
       if (!fe || !dash)
          continue;
-      const size_t need = (size_t)(dash - obj) + (size_t)(fe - fn) + 3;
+      const int sl = (int)(dash - obj);
+      const size_t need = (size_t)sl + (size_t)(fe - fn) + 3;
       if (len + need >= cap) {
          char *k = realloc(kept, cap = 2 * (len + need));
          if (!k) {
             free(kept);
+            free(stems);
             fclose(m);
             return false;
          }
          kept = k;
       }
-      len += snprintf(kept + len, cap - len, "%.*s %.*s\n", (int)(dash - obj), obj,
-                      (int)(fe - fn), fn);
+      len += snprintf(kept + len, cap - len, "%.*s %.*s\n", sl, obj, (int)(fe - fn), fn);
+      char sk[260];
+      snprintf(sk, sizeof sk, "\n%.*s\n", sl, obj);
+      if (!strstr(stems, sk)) {
+         if (slen + (size_t)sl + 2 >= scap) {
+            char *s = realloc(stems, scap = 2 * (slen + (size_t)sl + 2));
+            if (!s) {
+               free(kept);
+               free(stems);
+               fclose(m);
+               return false;
+            }
+            stems = s;
+         }
+         slen += snprintf(stems + slen, scap - slen, "%.*s\n", sl, obj);
+      }
    }
    fclose(m);
+   if (slen == 1) {
+      free(kept);
+      free(stems);
+      return false;
+   }
 
    DIR *d = opendir(dir);
    if (!d) {
       free(kept);
+      free(stems);
       return false;
    }
    unsigned sources = 0;
@@ -1070,11 +1104,15 @@ vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
       if (nl < 9 || nl > 200 || strcmp(e->d_name + nl - 9, ".opt.yaml"))
          continue;
       snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+      const int stem = (int)(nl - 9);
+      char sk[260];
+      snprintf(sk, sizeof sk, "\n%.*s\n", stem, e->d_name);
+      if (!strstr(stems, sk))
+         continue;
       FILE *f = fopen(path, "r");
       if (!f)
          continue;
       sources++;
-      const int stem = (int)(nl - 9);
       /* One record per "--- !Missed" document: the function-level one is
        * "Name: SpillReloadCopies"; the per-loop ones repeat its counts. */
       char fn[512] = "";
@@ -1118,16 +1156,23 @@ vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
       fclose(f);
    }
    closedir(d);
+   /* every source a section was kept from has its records */
+   unsigned kept_sources = 0;
+   for (const char *s = stems + 1; *s; s = strchr(s, '\n') + 1)
+      kept_sources++;
    free(kept);
-   return sources > 0;
+   free(stems);
+   return sources == kept_sources;
 }
 
 /* The allocator report kept under a kernel's cache key (<key>.vxbin.ra):
  * "VPRA4 <clang stamp> <budget> ok <kernel cost> <helper cost> <spill ops>
  * <instructions>", costs in thousandths; "... invalid" when the toolchain
  * printed no remarks or the helpers' records could not be read (the image is
- * served, and its budget is not weighed); "... fail" for a budget
- * that does not compile. Integers only, so the application's LC_NUMERIC cannot
+ * served, and its budget is not weighed); "... fail <stack bytes>" for a
+ * probe budget whose code does not build (vp_toolchain_refused, or the stack
+ * check against that stack size), honoured by probes only and while the stack
+ * size is the same. Integers only, so the application's LC_NUMERIC cannot
  * change what is written or read. `stats` NULL writes a failure. */
 static void
 vp_ra_write(const char *path, uint64_t stamp, unsigned regs,
@@ -1141,9 +1186,11 @@ vp_ra_write(const char *path, uint64_t stamp, unsigned regs,
               (unsigned long long)llround(stats->cost * 1000.0),
               (unsigned long long)llround(stats->helper_cost * 1000.0), stats->spill_ops,
               stats->instrs);
+   else if (stats)
+      fprintf(f, "VPRA4 %llx %u invalid\n", (unsigned long long)stamp, regs);
    else
-      fprintf(f, "VPRA4 %llx %u %s\n", (unsigned long long)stamp, regs,
-              stats ? "invalid" : "fail");
+      fprintf(f, "VPRA4 %llx %u fail %llu\n", (unsigned long long)stamp, regs,
+              (unsigned long long)VP_STACK_BYTES);
    fclose(f);
 }
 
@@ -1164,8 +1211,10 @@ vp_ra_read(const char *path, uint64_t stamp, unsigned regs,
    enum vp_ra_state r = VP_RA_NONE;
    if (fscanf(f, "VPRA4 %llx %u %7s", &cs, &rg, state) == 3 &&
        cs == (unsigned long long)stamp && rg == regs) {
+      unsigned long long sb = 0;
       if (!strcmp(state, "fail")) {
-         r = VP_RA_FAIL;
+         if (fscanf(f, " %llu", &sb) == 1 && sb == (unsigned long long)VP_STACK_BYTES)
+            r = VP_RA_FAIL;
       } else if (!strcmp(state, "invalid")) {
          r = VP_RA_INVALID;
       } else if (!strcmp(state, "ok") &&
@@ -1185,7 +1234,8 @@ vp_ra_read(const char *path, uint64_t stamp, unsigned regs,
 /* Whether a toolchain step's failure (`rc` from system()) says the code does
  * not build at this budget, rather than that the step was stopped: it exited
  * with an error status of its own (not 126/127, a command that could not run,
- * nor 128 + n, a shell reporting a signal), and the log shows no kill or full
+ * nor 128 + n, a shell reporting a signal), its log holds a compiler diagnostic
+ * ("error:", "LLVM ERROR"), and the log shows no kill, spawn failure or full
  * disk. A failure of either kind fails the compile; only the first is cached. */
 static bool
 vp_toolchain_refused(int rc, const char *dir)
@@ -1198,12 +1248,15 @@ vp_toolchain_refused(int rc, const char *dir)
    if (!f)
       return false;
    char line[1024];
-   bool stopped = false;
-   while (!stopped && fgets(line, sizeof line, f))
+   bool stopped = false, diagnosed = false;
+   while (!stopped && fgets(line, sizeof line, f)) {
       stopped = strstr(line, "due to signal") || strstr(line, "Killed") ||
-                strstr(line, "No space left") || strstr(line, "Cannot allocate memory");
+                strstr(line, "No space left") || strstr(line, "Cannot allocate memory") ||
+                strstr(line, "unable to execute");
+      diagnosed = diagnosed || strstr(line, "error:") || strstr(line, "LLVM ERROR");
+   }
    fclose(f);
-   return !stopped;
+   return diagnosed && !stopped;
 }
 
 /* `regs`: the x registers per thread the kernel is compiled for, at most the
@@ -1333,6 +1386,13 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
    if (!mkdtemp(dir)) {
       mesa_loge("vortexpipe: mkdtemp failed");
       return false;
+   }
+   /* absolute, so the link step can run in it (a relative TMPDIR) */
+   if (dir[0] != '/') {
+      char *abs = realpath(dir, NULL);
+      if (abs && strlen(abs) < sizeof dir)
+         strcpy(dir, abs);
+      free(abs);
    }
 
    char p_ll[256], p_obj[256], p_elf[256], p_bin[256];
@@ -1533,7 +1593,7 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
 
    if (ok) {
       const uint64_t need = vp_kernel_stack_need(p_elf, is64);
-      const uint64_t have = 1ull << VX_MEM_STACK_LOG2_SIZE;
+      const uint64_t have = VP_STACK_BYTES;
       if (need > have) {
          if (!probe)
             mesa_loge("vortexpipe: kernel needs %llu bytes of stack per thread, "
@@ -1572,7 +1632,9 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
 
    if (ok && stats) {
       vp_read_regalloc_stats(dir, stats);
-      if (helper_stats && stats->valid && !vp_read_helper_stats(dir, stats)) {
+      /* helpers linked but not measured: their cost is unknown */
+      if ((gfx_seg[0] || stage_seg[0]) && stats->valid &&
+          (!helper_stats || !vp_read_helper_stats(dir, stats))) {
          vp_dbg("vortexpipe: the linked helpers' regalloc records are missing (%s)", dir);
          stats->valid = false;
       }
