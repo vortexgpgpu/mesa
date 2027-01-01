@@ -29,6 +29,7 @@
 #define _GNU_SOURCE
 #include "vp_compile.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -817,7 +818,9 @@ vp_vxbin_regs_named(const void *blob, size_t size)
  * against the largest one, so better code at the largest budget cannot cost
  * warps. A kernel's work is a fixed part -- its static instructions at the
  * largest budget, but at most VP_OCC_WORK_CAP times that budget's spill cost,
- * so a large kernel's cold code cannot dilute a spill cost that triples -- plus
+ * so a large kernel's cold code cannot dilute a spill cost that triples, and at
+ * least 1/VP_OCC_WORK_FLOOR of them, so a kernel that barely spills at the
+ * largest budget does not read a few reloads as a multiple of its work -- plus
  * the frequency-weighted spill, reload and copy cost the allocator reports at
  * the budget in question. A smaller budget is kept while its work stays within
  * half the gain in resident warps -- warps counted up to VP_OCC_SAT_WARPS, past
@@ -836,6 +839,7 @@ vp_vxbin_regs_named(const void *blob, size_t size)
 #define VP_OCC_SAT_WARPS 16
 #define VP_OCC_COST_SHARE 8
 #define VP_OCC_WORK_CAP 4
+#define VP_OCC_WORK_FLOOR 8
 #define VP_OCC_SLACK 4.0
 
 /* Whether `st`, a smaller budget's allocator report, is worth its
@@ -849,11 +853,13 @@ vp_occ_keep(const struct vp_regalloc_stats *top, const struct vp_regalloc_stats 
    const unsigned wn = warps_new < VP_OCC_SAT_WARPS ? warps_new : VP_OCC_SAT_WARPS;
    const double gain = wc ? (double)wn / wc : 1.0;
    const double tol = 1.0 + 1.0 / VP_OCC_COST_SHARE;
-   const double cap = VP_OCC_WORK_CAP * top->cost;
-   const double fixed = top->instrs < cap ? top->instrs : cap;
+   const double least = (double)top->instrs / VP_OCC_WORK_FLOOR;
+   const double cap = MAX2(VP_OCC_WORK_CAP * top->cost, least);
+   const double fixed = MIN2((double)top->instrs, cap);
    const double base = fixed + cur->cost;
    *allowed = (1.0 + gain) / 2 > tol ? (1.0 + gain) / 2 : tol;
-   *work_ratio = base > 0 ? (fixed + st->cost) / base : 1.0;
+   *work_ratio = base > 0 ? (fixed + st->cost) / base :
+                 fixed + st->cost > 0 ? INFINITY : 1.0;
    return st->valid && fixed + st->cost <= base * *allowed + VP_OCC_SLACK;
 }
 
