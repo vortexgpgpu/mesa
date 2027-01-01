@@ -494,6 +494,11 @@ nir_opt_peephole_select_block(nir_block *block, nir_shader *shader,
 
    nir_opt_peephole_select_options if_options = get_options_for_if(if_stmt, options);
 
+   if (if_options.keep_uniform_ifs &&
+       if_stmt->control != nir_selection_control_flatten &&
+       !nir_src_is_divergent(&if_stmt->condition))
+      return false;
+
    /* ... and those blocks must only contain "allowed" instructions. */
    unsigned count = 0;
    if (!block_check_for_allowed_instrs(then_block, &count, &if_options) ||

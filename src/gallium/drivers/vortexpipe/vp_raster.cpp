@@ -2336,7 +2336,22 @@ vp_raster_draw(struct pipe_screen *screen, vx_device_h dev,
        * padded for the trailing CTA's out-of-bounds threads; setup reads
        * only the first vertex_count records. */
       const uint32_t vstride  = layout->stride;
-      const uint32_t cta_max  = (uint32_t)(nt * nw);
+      /* The largest CTA, in threads, of the vertex, geometry, evaluation and
+       * mesh post-pass launches. A CTA's warps must fit the register file at
+       * each kernel's register count (vx_kernel_get_max_block_size); a larger
+       * one is refused with VX_ERR_OUT_OF_RESOURCES. */
+      uint32_t cta_max = (uint32_t)(nt * nw);
+      {
+         const vx_kernel_h ks[] = { k_vs, k_gs, k_gs_post, k_tes,
+                                    ts && ts->tes_xfb_io ? *ts->tes_xfb_io : NULL,
+                                    ms && pool ? pool->k_mesh_post : NULL };
+         for (vx_kernel_h k : ks) {
+            uint32_t bx = 0, by = 0, bz = 0;
+            if (k && vx_kernel_get_max_block_size(k, &bx, &by, &bz) == VX_SUCCESS &&
+                bx && by && bx * by < cta_max)
+               cta_max = bx * by;
+         }
+      }
       uint32_t vs_block = (total_verts + (uint32_t)nt - 1u) / (uint32_t)nt
                         * (uint32_t)nt;
       if (vs_block > cta_max) vs_block = cta_max;
