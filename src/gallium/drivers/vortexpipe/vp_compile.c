@@ -37,6 +37,7 @@
 #include <dirent.h>
 #include <elf.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include "vp_private.h"   /* vp_dbg */
 #include "util/log.h"
@@ -1181,11 +1182,37 @@ vp_ra_read(const char *path, uint64_t stamp, unsigned regs,
    return r;
 }
 
+/* Whether a toolchain step's failure (`rc` from system()) says the code does
+ * not build at this budget, rather than that the step was stopped: it exited
+ * with an error status of its own (not 126/127, a command that could not run,
+ * nor 128 + n, a shell reporting a signal), and the log shows no kill or full
+ * disk. A failure of either kind fails the compile; only the first is cached. */
+static bool
+vp_toolchain_refused(int rc, const char *dir)
+{
+   if (rc == -1 || !WIFEXITED(rc) || WEXITSTATUS(rc) == 0 || WEXITSTATUS(rc) >= 126)
+      return false;
+   char path[600];
+   snprintf(path, sizeof path, "%s/clang.log", dir);
+   FILE *f = fopen(path, "r");
+   if (!f)
+      return false;
+   char line[1024];
+   bool stopped = false;
+   while (!stopped && fgets(line, sizeof line, f))
+      stopped = strstr(line, "due to signal") || strstr(line, "Killed") ||
+                strstr(line, "No space left") || strstr(line, "Cannot allocate memory");
+   fclose(f);
+   return !stopped;
+}
+
 /* `regs`: the x registers per thread the kernel is compiled for, at most the
  * device's (-riscv-vortex-max-regs). `stats`, when not NULL, receives what the
  * register allocator left in the kernel. `probe`: a smaller budget tried for
  * occupancy, whose failure (spills past the stack, say) is not an error: it is
- * logged at debug level, its temp dir removed and the failure cached. */
+ * logged at debug level and its temp dir removed. A probe that the toolchain
+ * refuses, or whose stack does not fit, is cached as failed, and later probes
+ * of that budget skip it; a compile that is not a probe ignores that entry. */
 static bool
 vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
                       unsigned link, const char *stage_src, const char *defs,
@@ -1273,14 +1300,14 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
             /* The allocator's report is kept next to the image, under the
              * same key, and names the clang binary and the budget it came
              * from; without a matching one the kernel is compiled again. A
-             * budget that failed to compile is not tried again. */
+             * probe of a budget that did not build is not tried again. */
             enum vp_ra_state ra = VP_RA_OK;
             if (stats) {
                char sp[660];
                snprintf(sp, sizeof sp, "%s.ra", cache_path);
                ra = vp_ra_read(sp, vp_clang_stamp(td), regs, stats);
             }
-            if (ra == VP_RA_FAIL) {
+            if (ra == VP_RA_FAIL && probe) {
                vp_dbg("vortexpipe: %u registers did not compile before (%s.ra)",
                       regs, cache_path);
                return false;
@@ -1316,6 +1343,9 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
 
    bool ok = write_text(p_ll, llvm_ir);
    char *cmd = NULL;
+   /* the code does not build at this budget (vp_toolchain_refused, the stack) */
+   bool refused = false;
+   int rc;
 
    /* §5: when a unit is routed to software, co-compile the gfx_sw_abi C ABI into
     * the kernel (compiled from the SSOT C++ headers, so the divergent OM merge is
@@ -1410,10 +1440,11 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
             cmd = NULL;
             ok = false;
          }
-         if (ok && system(cmd) != 0) {
+         if (ok && (rc = system(cmd)) != 0) {
             if (!probe)
                mesa_loge("vortexpipe: linking the image helpers into the kernel failed "
                          "(kept %s/clang.log)", dir);
+            refused = vp_toolchain_refused(rc, dir);
             ok = false;
          }
          free(cmd);
@@ -1430,9 +1461,10 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
          cmd = NULL;
          ok = false;
       }
-      if (ok && system(cmd) != 0) {
+      if (ok && (rc = system(cmd)) != 0) {
          if (!probe)
             mesa_loge("vortexpipe: device clang failed (kept %s/clang.log)", dir);
+         refused = vp_toolchain_refused(rc, dir);
          ok = false;
       }
       free(cmd);
@@ -1488,10 +1520,11 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
          cmd = NULL;
          ok = false;
       }
-      if (ok && system(cmd) != 0) {
+      if (ok && (rc = system(cmd)) != 0) {
          if (!probe)
             mesa_loge("vortexpipe: device clang/link failed (kept %s/clang.log)",
                       dir);
+         refused = vp_toolchain_refused(rc, dir);
          ok = false;
       }
       free(cmd);
@@ -1506,6 +1539,7 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
             mesa_loge("vortexpipe: kernel needs %llu bytes of stack per thread, "
                       "the device gives each %llu (kept %s)",
                       (unsigned long long)need, (unsigned long long)have, dir);
+         refused = true;
          ok = false;
       } else {
          vp_dbg("vortexpipe: kernel stack need %llu of %llu bytes",
@@ -1566,9 +1600,10 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
    }
 
    if (!ok && probe) {
-      vp_dbg("vortexpipe: compiling for %u registers failed (%s)", regs,
+      vp_dbg("vortexpipe: compiling for %u registers failed%s (%s)", regs,
+             refused ? "" : ", not for the budget: not cached",
              getenv("VORTEXPIPE_KEEP_TMP") ? dir : "set VORTEXPIPE_KEEP_TMP to keep it");
-      if (cache_path[0]) {
+      if (refused && cache_path[0]) {
          char sp[660];
          snprintf(sp, sizeof sp, "%s.ra", cache_path);
          vp_ra_write(sp, vp_clang_stamp(td), regs, NULL);
