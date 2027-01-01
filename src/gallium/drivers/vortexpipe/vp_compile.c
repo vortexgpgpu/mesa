@@ -787,7 +787,8 @@ vp_compile_vxbin_linked(const char *llvm_ir, unsigned long long startup_addr,
  * times; the entry block counts 1), and its static counts. */
 struct vp_regalloc_stats {
    double cost;        /* frequency-weighted spills + reloads + copies */
-   unsigned spill_ops; /* static spill stores + reloads */
+   double helper_cost; /* the same, in the helpers the link step compiled */
+   unsigned spill_ops; /* static spill stores + reloads, helpers included */
    unsigned instrs;    /* static instructions */
    bool valid;
 };
@@ -827,10 +828,13 @@ vp_vxbin_regs_named(const void *blob, size_t size)
  * least 1/VP_OCC_WORK_FLOOR of them, so a kernel that barely spills at the
  * largest budget does not read a few reloads as a multiple of its work -- plus
  * the frequency-weighted spill, reload and copy cost the allocator reports at
- * the budget in question. A smaller budget is kept while its work stays within
- * half the gain in resident warps -- warps counted up to VP_OCC_SAT_WARPS, past
- * which more of them no longer hide latency -- and never below a tolerance of
- * 1/VP_OCC_COST_SHARE, plus VP_OCC_SLACK operations in the entry block.
+ * the budget in question, in the kernel and in the helpers linked into it. The
+ * cap follows the kernel's own cost only: the helpers are mostly cold, and
+ * their cost must not lift the cap it bounds. A smaller budget is kept while
+ * its work stays within half the gain in resident warps -- warps counted up to
+ * VP_OCC_SAT_WARPS, past which more of them no longer hide latency -- and
+ * never below a tolerance of 1/VP_OCC_COST_SHARE, plus VP_OCC_SLACK operations
+ * in the entry block.
  * The weighted cost, not the static spill count, decides: one more reload in
  * a sample loop can cost more than the warps it frees gain, while spills
  * outside loops cost little. */
@@ -854,11 +858,11 @@ vp_occ_keep(const struct vp_regalloc_stats *top, const struct vp_regalloc_stats 
    const double least = (double)top->instrs / VP_OCC_WORK_FLOOR;
    const double cap = MAX2(VP_OCC_WORK_CAP * top->cost, least);
    const double fixed = MIN2((double)top->instrs, cap);
-   const double base = fixed + cur->cost;
+   const double base = fixed + cur->cost + cur->helper_cost;
+   const double work = fixed + st->cost + st->helper_cost;
    *allowed = (1.0 + gain) / 2 > tol ? (1.0 + gain) / 2 : tol;
-   *work_ratio = base > 0 ? (fixed + st->cost) / base :
-                 fixed + st->cost > 0 ? INFINITY : 1.0;
-   return st->valid && fixed + st->cost <= base * *allowed + VP_OCC_SLACK;
+   *work_ratio = base > 0 ? work / base : work > 0 ? INFINITY : 1.0;
+   return st->valid && work <= base * *allowed + VP_OCC_SLACK;
 }
 
 bool
@@ -909,11 +913,13 @@ vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
       double ratio, allowed;
       const bool keep = vp_occ_keep(&top, &cur, &st, ctas * warps, ctas_new * warps,
                                     &ratio, &allowed);
-      vp_dbg("vortexpipe: %u-thread workgroup at %u registers: spill/reload/copy cost %.2f "
-             "(%.2f kept, %.2f at %u; %u instructions; %u spill ops, not %u), %u CTAs a "
-             "core, not %u: work x%.3f, allowed x%.3f: %s", block_threads, p, st.cost,
-             cur.cost, top.cost, regs, top.instrs, st.spill_ops, top.spill_ops, ctas_new,
-             ctas, ratio, allowed, keep ? "kept" : "not kept");
+      vp_dbg("vortexpipe: %u-thread workgroup at %u registers: spill/reload/copy cost %.2f, "
+             "%.2f of it in helpers (%.2f kept, %.2f at %u, %.2f of it in helpers; %u "
+             "instructions; %u spill ops, not %u), %u CTAs a core, not %u: work x%.3f, "
+             "allowed x%.3f: %s", block_threads, p, st.cost + st.helper_cost,
+             st.helper_cost, cur.cost + cur.helper_cost, top.cost + top.helper_cost, regs,
+             top.helper_cost, top.instrs, st.spill_ops, top.spill_ops, ctas_new, ctas,
+             ratio, allowed, keep ? "kept" : "not kept");
       if (!keep) {
          vp_free_blob(blob);
          break;
@@ -958,7 +964,7 @@ vp_read_regalloc_stats(const char *dir, struct vp_regalloc_stats *stats)
    snprintf(path, sizeof path, "%s/clang.log", dir);
    FILE *f = fopen(path, "r");
    stats->spill_ops = stats->instrs = 0;
-   stats->cost = 0;
+   stats->cost = stats->helper_cost = 0;
    stats->valid = false;
    if (!f)
       return;
@@ -997,46 +1003,80 @@ vp_read_regalloc_stats(const char *dir, struct vp_regalloc_stats *stats)
 /* Adds to `stats` the spill, reload and copy cost of the helpers the link step
  * compiled at the same budget (the software samplers, the stage loops): the
  * regalloc records clang saved next to each of their sources (<stem>.opt.yaml
- * in `dir`), for the functions the linked kernel still defines (`dir`/syms.txt,
- * after --gc-sections). Their instructions stay out of the kernel's: most of a
- * helper source is cold or dropped, and would dilute the fixed work. */
-static void
+ * in `dir`), for the functions whose section the linker kept from that
+ * source's object (`dir`/link.map, after --gc-sections: "<tmp>/<stem>-<id>.o:
+ * (.text.<function>)"). Matching by object, not by name, keeps a static or
+ * inline function that another input also defines from counting twice. The
+ * helpers' instructions stay out of the kernel's: most of a helper source is
+ * cold or dropped, and would dilute the fixed work. False when the map or the
+ * records cannot be read. */
+static bool
 vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
 {
    char path[600];
-   snprintf(path, sizeof path, "%s/syms.txt", dir);
-   size_t n = 0;
-   char *raw = read_blob(path, &n);
-   if (!raw)
-      return;
-   /* "\n<name>\n" per defined symbol, to search whole lines */
-   char *syms = malloc(n + 2);
-   if (!syms) {
-      free(raw);
-      return;
+   snprintf(path, sizeof path, "%s/link.map", dir);
+   FILE *m = fopen(path, "r");
+   if (!m)
+      return false;
+   /* "\n<stem> <function>\n" per kept helper section, to search whole lines */
+   size_t cap = 4096, len = 1;
+   char *kept = malloc(cap);
+   if (!kept) {
+      fclose(m);
+      return false;
    }
-   syms[0] = '\n';
-   memcpy(syms + 1, raw, n);
-   syms[n + 1] = '\0';
-   free(raw);
+   kept[0] = '\n';
+   kept[1] = '\0';
+   char line[1024];
+   while (fgets(line, sizeof line, m)) {
+      char *sec = strstr(line, ".o:(.text.");
+      if (!sec)
+         continue;
+      char *fn = sec + 10, *fe = strchr(fn, ')');
+      char *obj = sec;
+      while (obj > line && obj[-1] != '/' && obj[-1] != ' ')
+         obj--;
+      char *dash = NULL;
+      for (char *q = obj; q < sec; q++)
+         if (*q == '-')
+            dash = q;
+      if (!fe || !dash)
+         continue;
+      const size_t need = (size_t)(dash - obj) + (size_t)(fe - fn) + 3;
+      if (len + need >= cap) {
+         char *k = realloc(kept, cap = 2 * (len + need));
+         if (!k) {
+            free(kept);
+            fclose(m);
+            return false;
+         }
+         kept = k;
+      }
+      len += snprintf(kept + len, cap - len, "%.*s %.*s\n", (int)(dash - obj), obj,
+                      (int)(fe - fn), fn);
+   }
+   fclose(m);
 
    DIR *d = opendir(dir);
    if (!d) {
-      free(syms);
-      return;
+      free(kept);
+      return false;
    }
+   unsigned sources = 0;
    struct dirent *e;
    while ((e = readdir(d)) != NULL) {
-      const size_t len = strlen(e->d_name);
-      if (len < 9 || strcmp(e->d_name + len - 9, ".opt.yaml"))
+      const size_t nl = strlen(e->d_name);
+      if (nl < 9 || nl > 200 || strcmp(e->d_name + nl - 9, ".opt.yaml"))
          continue;
       snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
       FILE *f = fopen(path, "r");
       if (!f)
          continue;
+      sources++;
+      const int stem = (int)(nl - 9);
       /* One record per "--- !Missed" document: the function-level one is
        * "Name: SpillReloadCopies"; the per-loop ones repeat its counts. */
-      char line[1024], fn[512] = "";
+      char fn[512] = "";
       bool whole = false;
       double cost = 0;
       unsigned ops = 0;
@@ -1044,10 +1084,10 @@ vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
          more = fgets(line, sizeof line, f) != NULL;
          if (!more || !strncmp(line, "--- ", 4)) {
             if (whole && fn[0]) {
-               char key[520];
-               snprintf(key, sizeof key, "\n%s\n", fn);
-               if (strstr(syms, key)) {
-                  stats->cost += cost;
+               char key[720];
+               snprintf(key, sizeof key, "\n%.*s %s\n", stem, e->d_name, fn);
+               if (strstr(kept, key)) {
+                  stats->helper_cost += cost;
                   stats->spill_ops += ops;
                }
             }
@@ -1077,13 +1117,15 @@ vp_read_helper_stats(const char *dir, struct vp_regalloc_stats *stats)
       fclose(f);
    }
    closedir(d);
-   free(syms);
+   free(kept);
+   return sources > 0;
 }
 
 /* The allocator report kept under a kernel's cache key (<key>.vxbin.ra):
- * "VPRA3 <clang stamp> <budget> ok <cost in thousandths> <spill ops>
- * <instructions>"; "... invalid" when the toolchain printed no remarks (the
- * image is served, and its budget is not weighed); "... fail" for a budget
+ * "VPRA4 <clang stamp> <budget> ok <kernel cost> <helper cost> <spill ops>
+ * <instructions>", costs in thousandths; "... invalid" when the toolchain
+ * printed no remarks or the helpers' records could not be read (the image is
+ * served, and its budget is not weighed); "... fail" for a budget
  * that does not compile. Integers only, so the application's LC_NUMERIC cannot
  * change what is written or read. `stats` NULL writes a failure. */
 static void
@@ -1094,11 +1136,12 @@ vp_ra_write(const char *path, uint64_t stamp, unsigned regs,
    if (!f)
       return;
    if (stats && stats->valid)
-      fprintf(f, "VPRA3 %llx %u ok %llu %u %u\n", (unsigned long long)stamp, regs,
-              (unsigned long long)llround(stats->cost * 1000.0), stats->spill_ops,
+      fprintf(f, "VPRA4 %llx %u ok %llu %llu %u %u\n", (unsigned long long)stamp, regs,
+              (unsigned long long)llround(stats->cost * 1000.0),
+              (unsigned long long)llround(stats->helper_cost * 1000.0), stats->spill_ops,
               stats->instrs);
    else
-      fprintf(f, "VPRA3 %llx %u %s\n", (unsigned long long)stamp, regs,
+      fprintf(f, "VPRA4 %llx %u %s\n", (unsigned long long)stamp, regs,
               stats ? "invalid" : "fail");
    fclose(f);
 }
@@ -1114,18 +1157,20 @@ vp_ra_read(const char *path, uint64_t stamp, unsigned regs,
    FILE *f = fopen(path, "r");
    if (!f)
       return VP_RA_NONE;
-   unsigned long long cs = 0, co = 0;
+   unsigned long long cs = 0, co = 0, ch = 0;
    unsigned rg = 0, so = 0, in = 0;
    char state[8] = "";
    enum vp_ra_state r = VP_RA_NONE;
-   if (fscanf(f, "VPRA3 %llx %u %7s", &cs, &rg, state) == 3 &&
+   if (fscanf(f, "VPRA4 %llx %u %7s", &cs, &rg, state) == 3 &&
        cs == (unsigned long long)stamp && rg == regs) {
       if (!strcmp(state, "fail")) {
          r = VP_RA_FAIL;
       } else if (!strcmp(state, "invalid")) {
          r = VP_RA_INVALID;
-      } else if (!strcmp(state, "ok") && fscanf(f, " %llu %u %u", &co, &so, &in) == 3) {
+      } else if (!strcmp(state, "ok") &&
+                 fscanf(f, " %llu %llu %u %u", &co, &ch, &so, &in) == 4) {
          stats->cost = co / 1000.0;
+         stats->helper_cost = ch / 1000.0;
          stats->spill_ops = so;
          stats->instrs = in;
          stats->valid = true;
@@ -1150,7 +1195,7 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
    *out_blob = NULL;
    *out_size = 0;
    if (stats)
-      stats->valid = false;
+      memset(stats, 0, sizeof *stats);
 
    const char *vh = getenv("VORTEX_HOME");
    if (!vh || !*vh) vh = VP_VORTEX_HOME;
@@ -1395,14 +1440,16 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
    }
    /* The link step compiles the helpers at the same budget; their allocator
     * records (saved next to each source, in the working directory, so the
-    * step runs in `dir` when every path is absolute) join the kernel's. */
+    * step runs in `dir` when every path is absolute) join the kernel's, for the
+    * functions the link map shows it kept. */
    const bool helper_stats = stats && (gfx_seg[0] || stage_seg[0]) && dir[0] == '/' &&
                              vh[0] == '/' && bd[0] == '/' && td[0] == '/';
-   char helper_pre[640] = "", helper_flags[96] = "";
+   char helper_pre[640] = "", helper_flags[720] = "";
    if (helper_stats) {
       snprintf(helper_pre, sizeof helper_pre, "cd %s && ", dir);
       snprintf(helper_flags, sizeof helper_flags,
-               "-fsave-optimization-record -foptimization-record-passes=regalloc ");
+               "-fsave-optimization-record -foptimization-record-passes=regalloc "
+               "-Wl,-Map,%s/link.map ", dir);
    }
    if (ok) {
       if (asprintf(&cmd,
@@ -1491,23 +1538,17 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
 
    if (ok && stats) {
       vp_read_regalloc_stats(dir, stats);
-      if (helper_stats) {
-         if (asprintf(&cmd, "%s/llvm-vortex/bin/llvm-nm --defined-only "
-                      "--format=just-symbols %s > %s/syms.txt 2>>%s/clang.log",
-                      td, p_elf, dir, dir) >= 0) {
-            if (system(cmd) == 0)
-               vp_read_helper_stats(dir, stats);
-            free(cmd);
-            cmd = NULL;
-         }
+      if (helper_stats && stats->valid && !vp_read_helper_stats(dir, stats)) {
+         vp_dbg("vortexpipe: the linked helpers' regalloc records are missing (%s)", dir);
+         stats->valid = false;
       }
    }
 
    /* Populate the cache. Copy to a unique name in the cache directory and
     * rename into place, so a concurrent reader never observes a torn file. */
    if (ok && stats && !stats->valid)
-      vp_dbg("vortexpipe: clang printed no regalloc remarks (%s/clang.log): the "
-             "kernel keeps %u registers", dir, regs);
+      vp_dbg("vortexpipe: no regalloc report for the kernel or its helpers "
+             "(%s/clang.log): it keeps %u registers", dir, regs);
    if (ok && cache_path[0] && stats) {
       char sp[660];
       snprintf(sp, sizeof sp, "%s.ra", cache_path);
