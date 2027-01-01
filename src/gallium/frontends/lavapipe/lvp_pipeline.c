@@ -229,8 +229,10 @@ lvp_nir_fixup_indirect_tex(nir_shader *shader)
    return nir_shader_lower_instructions(shader, find_tex, fixup_tex_instr, NULL);
 }
 
+/* keep_uniform_ifs: leave ifs with a uniform condition as branches (a SIMT
+ * device, vortexpipe; see nir_opt_peephole_select_options). */
 static void
-optimize(nir_shader *nir)
+optimize_ex(nir_shader *nir, bool keep_uniform_ifs)
 {
    bool progress = false;
    do {
@@ -251,7 +253,10 @@ optimize(nir_shader *nir)
          .limit = 8,
          .indirect_load_ok = true,
          .expensive_alu_ok = true,
+         .keep_uniform_ifs = keep_uniform_ifs,
       };
+      if (keep_uniform_ifs)
+         nir_divergence_analysis(nir);
       NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
 
       NIR_PASS(progress, nir, nir_opt_algebraic);
@@ -289,14 +294,20 @@ optimize(nir_shader *nir)
    } while (progress);
 }
 
-void
-lvp_shader_optimize(nir_shader *nir)
+static void
+lvp_shader_optimize_ex(nir_shader *nir, bool keep_uniform_ifs)
 {
-   optimize(nir);
+   optimize_ex(nir, keep_uniform_ifs);
    NIR_PASS_V(nir, nir_lower_var_copies);
    NIR_PASS_V(nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
    NIR_PASS_V(nir, nir_opt_dce);
    nir_sweep(nir);
+}
+
+void
+lvp_shader_optimize(nir_shader *nir)
+{
+   lvp_shader_optimize_ex(nir, false);
 }
 
 struct lvp_pipeline_nir *
@@ -398,7 +409,15 @@ lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_pipelin
    NIR_PASS_V(nir, nir_remove_dead_variables,
               nir_var_uniform | nir_var_image, NULL);
 
-   optimize(nir);
+   /* vortexpipe (detected by device-name prefix, as keep_txd below) runs
+    * every lane of a warp through a select, so the size-limited peephole
+    * leaves uniform ifs as branches; the limit-0 pass and collapse_if can
+    * still flatten some (move-only arms, discards, nested ifs). */
+   const char *scr_name = pdevice->pscreen->get_name ?
+      pdevice->pscreen->get_name(pdevice->pscreen) : NULL;
+   const bool simt_dev = scr_name && !strncmp(scr_name, "vortexpipe", 10);
+
+   optimize_ex(nir, simt_dev);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
    NIR_PASS_V(nir, nir_lower_io_to_temporaries, nir_shader_get_entrypoint(nir), true, true);
@@ -472,9 +491,7 @@ lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_pipelin
     * lambda = log2(rho_max)) cannot. Detected by device-name prefix, as in
     * lvp_device.c.
     */
-   const char *scr_name = pdevice->pscreen->get_name ?
-      pdevice->pscreen->get_name(pdevice->pscreen) : NULL;
-   const bool keep_txd = scr_name && !strncmp(scr_name, "vortexpipe", 10);
+   const bool keep_txd = simt_dev;
    const nir_lower_tex_options tex_options = {
       /* lower_tg4_offsets can introduce new sparse residency intrinsics
        * which is why we have to lower everything before calling
@@ -492,7 +509,7 @@ lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_pipelin
 
    NIR_PASS(_, nir, lvp_nir_lower_sparse_residency);
 
-   lvp_shader_optimize(nir);
+   lvp_shader_optimize_ex(nir, simt_dev);
 
    if (nir->info.stage != MESA_SHADER_VERTEX)
       nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, nir->info.stage);
