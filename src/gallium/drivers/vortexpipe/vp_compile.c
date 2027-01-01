@@ -40,6 +40,7 @@
 
 #include "vp_private.h"   /* vp_dbg */
 #include "util/log.h"
+#include "util/strtod.h"  /* _mesa_strtod */
 #include "util/u_math.h"  /* util_logbase2 */
 
 #ifndef VP_VORTEX_HOME
@@ -963,7 +964,7 @@ vp_read_regalloc_stats(const char *dir, struct vp_regalloc_stats *stats)
           * generated in function" (counts of zero are left out) */
          for (const char *t = r + 2; *t; ) {
             char *end;
-            const double v = strtod(t, &end);
+            const double v = _mesa_strtod(t, &end);
             if (end != t && !strncmp(end, " total ", 7))
                stats->cost += v;
             else if (end != t && (!strncmp(end, " spills ", 8) || !strncmp(end, " reloads ", 9)))
@@ -982,6 +983,46 @@ vp_read_regalloc_stats(const char *dir, struct vp_regalloc_stats *stats)
       }
    }
    fclose(f);
+}
+
+/* The allocator report kept next to a cached image (<key>.vxbin.ra):
+ * "VPRA3 <clang stamp> <budget> ok <cost in thousandths> <spill ops>
+ * <instructions>". Integers only, so the application's LC_NUMERIC cannot
+ * change what is written or read. */
+static void
+vp_ra_write(const char *path, uint64_t stamp, unsigned regs,
+            const struct vp_regalloc_stats *stats)
+{
+   FILE *f = fopen(path, "w");
+   if (!f)
+      return;
+   fprintf(f, "VPRA3 %llx %u ok %llu %u %u\n", (unsigned long long)stamp, regs,
+           (unsigned long long)llround(stats->cost * 1000.0), stats->spill_ops,
+           stats->instrs);
+   fclose(f);
+}
+
+/* Whether `path` holds the report of this clang binary and budget; fills
+ * `stats` from it. */
+static bool
+vp_ra_read(const char *path, uint64_t stamp, unsigned regs,
+           struct vp_regalloc_stats *stats)
+{
+   FILE *f = fopen(path, "r");
+   if (!f)
+      return false;
+   unsigned long long cs = 0, co = 0;
+   unsigned rg = 0, so = 0, in = 0;
+   const bool ok = fscanf(f, "VPRA3 %llx %u ok %llu %u %u", &cs, &rg, &co, &so, &in) == 5 &&
+                   cs == (unsigned long long)stamp && rg == regs;
+   fclose(f);
+   if (ok) {
+      stats->cost = co / 1000.0;
+      stats->spill_ops = so;
+      stats->instrs = in;
+      stats->valid = true;
+   }
+   return ok;
 }
 
 /* `regs`: the x registers per thread the kernel is compiled for, at most the
@@ -1078,22 +1119,10 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
                 * from; without a matching one the kernel is compiled again. */
                char sp[660];
                snprintf(sp, sizeof sp, "%s.ra", cache_path);
-               FILE *f = fopen(sp, "r");
-               unsigned long long cs = 0;
-               unsigned rg = 0, so, in;
-               double co;
-               if (f && fscanf(f, "VPRA2 %llx %u %lf %u %u", &cs, &rg, &co, &so, &in) == 5 &&
-                   cs == (unsigned long long)vp_clang_stamp(td) && rg == regs) {
-                  stats->cost = co;
-                  stats->spill_ops = so;
-                  stats->instrs = in;
-                  stats->valid = true;
-               } else {
+               if (!vp_ra_read(sp, vp_clang_stamp(td), regs, stats)) {
                   free(*out_blob);
                   *out_blob = NULL;
                }
-               if (f)
-                  fclose(f);
             }
             if (*out_blob) {
                vp_dbg("vortexpipe: shader cache hit (%s)", cache_path);
@@ -1334,12 +1363,7 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
    if (ok && cache_path[0] && stats && stats->valid) {
       char sp[660];
       snprintf(sp, sizeof sp, "%s.ra", cache_path);
-      FILE *f = fopen(sp, "w");
-      if (f) {
-         fprintf(f, "VPRA2 %llx %u %.17g %u %u\n", (unsigned long long)vp_clang_stamp(td),
-                 regs, stats->cost, stats->spill_ops, stats->instrs);
-         fclose(f);
-      }
+      vp_ra_write(sp, vp_clang_stamp(td), regs, stats);
    }
    if (ok && cache_path[0]) {
       char *cp = NULL;
