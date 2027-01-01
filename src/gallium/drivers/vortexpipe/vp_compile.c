@@ -576,23 +576,27 @@ vp_regs_fit(unsigned regs, unsigned warps)
 }
 
 static uint64_t vp_lmem_bytes;
+static unsigned vp_lmem_align = 16;
 
 void
-vp_compile_set_lmem(uint64_t bytes)
+vp_compile_set_lmem(uint64_t bytes, unsigned slot_align)
 {
    vp_lmem_bytes = bytes;
+   vp_lmem_align = slot_align > 16 && util_is_power_of_two_nonzero(slot_align) ?
+                   slot_align : 16;
 }
 
 /* At most the CTAs of `lmem` bytes of workgroup memory a core's local memory
- * holds, and its warp slots (the dispatcher's LMEM slots, SimX
- * CtaDispatcher::usable_slots; a slot's pitch rounds `lmem` up to an alignment
- * of at least 16 bytes, so this bounds it from above). */
+ * holds, and its warp slots. Mirrors: Kernel::max_active_ctas
+ * (sw/runtime/common/module.cpp), whose slot pitch rounds `lmem` up to the
+ * cache line, or to more on a device with an LMEM DMA engine, where this
+ * bounds it from above. */
 static unsigned
 vp_ctas_lmem(unsigned lmem)
 {
    uint64_t slots = vp_rf_warps ? vp_rf_warps : UINT32_MAX;
    if (lmem && vp_lmem_bytes) {
-      const uint64_t fit = vp_lmem_bytes / ((lmem + 15u) & ~15u);
+      const uint64_t fit = vp_lmem_bytes / ((lmem + vp_lmem_align - 1u) & ~(vp_lmem_align - 1u));
       if (fit < slots)
          slots = fit ? fit : 1;
    }
@@ -827,16 +831,9 @@ vp_vxbin_regs_named(const void *blob, size_t size)
  * half the gain in resident warps -- warps counted up to VP_OCC_SAT_WARPS, past
  * which more of them no longer hide latency -- and never below a tolerance of
  * 1/VP_OCC_COST_SHARE, plus VP_OCC_SLACK operations in the entry block.
- *
- * Measured on texbench (rtx5080, 16 SMs): v_cube_n's cost is the same at 128,
- * 64 and 32 registers, and 32 runs 2.3x faster than 128 (32 warps a core, not
- * 8). f_near runs 1.66x faster at 64 than at 128 (16 warps, not 8; same cost),
- * but its reload cost at 32 is 1.8x that at 64 (work +18% by this measure; one
- * reload more inside the sample loop) and 32 runs 30% slower than 64 despite
- * twice the warps; at 64 it runs as fast with 16 warps as with 32. The static
- * spill count (+1 for f_near) cannot tell the two apart. rtbench's
- * acceleration-structure kernels (about 5,500 instructions) cost 119 at 256
- * registers, 152 at 64 and 464 at 32: they stop at 64. */
+ * The weighted cost, not the static spill count, decides: one more reload in
+ * a sample loop can cost more than the warps it frees gain, while spills
+ * outside loops cost little. */
 #define VP_OCC_SAT_WARPS 16
 #define VP_OCC_COST_SHARE 8
 #define VP_OCC_WORK_CAP 4
@@ -931,17 +928,25 @@ vp_compile_vxbin_block(const char *llvm_ir, unsigned long long startup_addr,
    return true;
 }
 
-/* The clang binary's identity (path, size, mtime): the allocator report cached
- * next to a kernel (<key>.vxbin.ra) holds it, so a rebuilt toolchain at the same
- * path recompiles. The report is a property of the compiled code alone; the
+/* The identity (path, size, mtime) of the clang driver and of the code
+ * generator libraries it loads, when it is built with shared libraries: the
+ * allocator report cached next to a kernel (<key>.vxbin.ra) holds it, so a
+ * rebuilt toolchain at the same path recompiles. The report is a property of the compiled code alone; the
  * device's register file, warps and local memory are applied anew each time the
  * budget is chosen (vp_compile_vxbin_block), so they are not part of it. */
 static uint64_t
 vp_clang_stamp(const char *td)
 {
    char path[600];
-   snprintf(path, sizeof path, "%s/llvm-vortex/bin/clang", td);
-   return vp_file_stamp(path);
+   static const char *const files[] = {
+      "bin/clang", "lib/libLLVMCodeGen.so", "lib/libLLVMRISCVCodeGen.so",
+   };
+   uint64_t acc = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(files); i++) {
+      snprintf(path, sizeof path, "%s/llvm-vortex/%s", td, files[i]);
+      acc += vp_file_stamp(path);
+   }
+   return acc;
 }
 
 /* Reads what the regalloc and asm-printer remarks in clang.log report. */
@@ -990,8 +995,9 @@ vp_read_regalloc_stats(const char *dir, struct vp_regalloc_stats *stats)
 
 /* The allocator report kept under a kernel's cache key (<key>.vxbin.ra):
  * "VPRA3 <clang stamp> <budget> ok <cost in thousandths> <spill ops>
- * <instructions>", or "VPRA3 <clang stamp> <budget> fail" for a budget that
- * does not compile. Integers only, so the application's LC_NUMERIC cannot
+ * <instructions>"; "... invalid" when the toolchain printed no remarks (the
+ * image is served, and its budget is not weighed); "... fail" for a budget
+ * that does not compile. Integers only, so the application's LC_NUMERIC cannot
  * change what is written or read. `stats` NULL writes a failure. */
 static void
 vp_ra_write(const char *path, uint64_t stamp, unsigned regs,
@@ -1000,16 +1006,17 @@ vp_ra_write(const char *path, uint64_t stamp, unsigned regs,
    FILE *f = fopen(path, "w");
    if (!f)
       return;
-   if (stats)
+   if (stats && stats->valid)
       fprintf(f, "VPRA3 %llx %u ok %llu %u %u\n", (unsigned long long)stamp, regs,
               (unsigned long long)llround(stats->cost * 1000.0), stats->spill_ops,
               stats->instrs);
    else
-      fprintf(f, "VPRA3 %llx %u fail\n", (unsigned long long)stamp, regs);
+      fprintf(f, "VPRA3 %llx %u %s\n", (unsigned long long)stamp, regs,
+              stats ? "invalid" : "fail");
    fclose(f);
 }
 
-enum vp_ra_state { VP_RA_NONE, VP_RA_OK, VP_RA_FAIL };
+enum vp_ra_state { VP_RA_NONE, VP_RA_OK, VP_RA_INVALID, VP_RA_FAIL };
 
 /* What `path` holds for this clang binary and budget; an OK report fills
  * `stats`. */
@@ -1028,6 +1035,8 @@ vp_ra_read(const char *path, uint64_t stamp, unsigned regs,
        cs == (unsigned long long)stamp && rg == regs) {
       if (!strcmp(state, "fail")) {
          r = VP_RA_FAIL;
+      } else if (!strcmp(state, "invalid")) {
+         r = VP_RA_INVALID;
       } else if (!strcmp(state, "ok") && fscanf(f, " %llu %u %u", &co, &so, &in) == 3) {
          stats->cost = co / 1000.0;
          stats->spill_ops = so;
@@ -1144,7 +1153,7 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
                       regs, cache_path);
                return false;
             }
-            if (ra == VP_RA_OK)
+            if (ra == VP_RA_OK || ra == VP_RA_INVALID)
                *out_blob = read_blob(cache_path, out_size);
             if (*out_blob) {
                vp_dbg("vortexpipe: shader cache hit (%s)", cache_path);
@@ -1387,7 +1396,10 @@ vp_compile_vxbin_regs(const char *llvm_ir, unsigned long long startup_addr,
 
    /* Populate the cache. Copy to a unique name in the cache directory and
     * rename into place, so a concurrent reader never observes a torn file. */
-   if (ok && cache_path[0] && stats && stats->valid) {
+   if (ok && stats && !stats->valid)
+      vp_dbg("vortexpipe: clang printed no regalloc remarks (%s/clang.log): the "
+             "kernel keeps %u registers", dir, regs);
+   if (ok && cache_path[0] && stats) {
       char sp[660];
       snprintf(sp, sizeof sp, "%s.ra", cache_path);
       vp_ra_write(sp, vp_clang_stamp(td), regs, stats);

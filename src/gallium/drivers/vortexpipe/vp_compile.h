@@ -103,8 +103,9 @@ void vp_compile_set_rv_regs(unsigned regs);
 void vp_compile_set_reg_file(unsigned threads, unsigned warps, unsigned rows,
                              unsigned parts, unsigned align);
 /* A core's local memory (VX_CAPS_LOCAL_MEM_SIZE), which bounds the CTAs it
- * holds by their workgroup memory; 0 where the device does not report it. */
-void vp_compile_set_lmem(uint64_t bytes);
+ * holds by their workgroup memory, 0 where the device does not report it; and
+ * the alignment of a CTA's slot in it (VX_CAPS_CACHE_LINE_SIZE). */
+void vp_compile_set_lmem(uint64_t bytes, unsigned slot_align);
 /* Launch bounds: the registers to compile a kernel of `block_threads`-thread
  * workgroups for. A launch whose workgroup's warps do not all fit the register
  * file is refused (VX_ERR_OUT_OF_RESOURCES), so the count is:
