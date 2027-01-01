@@ -410,7 +410,9 @@ lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_pipelin
               nir_var_uniform | nir_var_image, NULL);
 
    /* vortexpipe (detected by device-name prefix, as keep_txd below) runs
-    * every lane of a warp through a select, so uniform ifs stay branches. */
+    * every lane of a warp through a select, so the size-limited peephole
+    * leaves uniform ifs as branches; the limit-0 pass and collapse_if can
+    * still flatten some (move-only arms, discards, nested ifs). */
    const char *scr_name = pdevice->pscreen->get_name ?
       pdevice->pscreen->get_name(pdevice->pscreen) : NULL;
    const bool simt_dev = scr_name && !strncmp(scr_name, "vortexpipe", 10);
