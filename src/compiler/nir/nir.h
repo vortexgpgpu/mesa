@@ -6116,6 +6116,12 @@ typedef struct nir_opt_peephole_select_options {
    bool indirect_load_ok;
    bool expensive_alu_ok;
    bool discard_ok;
+   /* Leave an if whose condition is uniform as a branch (unless it asks to be
+    * flattened): on a SIMT target without a scalar unit, flattening an if
+    * with a uniform condition makes every lane run both arms, while a uniform
+    * branch runs one. Reads the divergence flags, so nir_divergence_analysis
+    * must have run on the shader as it stands. */
+   bool keep_uniform_ifs;
 } nir_opt_peephole_select_options;
 
 bool nir_opt_peephole_select(nir_shader *shader,
