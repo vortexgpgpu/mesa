@@ -249,7 +249,8 @@ vp_create_compute_state(struct pipe_context *pipe,
             si->workgroup_size[2];
          if (vp_compile_vxbin_block(ir, VP_STARTUP_FS,
                                     vp_nir_uses_sw_abi(cs_nir) ? VP_LINK_GFX_SW : 0u, NULL,
-                                    wg_threads, &cso->vxbin, &cso->vxbin_size))
+                                    wg_threads, si->shared_size,
+                                    &cso->vxbin, &cso->vxbin_size))
             vp_dbg("vortexpipe: compiled shader %s (%u threads) -> %zu-byte .vxbin, "
                    "%u registers", si->name ? si->name : "(unnamed)", wg_threads,
                    cso->vxbin_size, vp_vxbin_regs_named(cso->vxbin, cso->vxbin_size));
@@ -1672,6 +1673,8 @@ vp_create_mesh_stage(struct pipe_context *pipe, const struct pipe_shader_state *
                                              vp_nir_uses_sw_abi(dev_nir) ? VP_LINK_GFX_SW : 0u,
                                              task ? "gfx_task_k.cpp" : "gfx_mesh_k.cpp",
                                              cso->ms_info.invocations,
+                                             task ? cso->ms_info.shared_size
+                                                  : vp_mesh_lmem_bytes(&cso->ms_info),
                                              &cso->vxbin, &cso->vxbin_size);
          if (!cso->ms_ok)
             mesa_loge("vortexpipe: %s shader .vxbin compile failed; its draws run on llvmpipe",
