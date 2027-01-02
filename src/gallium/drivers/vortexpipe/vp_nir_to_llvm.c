@@ -8729,14 +8729,21 @@ emit_tex_cube_arms(struct vp_tr *t, nir_tex_instr *tex, LLVMValueRef sc, LLVMVal
    LLVMBasicBlockRef bb_chk = LLVMAppendBasicBlockInContext(t->ctx, fn, "texc_face");
    LLVMBasicBlockRef bb_vote = LLVMAppendBasicBlockInContext(t->ctx, fn, "texc_vote");
    LLVMValueRef fw = emit_tex_filter_word(t);
-   LLVMValueRef seamless_linear = LLVMBuildAnd(t->b,
-      LLVMBuildICmp(t->b, LLVMIntNE,
-         LLVMBuildAnd(t->b, fw, LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_SEAMLESS, false), ""),
-         zero, ""),
-      LLVMBuildICmp(t->b, LLVMIntNE,
-         LLVMBuildAnd(t->b, fw, LLVMConstInt(t->i32,
-            VX_TEX_FILTER_BILINEAR | GFX_SW_TEX_FILTER_MIN_BILINEAR, false), ""),
-         zero, ""), "seamless_linear");
+   /* A texture-class variant knows it (VP_TEXKEY_SEAM_LINEAR): a nearest one
+    * folds the vote and the edge arm away, and with them their registers. A
+    * linear one keeps the test as it was: folded to true, the same code
+    * allocated its registers worse (v_cube_l at 16 SMs: 17 stack reloads a
+    * sample instead of 8, 0.64x). */
+   LLVMValueRef seamless_linear = t->tex_key && !(t->tex_key & VP_TEXKEY_SEAM_LINEAR) ?
+      tex_key_const(t, false) :
+      LLVMBuildAnd(t->b,
+         LLVMBuildICmp(t->b, LLVMIntNE,
+            LLVMBuildAnd(t->b, fw, LLVMConstInt(t->i32, GFX_SW_TEX_FILTER_SEAMLESS, false), ""),
+            zero, ""),
+         LLVMBuildICmp(t->b, LLVMIntNE,
+            LLVMBuildAnd(t->b, fw, LLVMConstInt(t->i32,
+               VX_TEX_FILTER_BILINEAR | GFX_SW_TEX_FILTER_MIN_BILINEAR, false), ""),
+            zero, ""), "seamless_linear");
    /* Both tests read the descriptor alone: uniform in descriptor mode. */
    emit_tex_sw_branch(t, tex_uni(t, emit_tex_use_sw(t)), bb_sw, bb_chk);
    LLVMPositionBuilderAtEnd(t->b, bb_chk);
@@ -10163,6 +10170,9 @@ emit_tex_key_check(struct vp_tr *t)
       LLVMBuildAnd(t->b, LLVMBuildICmp(t->b, LLVMIntNE, h0, zero, ""),
                    LLVMBuildICmp(t->b, LLVMIntNE, h0, p2h, ""), ""), "");
    TK_OR(npot, VP_TEXKEY_NPOT);
+   TK_OR(LLVMBuildAnd(t->b, TK_BIT(fw, GFX_SW_TEX_FILTER_SEAMLESS),
+                      TK_BIT(fw, VX_TEX_FILTER_BILINEAR | GFX_SW_TEX_FILTER_MIN_BILINEAR), ""),
+         VP_TEXKEY_SEAM_LINEAR);
 #undef TK_OR
 #undef TK_BIT
    LLVMValueRef si = LLVMConstInt(t->i32, VP_DESC_SLOT_TEXKEY, false);

@@ -692,6 +692,10 @@ int vp_nir_tex_pairs(struct nir_shader *nir, struct vp_tex_pair **out);
 #define VP_TEXKEY_UNNORM     0x08u   /* unnormalized coordinates */
 #define VP_TEXKEY_ANISO      0x10u   /* maxAnisotropy above 1 */
 #define VP_TEXKEY_NPOT       0x20u   /* mip-0 width or height not its logdim's power of two */
+#define VP_TEXKEY_SEAM_LINEAR 0x40u  /* seamless with a bilinear mag or min filter: a cube
+                                      * sample may need its neighbour faces (the vote and edge
+                                      * arm of emit_tex_cube_arms); without it a nearest
+                                      * variant compiles neither */
 #define VP_TEX_KEYS_MAX      4u
 
 /* The identity view's swizzle word (gfx_sw_texstate_t.swizzle: r | g<<3 |

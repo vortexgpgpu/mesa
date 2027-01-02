@@ -184,6 +184,9 @@ vp_tex_key_of(const gfx_sw_texstate_t *ts)
    const uint32_t p2w = 1u << (ts->logdim & 31u), p2h = 1u << ((ts->logdim >> 16) & 31u);
    if ((ts->width && ts->width != p2w) || (ts->height && ts->height != p2h))
       k |= VP_TEXKEY_NPOT;
+   if ((f & GFX_SW_TEX_FILTER_SEAMLESS) &&
+       (f & (VX_TEX_FILTER_BILINEAR | GFX_SW_TEX_FILTER_MIN_BILINEAR)))
+      k |= VP_TEXKEY_SEAM_LINEAR;
    return k;
 }
 
