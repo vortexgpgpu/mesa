@@ -792,6 +792,8 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
    void *pstage = NULL;
    vx_buffer_h xbuf = NULL;                          /* texture partner tables */
    void *xstage = NULL;
+   vx_buffer_h kbuf_chk = NULL;                      /* texture-class check word */
+   uint32_t kchk = 0;
    struct vp_bda bda = { 0 };                        /* BDA translation table */
    /* Resident device buffers are owned by the screen and outlive the dispatch,
     * so these are borrowed handles -- released here they would be freed out
@@ -998,6 +1000,15 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
    if (!vp_tex_partners_upload(dev, q, &cb->partners, &xbuf, &xstage,
                                &cbuf_table[VP_DESC_SLOT_PARTNER]))
       goto done;
+   if (cb->texkey_result) {
+      *cb->texkey_result = 0;
+      VP_CHECK(vx_buffer_create(dev, sizeof kchk, VX_MEM_READ_WRITE, &kbuf_chk),
+               "vx_buffer_create(texture-class check)");
+      VP_CHECK(vx_buffer_address(kbuf_chk, &cbuf_table[VP_DESC_SLOT_TEXKEY]),
+               "vx_buffer_address(texture-class check)");
+      VP_CHECK(vx_enqueue_write(q, kbuf_chk, 0, &kchk, sizeof kchk, 0, NULL, NULL),
+               "vx_enqueue_write(texture-class check)");
+   }
    uint64_t table_dev = 0;
    VP_CHECK(vx_buffer_create(dev, sizeof(cbuf_table), VX_MEM_READ, &tbuf),
             "vx_buffer_create(constant-buffer table)");
@@ -1156,7 +1167,12 @@ vp_launch(struct pipe_screen *screen, vx_device_h dev,
    }
    if (!vp_bda_enqueue_readback(q, &bda))
       goto done;
+   if (kbuf_chk)
+      VP_CHECK(vx_enqueue_read(q, &kchk, kbuf_chk, 0, sizeof kchk, 0, NULL, NULL),
+               "vx_enqueue_read(texture-class check)");
    VP_CHECK(vp_queue_finish(q), "vx_queue_finish");
+   if (cb->texkey_result)
+      *cb->texkey_result = kchk;
 
    /* Carry back every device-address range the kernel stored to. */
    if (!vp_bda_writeback(q, &bda))
@@ -1194,6 +1210,7 @@ done:
    free(pstage);
    if (xbuf) vx_buffer_release(xbuf);
    free(xstage);
+   if (kbuf_chk) vx_buffer_release(kbuf_chk);
    /* kbuf aliases *kernel_io and stays resident; the caller releases it. */
    if (q)    vx_queue_release(q);
    return ok;
