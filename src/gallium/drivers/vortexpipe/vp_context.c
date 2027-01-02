@@ -139,7 +139,8 @@ static const char *const vp_cpu_reason_name[VP_CPU_REASON_COUNT];
  * generic kernel runs what no variant covers. VORTEXPIPE_TEX_VARIANTS=0 turns
  * the variants off; VORTEXPIPE_TEX_KEY_CHECK=1 makes every keyed op check the
  * class of the descriptor it reads and the dispatch abort on a mismatch
- * (VORTEXPIPE_TEX_KEY_BAD=1 is its known-bad control, see vp_cs_compile). */
+ * (VORTEXPIPE_TEX_KEY_BAD=1 or =seam is its known-bad control, see
+ * vp_cs_compile). */
 
 static bool
 vp_cs_variants_on(const struct vp_screen *vps)
@@ -202,14 +203,18 @@ vp_cs_compile(const struct vp_cso *cso, const uint8_t *key, uint8_t *built,
    struct vp_tex_keys keys = cso->cs_keys;
    if (key) {
       memcpy(keys.key, key, sizeof keys.key);
-      /* VORTEXPIPE_TEX_KEY_BAD=1: the known-bad control of the check -- every
-       * variant is compiled for the wrong swizzle class, so a run with
-       * VORTEXPIPE_TEX_KEY_CHECK=1 must abort. */
+      /* VORTEXPIPE_TEX_KEY_BAD: the known-bad control of the check -- every
+       * variant is compiled for the wrong class, so a run with
+       * VORTEXPIPE_TEX_KEY_CHECK=1 must abort. 1: the swizzle class; seam:
+       * the seamless-linear class (a linear cube variant then drops its edge
+       * arm). */
       const char *bad = getenv("VORTEXPIPE_TEX_KEY_BAD");
-      if (bad && bad[0] == '1') {
+      const uint8_t bad_bit = !bad ? 0 : bad[0] == '1' ? VP_TEXKEY_SWZ_ID :
+                              !strcmp(bad, "seam") ? VP_TEXKEY_SEAM_LINEAR : 0;
+      if (bad_bit) {
          if (vp_tex_key_check()) {
             for (unsigned i = 0; i < keys.n; i++)
-               keys.key[i] ^= VP_TEXKEY_SWZ_ID;
+               keys.key[i] ^= bad_bit;
          } else {
             mesa_logw("vortexpipe: VORTEXPIPE_TEX_KEY_BAD ignored without "
                       "VORTEXPIPE_TEX_KEY_CHECK=1");
@@ -4515,7 +4520,12 @@ vp_tex_params_init(struct vp_tex_params *tex, struct pipe_resource *res,
    tex->border = smp ? smp->border : 0u;
    tex->reduction = smp ? smp->reduction : VX_TEX_REDUCTION_AVG;
    tex->unnormalized = smp && smp->unnormalized;
-   tex->seamless = smp && smp->seamless;
+   /* Only a cube sample reads the seamless bit. Lavapipe makes every sampler
+    * seamless, so on any other view it would split the texture-class key
+    * (VP_TEXKEY_SEAM_LINEAR) by filter alone, into variants with identical
+    * code. */
+   tex->seamless = smp && smp->seamless &&
+                   (view_target == PIPE_TEXTURE_CUBE || view_target == PIPE_TEXTURE_CUBE_ARRAY);
    tex->aniso = smp ? smp->aniso : 0u;
    if (smp) {
       /* The border replaces a texel of the view's format, so it has that
